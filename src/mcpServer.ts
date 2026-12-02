@@ -19,27 +19,10 @@ import { MCP_BRIDGE_VERSION } from "./protocolVersion.js"
 import { openInBrowser } from "./openBrowser.js"
 import type { BridgeSession } from "./bridgeSession.js"
 import type { Log, ToolResultPayload } from "./types.js"
+import { scopedToolContent, withoutQueryRows } from "./toolResults.js"
 
 const SERVER_NAME = "mcp-server-questdb"
 const SERVER_VERSION = MCP_BRIDGE_VERSION
-
-export const safePairingCredentialsSummary = (
-  content: ToolResultPayload["content"],
-): string | null => {
-  try {
-    const text = content[0]?.text
-    if (typeof text !== "string") return null
-    const parsed = JSON.parse(text) as Record<string, unknown>
-    return JSON.stringify({
-      paired: parsed.paired,
-      consoleOrigin: parsed.consoleOrigin,
-      permissions: parsed.permissions,
-      browserOpened: parsed.browserOpened,
-    })
-  } catch {
-    return null
-  }
-}
 
 const SERVER_INSTRUCTIONS = [
   "QuestDB Web Console MCP — author interactive SQL notebooks and dashboards in the user's running QuestDB Web Console.",
@@ -53,11 +36,15 @@ const SERVER_INSTRUCTIONS = [
   "════════════════════ PAIRING FLOW — READ FIRST ════════════════════",
   "",
   "Before ANY functional tool works, the user must pair their browser",
-  "to this bridge. Do these THREE steps in a SINGLE assistant turn,",
-  "in order. The #1 reason this fails is skipping step 2.",
+  "to this MCP server. Once the Web Console URL is known, complete the",
+  "three steps below in order in the same turn.",
   "",
   "  STEP 1 — Call `get_pairing_credentials`.",
-  "    Response includes: deepLink, wsUrl, token, userMessage,",
+  "    Pass console_origin only when the user supplied their QuestDB Web Console URL.",
+  "    Otherwise omit it so the MCP server can use its configured origin. Never guess.",
+  "    On console_origin_required, ask the user for their Web Console",
+  "    URL and wait for their reply before retrying. Surface any other origin error before continuing.",
+  "    On receipt of credentials, the response includes: deepLink, wsUrl, token, userMessage,",
   "    assistantNextActions.",
   "",
   "  STEP 2 — Write a message to the user (MANDATORY — DO NOT SKIP).",
@@ -139,9 +126,8 @@ const SERVER_INSTRUCTIONS = [
   "  \"current cell\", \"this notebook\", \"the active chart\", or anything",
   "  that depends on what the user is looking at right now, ALWAYS",
   "  call `get_workspace_state` first. Do not rely on prior tool",
-  "  results — the user may have changed things since. Tool results",
-  "  carry a `<since_last_check>` block with the latest active buffer +",
-  "  recent user events; consult it before answering.",
+  "  results — the user may have changed things since. Use",
+  "  `get_recent_user_actions` when the user asks about recent edits.",
 ].join("\n")
 
 type PairingHandlers = {
@@ -157,6 +143,7 @@ type DispatchContext = {
   session: Pick<BridgeSession, "callBrowserTool">
   pairing: PairingHandlers
   log?: Log
+  debugEnabled?: boolean
 }
 
 export const dispatchToolCall = async (
@@ -167,7 +154,9 @@ export const dispatchToolCall = async (
 ): Promise<ToolResultPayload> => {
   const { session, pairing, log } = ctx
   log?.("INFO", `tool_call: ${name}`)
-  log?.("DEBUG", `  args: ${JSON.stringify(args) ?? "undefined"}`)
+  if (ctx.debugEnabled) {
+    log?.("DEBUG", `  args: ${JSON.stringify(args)}`)
+  }
 
   try {
     let result: ToolResultPayload
@@ -177,20 +166,22 @@ export const dispatchToolCall = async (
           ? await pairing.handleConnectWebConsole(args)
           : await pairing.handleWaitForPairing(args)
     } else {
-      result = await session.callBrowserTool(name, args, signal)
+      const browserResult = await session.callBrowserTool(name, args, signal)
+      result = {
+        ...browserResult,
+        content: scopedToolContent(name, browserResult.content),
+      }
     }
     const isError = result.isError === true
     log?.(
       isError ? "ERROR" : "INFO",
       `tool_result: ${name} ${isError ? "error" : "ok"}`,
     )
-    if (name === "get_pairing_credentials") {
-      const summary = safePairingCredentialsSummary(result.content)
-      if (summary !== null) {
-        log?.("DEBUG", `  content: ${summary}`)
-      }
-    } else {
-      log?.("DEBUG", `  content: ${JSON.stringify(result.content)}`)
+    if (ctx.debugEnabled) {
+      const content = name === "run_query"
+        ? result.content.map(withoutQueryRows)
+        : result.content
+      log?.("DEBUG", `  content: ${JSON.stringify(content)}`)
     }
     return { content: result.content, isError }
   } catch (err) {
@@ -204,7 +195,7 @@ export const dispatchToolCall = async (
         {
           type: "text",
           text:
-            "INTERNAL_ERROR: the bridge failed to forward this call. " +
+            "INTERNAL_ERROR: the MCP server failed to forward this call. " +
             "Retry; if the failure persists, refresh the browser tab.",
         },
       ],
@@ -217,12 +208,14 @@ type StartMcpServerArgs = {
   session: BridgeSession
   log?: Log
   ensureListening: () => Promise<void>
+  debugEnabled?: boolean
 }
 
 export const startMcpServer = async ({
   session,
   log,
   ensureListening,
+  debugEnabled,
 }: StartMcpServerArgs) => {
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -237,7 +230,7 @@ export const startMcpServer = async ({
   )
 
   const pairingCtx: PairingToolsContext = {
-    beginPairingAttempt: () => session.beginPairingAttempt(),
+    beginPairingAttempt: (origin) => session.beginPairingAttempt(origin),
     ensureListening,
     buildDeepLink: () => session.buildDeepLink(),
     getCredentials: () => session.getCredentials(),
@@ -269,7 +262,11 @@ export const startMcpServer = async ({
     },
   }
   const { handleConnectWebConsole, handleWaitForPairing } =
-    createPairingToolHandlers(pairingCtx)
+    createPairingToolHandlers(
+      pairingCtx,
+      undefined,
+      process.env.QUESTDB_CHATGPT_PLUGIN === "1" ? "chatgpt" : undefined,
+    )
 
   server.setRequestHandler(ListResourcesRequestSchema, () => ({
     resources: [],
@@ -288,7 +285,12 @@ export const startMcpServer = async ({
 
   server.setRequestHandler(CallToolRequestSchema, (req, extra) =>
     dispatchToolCall(
-      { session, pairing: { handleConnectWebConsole, handleWaitForPairing }, log },
+      {
+        session,
+        pairing: { handleConnectWebConsole, handleWaitForPairing },
+        log,
+        debugEnabled,
+      },
       req.params.name,
       req.params.arguments ?? {},
       extra.signal,

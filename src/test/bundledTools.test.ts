@@ -3,8 +3,32 @@ import {
   BUNDLED_FUNCTIONAL_TOOLS,
   BUNDLED_TOOL_NAMES,
 } from "../bundledTools.js"
+import { CONNECT_TOOL, WAIT_TOOL } from "../pairingTools.js"
 
 describe("bundledTools", () => {
+  it("publishes explicit hints on every advertised tool", () => {
+    const tools = [CONNECT_TOOL, WAIT_TOOL, ...BUNDLED_FUNCTIONAL_TOOLS]
+    expect(tools).toHaveLength(36)
+    for (const tool of tools) {
+      expect(typeof tool.annotations.readOnlyHint).toBe("boolean")
+      expect(typeof tool.annotations.destructiveHint).toBe("boolean")
+      expect(typeof tool.annotations.openWorldHint).toBe("boolean")
+    }
+    for (const name of [
+      "run_query",
+      "run_cell",
+      "delete_cell",
+      "apply_notebook_state",
+    ]) {
+      expect(
+        tools.find((tool) => tool.name === name)?.annotations,
+      ).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: true,
+      })
+    }
+  })
+
   it("includes the schema tools", () => {
     for (const name of [
       "get_tables",

@@ -7,7 +7,6 @@ import type { BridgeSession, BrowserConn } from "./bridgeSession.js"
 type WsServerConfig = {
   port: number
   token: string
-  allowedOrigins: string[]
   session: BridgeSession
   log?: Log
   onFatalError?: (kind: FatalErrorKind, err: Error) => void
@@ -24,41 +23,6 @@ const safeWrite = (
   } catch (err) {
     void err
   }
-}
-
-export class InvalidConsoleOriginError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = "InvalidConsoleOriginError"
-  }
-}
-
-export const deriveAllowedOrigins = (consoleOrigin: string): string[] => {
-  let parsed: URL
-  try {
-    parsed = new URL(consoleOrigin)
-  } catch {
-    throw new InvalidConsoleOriginError(
-      `CONSOLE_ORIGIN=${consoleOrigin} is not a valid URL.`,
-    )
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new InvalidConsoleOriginError(
-      `CONSOLE_ORIGIN=${consoleOrigin} must use http:// or https://.`,
-    )
-  }
-  const result = new Set<string>([parsed.origin])
-  const loopbackHosts = new Set(["127.0.0.1", "localhost"])
-  const normalizedHost = parsed.hostname.toLowerCase()
-  if (loopbackHosts.has(normalizedHost)) {
-    for (const alt of loopbackHosts) {
-      if (alt === normalizedHost) continue
-      const url = new URL(parsed.origin)
-      url.hostname = alt
-      result.add(url.origin)
-    }
-  }
-  return Array.from(result)
 }
 
 const isOriginAllowed = (
@@ -153,6 +117,7 @@ export const handleServerRuntimeError = (
 }
 
 export const startWsServer = (config: WsServerConfig) => {
+  const allowedOrigins = config.session.getAllowedOrigins()
   const httpServer: Server = createServer((_req, res) => {
     res.writeHead(404, { "content-type": "text/plain" })
     res.end("This server only accepts WebSocket connections.\n")
@@ -165,14 +130,14 @@ export const startWsServer = (config: WsServerConfig) => {
 
   httpServer.on("upgrade", (req, socket, head) => {
     const origin = req.headers.origin
-    if (!isOriginAllowed(origin, config.allowedOrigins)) {
+    if (!isOriginAllowed(origin, allowedOrigins)) {
       safeWrite(
         socket,
         "HTTP/1.1 403 Forbidden\r\n" +
           "Connection: close\r\n" +
           "Content-Type: text/plain\r\n" +
           "\r\n" +
-          "Origin not allowed: must match CONSOLE_ORIGIN.\n",
+          "Origin not allowed: must match the selected Web Console origin.\n",
       )
       socket.destroy()
       return

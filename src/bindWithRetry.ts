@@ -38,7 +38,7 @@ export const bindWithRetry = async (params: {
       const tagged = new Error(
         `auto-allocated port ${nextPort} also taken (${
           retryErr instanceof Error ? retryErr.message : String(retryErr)
-        }). Restart the bridge to pick another.`,
+        }). Restart the MCP server to pick another.`,
       )
       ;(tagged as Error & { code?: string }).code = "port-exhausted"
       throw tagged

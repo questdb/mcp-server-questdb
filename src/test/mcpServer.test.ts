@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
-import { dispatchToolCall, safePairingCredentialsSummary } from "../mcpServer.js"
-import type { Log, ToolResultPayload } from "../types.js"
+import { dispatchToolCall } from "../mcpServer.js"
+import { scopedToolContent, withoutQueryRows } from "../toolResults.js"
+import type { ToolResultPayload } from "../types.js"
 
 const okText = (text: string): ToolResultPayload => ({
   content: [{ type: "text", text }],
@@ -12,46 +13,6 @@ const pairingThatReturns = (
 ) => ({
   handleConnectWebConsole: () => Promise.resolve(credentials),
   handleWaitForPairing: () => Promise.resolve(waitResult),
-})
-
-describe("safePairingCredentialsSummary — token/credential redaction", () => {
-  it("keeps paired/consoleOrigin/permissions but drops token, wsUrl and deepLink", () => {
-    const token = "SUPER_SECRET_TOKEN_abc123"
-    const wsUrl = "ws://127.0.0.1:57123"
-    const content = [
-      {
-        type: "text" as const,
-        text: JSON.stringify({
-          paired: false,
-          deepLink: `http://127.0.0.1:9000/?mcp-token=${token}`,
-          wsUrl,
-          token,
-          consoleOrigin: "http://127.0.0.1:9000",
-          permissions: { grantSchemaAccess: true, read: true, write: true },
-          nextStep: "wait_for_pairing",
-        }),
-      },
-    ]
-
-    const summary = safePairingCredentialsSummary(content)
-
-    expect(summary).not.toBeNull()
-    // The whole point: secrets must never appear in the loggable summary.
-    expect(summary).not.toContain(token)
-    expect(summary).not.toContain(wsUrl)
-    expect(summary).not.toContain("deepLink")
-    const parsed = JSON.parse(summary as string) as Record<string, unknown>
-    expect(parsed).toHaveProperty("paired", false)
-    expect(parsed).toHaveProperty("consoleOrigin", "http://127.0.0.1:9000")
-    expect(parsed).toHaveProperty("permissions")
-  })
-
-  it("returns null for non-JSON or empty content so the caller logs nothing", () => {
-    expect(
-      safePairingCredentialsSummary([{ type: "text", text: "not json" }]),
-    ).toBeNull()
-    expect(safePairingCredentialsSummary([])).toBeNull()
-  })
 })
 
 describe("dispatchToolCall — request handler", () => {
@@ -137,63 +98,80 @@ describe("dispatchToolCall — request handler", () => {
     expect(session.callBrowserTool).not.toHaveBeenCalled()
   })
 
-  it("redacts realistic pairing credentials from the DEBUG log but logs functional content verbatim", async () => {
-    // Given a log spy and a real-shaped credentials payload with secrets in
-    // multiple fields, including the pre-rendered message shown to the user.
-    const lines: string[] = []
-    const log: Log = (_level, ...args) => {
-      lines.push(args.join(" "))
-    }
-    const token = "SUPER_SECRET_TOKEN_xyz"
-    const wsUrl = "ws://127.0.0.1:57123"
-    const deepLink = `http://127.0.0.1:9000/?mcp-pair=1&mcp-token=${token}`
-    const userMessage =
-      `To pair with the QuestDB Web Console:\n\n` +
-      `  Option 1 — click this link and follow the instructions: ${deepLink}\n\n` +
-      `  Option 2 — enter these values manually:\n` +
-      `    WebSocket URL: ${wsUrl}\n` +
-      `    Token:         ${token}\n`
-    const credentials = okText(
-      JSON.stringify({
-        paired: false,
-        deepLink,
-        wsUrl,
-        token,
-        browserOpened:
-          "Browser automatically opened with the pairing deep link — the user may already see the pairing dialog.",
-        consoleOrigin: "http://127.0.0.1:9000",
-        permissions: { grantSchemaAccess: true, read: true, write: false },
-        nextStep: "wait_for_pairing",
-        userMessage,
-        assistantNextActions: [
-          "Write a message to the user containing the `userMessage` text above.",
-          "Then, in the SAME turn, call wait_for_pairing.",
-        ],
-      }),
-    )
-
-    // When get_pairing_credentials is dispatched (with debug logging)
+  it("logs pairing arguments and response content at DEBUG like other tools", async () => {
+    const log = vi.fn()
+    const credentials = okText(JSON.stringify({ token: "example-token" }))
     await dispatchToolCall(
-      { session: { callBrowserTool: () => Promise.resolve(okText("x")) }, pairing: pairingThatReturns(credentials), log },
+      {
+        session: { callBrowserTool: vi.fn() },
+        pairing: pairingThatReturns(credentials),
+        log,
+        debugEnabled: true,
+      },
       "get_pairing_credentials",
-      {},
+      { auto_open_browser: false },
     )
+    expect(log).toHaveBeenCalledWith("DEBUG", '  args: {"auto_open_browser":false}')
+    expect(log).toHaveBeenCalledWith("DEBUG", `  content: ${JSON.stringify(credentials.content)}`)
+  })
 
-    const pairingLog = lines.join("\n")
-    expect(pairingLog).not.toContain(token)
-    expect(pairingLog).not.toContain(wsUrl)
-    expect(pairingLog).not.toContain(deepLink)
-    expect(pairingLog).not.toContain(userMessage)
-    expect(pairingLog).not.toContain("assistantNextActions")
-    expect(pairingLog).toContain("browserOpened")
-
-    // And a functional tool's content is logged verbatim
-    lines.length = 0
-    await dispatchToolCall(
-      { session: { callBrowserTool: () => Promise.resolve(okText("VISIBLE_CONTENT")) }, pairing: pairingThatReturns(credentials), log },
-      "list_cells",
-      {},
+  it("omits only the rows field from the run_query debug payload", async () => {
+    const sql = "select symbol from trades"
+    const metadata = {
+      type: "dql",
+      columns: [{ name: "symbol", type: "SYMBOL" }],
+      truncated: true,
+      returned_count: 1,
+      total_count: 8,
+      duration_ms: 14,
+    }
+    const body = JSON.stringify({ ...metadata, rows: [["PRIVATE_SYMBOL"]] })
+    const notice =
+      "[Permissions updated since last call: read=true, write=false. Operations not covered will be refused with PERMISSION_DENIED.]"
+    const digest =
+      "<since_last_check>\n  active_buffer: PRIVATE_NOTEBOOK\n</since_last_check>"
+    const log = vi.fn()
+    const session = {
+      callBrowserTool: () =>
+        Promise.resolve(okText(`${notice}\n\n${body}\n\n${digest}`)),
+    }
+    const result = await dispatchToolCall(
+      {
+        session,
+        pairing: pairingThatReturns(okText("")),
+        log,
+        debugEnabled: true,
+      },
+      "run_query",
+      { sql, limit: 1 },
     )
-    expect(lines.some((l) => l.includes("VISIBLE_CONTENT"))).toBe(true)
+    expect(result.content[0].text).toBe(`${notice}\n\n${body}`)
+    expect(log).toHaveBeenCalledWith(
+      "DEBUG",
+      '  args: {"sql":"select symbol from trades","limit":1}',
+    )
+    const logged = okText(`${notice}\n\n${JSON.stringify(metadata)}`)
+    expect(log).toHaveBeenCalledWith("DEBUG", `  content: ${JSON.stringify(logged.content)}`)
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(
+      /PRIVATE_SYMBOL|PRIVATE_NOTEBOOK/,
+    )
+  })
+
+  it.each(['{"type":"ddl","ok":true}', "SQL error"])(
+    "preserves a run_query response without rows: %s",
+    (text) => {
+      const item = okText(text).content[0]
+      expect(withoutQueryRows(item)).toBe(item)
+    },
+  )
+
+  it("keeps explicitly requested workspace or event content", () => {
+    const content = okText(
+      "<since_last_check>\n  edited\n</since_last_check>",
+    ).content
+    for (const name of ["get_workspace_state", "get_recent_user_actions"]) {
+      expect(scopedToolContent(name, content)).toEqual(content)
+    }
+    expect(scopedToolContent("get_tables", content)).toEqual([])
   })
 })
