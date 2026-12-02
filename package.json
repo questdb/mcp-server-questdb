@@ -1,6 +1,6 @@
 {
   "name": "@questdb/mcp-server-questdb",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "mcpName": "io.github.questdb/mcp-server-questdb",
   "description": "QuestDB MCP server that exposes the QuestDB Web Console notebook to coding agents (Claude Code, Codex) over a local WebSocket.",
   "license": "Apache-2.0",
@@ -29,6 +29,7 @@
   "scripts": {
     "build": "rimraf dist && tsc -p tsconfig.build.json && cp -R src/consts/. dist/consts/ && test -f dist/consts/shared-definitions.json && chmod +x dist/index.js",
     "bundle": "node src/scripts/bundle.js",
+    "package:chatgpt": "yarn bundle && python3 src/scripts/package-chatgpt.py",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "eslint src",

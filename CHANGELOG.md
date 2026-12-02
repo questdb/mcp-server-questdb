@@ -5,6 +5,18 @@ All notable changes to `@questdb/mcp-server-questdb` (formerly
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## 0.5.1 - 2026-12-02
+### Added
+
+- ChatGPT Desktop plugin packaging, including a local MCP configuration and integration privacy notice.
+- Read-only, destructive, and open-world annotations for all 36 tools.
+
+### Changed
+
+- When `CONSOLE_ORIGIN` is unset, pairing uses the Web Console URL supplied by the user. The agent asks for it when needed. To keep using a fixed console, set `CONSOLE_ORIGIN` explicitly.
+- Tool responses omit unrelated workspace activity. Standalone debug logs omit the `rows` field from `run_query` responses. The Desktop plugin disables debug logging.
+- Standalone `DEBUG` logs include the full pairing response, including the live token.
+
 ## 0.5.0 - 2026-09-30
 ### Added
 - publish standalone GitHub release bundle [#5](https://github.com/questdb/mcp-server-questdb/pull/5)

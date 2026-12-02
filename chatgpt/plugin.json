@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "questdb",
+  "description": "Query QuestDB and edit notebooks in your paired Web Console.",
+  "author": { "name": "QuestDB", "url": "https://questdb.com" },
+  "repository": "https://github.com/questdb/mcp-server-questdb",
+  "license": "Apache-2.0",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "QuestDB",
+        "developerName": "QuestDB",
+        "shortDescription": "Query QuestDB, build notebooks",
+        "websiteURL": "https://questdb.com",
+        "privacyPolicyURL": "https://github.com/questdb/mcp-server-questdb/blob/master/chatgpt/PRIVACY.md",
+        "termsOfServiceURL": "https://questdb.com/terms/"
+      }
+    }
+  }
+}

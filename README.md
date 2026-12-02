@@ -20,7 +20,7 @@ It walks you through two steps:
 
 1. **Pick agents**: multi-select from the ones it detects (Claude Code,
    Codex, Cursor, OpenCode, Gemini CLI).
-2. **Review settings**: optionally override `CONSOLE_ORIGIN` and
+2. **Review settings**: optionally set `CONSOLE_ORIGIN` and
    `MCP_BRIDGE_PORT`; press Enter to keep the defaults.
 
 The wizard pins each agent's config to the bridge version that ran it. Your
@@ -77,7 +77,7 @@ binary you run: a bundle writes file-path configs; npx writes npx configs.
 
 | Label             | Value                               | Default Value                                | Description                                                                                                                                                         |
 | ----------------- | ----------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CONSOLE_ORIGIN`  | origin URL                          | `http://127.0.0.1:9000`                      | QuestDB Web Console origin. `127.0.0.1` and `localhost` are interchangeable.                                                                                        |
+| `CONSOLE_ORIGIN`  | origin URL                          | selected during pairing                      | QuestDB Web Console origin. `127.0.0.1` and `localhost` are interchangeable.                                                                                        |
 | `MCP_BRIDGE_PORT` | `1`–`65535`                         | auto-allocated                               | When specified, the bridge uses a fixed port. The port is bound on the first pairing attempt, pairing fails with a `bridge_bind_failed` error if the port is taken. |
 | `LOG_PATH`        | file path                           | `/tmp/questdb-mcp-bridge/<ISO-ts>-<pid>.log` | Override the log file location.                                                                                                                                     |
 | `LOG_LEVEL`       | `ERROR` / `WARN` / `INFO` / `DEBUG` | `INFO`                                       | `DEBUG` adds heartbeats and full tool payloads.                                                                                                                     |
@@ -102,7 +102,9 @@ executable is named `mcp-server-questdb`.)
 ## Pairing
 
 Before any notebook / chart / SQL tool works, your browser has to pair
-with the bridge. The agent drives the flow.
+with the bridge. If you set `CONSOLE_ORIGIN`, the bridge uses that URL.
+Otherwise, include your Web Console URL in your request or the agent will ask for it.
+The selected origin applies for the lifetime of the bridge.
 
 When the agent needs to pair, it calls `get_pairing_credentials` and
 shows you **both**:
@@ -142,6 +144,15 @@ At `DEBUG` (full payloads as continuation lines):
 2026-05-15T12:29:27.318Z [INFO] tool_result: run_query ok
 2026-05-15T12:29:27.318Z [DEBUG]   content: [{"type":"text","text":"..."}]
 ```
+
+## ChatGPT Desktop plugin
+
+Run `yarn install --immutable` and `yarn package:chatgpt` to create
+`out/questdb-chatgpt-<version>.zip` (requires Node.js 22+, Yarn, and Python 3).
+The ChatGPT plugin caps logging at `INFO`, including when `LOG_LEVEL=DEBUG`.
+The ZIP includes the local stdio server and its dependencies. ChatGPT Desktop
+launches it with `node` on the user's PATH. You can supply your Web Console URL in chat when pairing.
+See the [plugin privacy policy](chatgpt/PRIVACY.md).
 
 ## License
 

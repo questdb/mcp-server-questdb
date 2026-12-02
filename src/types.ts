@@ -8,6 +8,14 @@ export type ToolSchema = {
   inputSchema: Record<string, unknown>
 }
 
+export type ToolAnnotations = {
+  readOnlyHint: boolean
+  destructiveHint: boolean
+  openWorldHint: boolean
+}
+
+export type AnnotatedToolSchema = ToolSchema & { annotations: ToolAnnotations }
+
 export type ToolContent = {
   type: "text"
   text: string

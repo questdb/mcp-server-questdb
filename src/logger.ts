@@ -116,6 +116,7 @@ export class Logger {
     const raw = process.env.LOG_LEVEL
     if (raw === undefined || raw === "") return
     const upper = raw.toUpperCase()
+    if (upper === "DEBUG" && process.env.QUESTDB_CHATGPT_PLUGIN === "1") return
     if (upper in LOG_LEVEL_ORDER) {
       this.levelThreshold = LOG_LEVEL_ORDER[upper as LogLevel]
       return
