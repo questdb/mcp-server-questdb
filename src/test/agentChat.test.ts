@@ -49,6 +49,7 @@ type ChatOptions = {
   storePath?: string
   launch?: Partial<AgentLaunch>
   mcpUrl?: string
+  onMcpServerOffered?: (chat: AgentChat, route: string) => void
   // Whether the console's socket takes a frame right now.
   writable?: () => boolean
 }
@@ -58,6 +59,7 @@ const startChat = async ({
   storePath,
   launch,
   mcpUrl = "http://127.0.0.1:1/mcp",
+  onMcpServerOffered,
   writable = () => true,
 }: ChatOptions = {}): Promise<Harness> => {
   const folder = mkdtempSync(join(tmpdir(), "agent-chat-test-"))
@@ -76,12 +78,15 @@ const startChat = async ({
       env: {},
       ...launch,
     },
-    questdbMcpServerFor: (route) => ({
-      type: "http",
-      name: "questdb_console",
-      url: `${mcpUrl}/${route}`,
-      headers: [{ name: "Authorization", value: "Bearer test" }],
-    }),
+    questdbMcpServerFor: (route) => {
+      onMcpServerOffered?.(chat, route)
+      return {
+        type: "http",
+        name: "questdb_console",
+        url: `${mcpUrl}/${route}`,
+        headers: [{ name: "Authorization", value: "Bearer test" }],
+      }
+    },
     store,
     send: (msg) => {
       if (!writable()) return false
@@ -486,8 +491,7 @@ describe("AgentChat", () => {
     const end = await waitFor(outbox, turnEnd("c1"))
     expect(end.result).toEqual({
       outcome: "failed",
-      error:
-        "Fake Agent needs you to sign in. Sign in with its own command line tool, then send your message again.",
+      error: "Open Fake Agent in your terminal and sign in, then try again.",
     })
   })
 
@@ -540,6 +544,62 @@ describe("AgentChat", () => {
     expect(second.store.get("c1")).toBe(sessionId)
     expect(replyText(second.outbox, "c1")).toBe("echo:again")
     expect(noticesOf(second.outbox, "c1")).toEqual([])
+  })
+
+  it("blocks a Gemini prompt when the session never lists the QuestDB tools and recovers after retry", async () => {
+    let trusted = false
+    const { chat, outbox } = await startChat({
+      launch: { id: "gemini" },
+      onMcpServerOffered: (chat, route) => {
+        chat.routeOf(route)!.toolsListed = trusted
+      },
+    })
+    const failed = await waitFor(
+      outbox,
+      (msg): msg is AgentStatusMessage =>
+        msg.type === "agent_status" && msg.state === "error",
+    )
+    expect(failed.error).toContain("/permissions trust")
+    prompt(chat, "c1", "list tables")
+    const { result } = await waitFor(outbox, turnEnd("c1"))
+    expect(result.outcome).toBe("failed")
+    if (result.outcome === "failed")
+      expect(result.error).toContain("did not load the QuestDB tools")
+    expect(replyText(outbox, "c1")).toBe("")
+
+    trusted = true
+    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    await waitFor(outbox, isReady)
+    prompt(chat, "c2", "hello")
+    expect((await waitFor(outbox, turnEnd("c2"))).result.outcome).toBe(
+      "completed",
+    )
+  })
+
+  it("keeps Gemini's interrupted stream separate from the retried response", async () => {
+    const { chat, outbox } = await startChat({
+      launch: { id: "gemini" },
+      onMcpServerOffered: (chat, route) => {
+        chat.routeOf(route)!.toolsListed = true
+      },
+    })
+    prompt(chat, "c1", "retry")
+    await waitFor(outbox, turnEnd("c1"))
+    expect(
+      outbox.flatMap((msg) =>
+        msg.type === "agent_update" ? [msg.update] : [],
+      ),
+    ).toEqual([
+      { kind: "message_chunk", text: "Partial", messageId: null },
+      {
+        kind: "notice",
+        severity: "warning",
+        title: "Gemini CLI is retrying the response",
+        description: "The previous response was interrupted.",
+      },
+      { kind: "message_chunk", text: "New", messageId: "gemini-retry-1" },
+      { kind: "message_chunk", text: " response", messageId: "gemini-retry-1" },
+    ])
   })
 
   it("passes on what the agent notices during a turn, in place", async () => {
@@ -665,7 +725,7 @@ describe("AgentChat", () => {
       (msg): msg is Extract<AgentOutboundMessage, { type: "agent_status" }> =>
         msg.type === "agent_status" && msg.state === "error",
     )
-    expect(failed.error).toMatch(/needs you to sign in/)
+    expect(failed.error).toMatch(/in your terminal and sign in/)
   })
 
   it("goes on once the user signs in, when the agent refused to open a session", async () => {
@@ -692,7 +752,7 @@ describe("AgentChat", () => {
     prompt(chat, "c1", "hello")
 
     // Then
-    expect(failed.error).toMatch(/needs you to sign in/)
+    expect(failed.error).toMatch(/in your terminal and sign in/)
     await waitFor(outbox, turnEnd("c1"))
     expect(replyText(outbox, "c1")).toBe("echo:hello")
   })
@@ -863,6 +923,36 @@ const isReady = (msg: AgentOutboundMessage): msg is AgentStatusMessage =>
   msg.type === "agent_status" && msg.state === "ready"
 
 describe("AgentChat restart", () => {
+  it("uses the signed-in process for the first prompt after a successful restart", async () => {
+    const folder = mkdtempSync(join(tmpdir(), "agent-chat-sign-in-"))
+    folders.push(folder)
+    const signInFile = join(folder, "creds")
+    const pidFile = join(folder, "pids")
+    const { chat, outbox } = await startChat({
+      launch: {
+        env: {
+          FAKE_AGENT_SIGN_IN_FILE: signInFile,
+          FAKE_AGENT_SIGN_IN_CHECK: "session",
+          FAKE_AGENT_PID_FILE: pidFile,
+        },
+      },
+    })
+    await waitFor(
+      outbox,
+      (msg): msg is AgentStatusMessage =>
+        msg.type === "agent_status" && msg.state === "error",
+    )
+
+    writeFileSync(signInFile, "signed in")
+    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+    expect(pidsIn(pidFile)).toHaveLength(2)
+  })
+
   it("replaces an agent that is still starting with exactly one new process, and stops it", async () => {
     // Given an agent that takes a moment to start
     const folder = mkdtempSync(join(tmpdir(), "agent-chat-pids-"))
@@ -1034,7 +1124,7 @@ describe("AgentChat failures the console waits on", () => {
     const statuses = outbox.filter(
       (msg): msg is AgentStatusMessage => msg.type === "agent_status",
     )
-    expect(statuses.at(-1)?.error).toMatch(/needs you to sign in/)
+    expect(statuses.at(-1)?.error).toMatch(/in your terminal and sign in/)
   })
 
   it("ends a turn stopped before its message reached the agent", async () => {

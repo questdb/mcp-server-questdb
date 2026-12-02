@@ -5,16 +5,16 @@ __metadata:
   version: 8
   cacheKey: 10c0
 
-"@agentclientprotocol/sdk@npm:2.7.0":
-  version: 2.7.0
-  resolution: "@agentclientprotocol/sdk@npm:2.7.0"
+"@agentclientprotocol/sdk@npm:2.12.0":
+  version: 2.12.0
+  resolution: "@agentclientprotocol/sdk@npm:2.12.0"
   peerDependencies:
     "@modelcontextprotocol/server": ^2.4.0
     zod: ^3.25.76 || ^4.0.0
   peerDependenciesMeta:
     "@modelcontextprotocol/server":
       optional: true
-  checksum: 10c0/e431d07b866f7285f8549f3f1fa04a351f5d8dceea5986817898cf2595494ced2890439db48206656cec8156d9fdf2181f345f102984f2d06164810ead40c7cd
+  checksum: 10c0/9a76fef789e5246243bf52b1f8479c18e31dcfb25d25511080a96ff7c3ea751258fbe229eae043ad20077aba3b7d29d6b17fb4a25fc6d4bde2687604d004ab82
   languageName: node
   linkType: hard
 
@@ -735,13 +735,14 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@questdb/mcp-server-questdb@workspace:."
   dependencies:
-    "@agentclientprotocol/sdk": "npm:2.7.0"
+    "@agentclientprotocol/sdk": "npm:2.12.0"
     "@eslint/js": "npm:^10.0.0"
     "@inquirer/core": "npm:^11.2.1"
     "@inquirer/prompts": "npm:^8.5.2"
     "@inquirer/testing": "npm:^3.3.9"
     "@modelcontextprotocol/sdk": "npm:~1.32.2"
     "@types/node": "npm:^22.0.0"
+    "@types/proper-lockfile": "npm:^4.1.4"
     "@types/ws": "npm:^8.5.10"
     esbuild: "npm:^0.28.2"
     eslint: "npm:^10.0.0"
@@ -749,6 +750,7 @@ __metadata:
     jsonc-parser: "npm:^3.3.1"
     open: "npm:^11.0.0"
     prettier: "npm:^3.3.0"
+    proper-lockfile: "npm:^4.1.2"
     rimraf: "npm:^6.0.0"
     typescript: "npm:^5.7.0"
     typescript-eslint: "npm:^8.0.0"
@@ -959,6 +961,22 @@ __metadata:
   dependencies:
     undici-types: "npm:~6.21.0"
   checksum: 10c0/402e0f088c94cabda3cd721546bd8e4e75e098e0b342f6e03b90ca1e19c28986f9650112c64fcfd09fc8cebc0f8b20291a513153e90489331cf666e1e5503e16
+  languageName: node
+  linkType: hard
+
+"@types/proper-lockfile@npm:^4.1.4":
+  version: 4.1.4
+  resolution: "@types/proper-lockfile@npm:4.1.4"
+  dependencies:
+    "@types/retry": "npm:*"
+  checksum: 10c0/d597846d6f7860da2470623d3f11b6e5b39864719c3c18b5a5e55f783c5e432fe49dcdcf6341b3903428fdf103f2bdc68eba263ce1ce3cbe8070cbcb54bbf230
+  languageName: node
+  linkType: hard
+
+"@types/retry@npm:*":
+  version: 0.12.5
+  resolution: "@types/retry@npm:0.12.5"
+  checksum: 10c0/eaaca483cc62f2f02c0b8486847ee70986ca7f97afd7363037247dbe3e98df8bd56a5b50d58b1e96768a5a1be0307010d86e9991bd458d72e8df88be471bd720
   languageName: node
   linkType: hard
 
@@ -2081,6 +2099,13 @@ __metadata:
   languageName: node
   linkType: hard
 
+"graceful-fs@npm:^4.2.4":
+  version: 4.2.12
+  resolution: "graceful-fs@npm:4.2.12"
+  checksum: 10c0/a4e2ccd9fe7ed384ed0d466363028978c1b1537f0719db826dfa6a850abd8fc418596f14d9a9609f830ba8137df3da1acc1132a6afd635d8633fbe53530c3e6d
+  languageName: node
+  linkType: hard
+
 "graceful-fs@npm:^4.2.6":
   version: 4.2.11
   resolution: "graceful-fs@npm:4.2.11"
@@ -2814,6 +2839,17 @@ __metadata:
   languageName: node
   linkType: hard
 
+"proper-lockfile@npm:^4.1.2":
+  version: 4.1.2
+  resolution: "proper-lockfile@npm:4.1.2"
+  dependencies:
+    graceful-fs: "npm:^4.2.4"
+    retry: "npm:^0.12.0"
+    signal-exit: "npm:^3.0.2"
+  checksum: 10c0/2f265dbad15897a43110a02dae55105c04d356ec4ed560723dcb9f0d34bc4fb2f13f79bb930e7561be10278e2314db5aca2527d5d3dcbbdee5e6b331d1571f6d
+  languageName: node
+  linkType: hard
+
 "proxy-addr@npm:^2.0.8":
   version: 2.0.8
   resolution: "proxy-addr@npm:2.0.8"
@@ -2864,6 +2900,13 @@ __metadata:
   version: 2.0.2
   resolution: "require-from-string@npm:2.0.2"
   checksum: 10c0/aaa267e0c5b022fc5fd4eef49d8285086b15f2a1c54b28240fdf03599cbd9c26049fee3eab894f2e1f6ca65e513b030a7c264201e3f005601e80c49fb2937ce2
+  languageName: node
+  linkType: hard
+
+"retry@npm:^0.12.0":
+  version: 0.12.0
+  resolution: "retry@npm:0.12.0"
+  checksum: 10c0/59933e8501727ba13ad73ef4a04d5280b3717fd650408460c987392efe9d7be2040778ed8ebe933c5cbd63da3dcc37919c141ef8af0a54a6e4fca5a2af177bfe
   languageName: node
   linkType: hard
 
@@ -3091,6 +3134,13 @@ __metadata:
   version: 2.0.0
   resolution: "siginfo@npm:2.0.0"
   checksum: 10c0/3def8f8e516fbb34cb6ae415b07ccc5d9c018d85b4b8611e3dc6f8be6d1899f693a4382913c9ed51a06babb5201639d76453ab297d1c54a456544acf5c892e34
+  languageName: node
+  linkType: hard
+
+"signal-exit@npm:^3.0.2":
+  version: 3.0.7
+  resolution: "signal-exit@npm:3.0.7"
+  checksum: 10c0/25d272fa73e146048565e08f3309d5b942c1979a6f4a58a8c59d5fa299728e9c2fcd1a759ec870863b1fd38653670240cd420dad2ad9330c71f36608a6a1c912
   languageName: node
   linkType: hard
 

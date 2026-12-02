@@ -2,25 +2,7 @@ import type { AgentLaunch } from "./agentPresets.js"
 
 const AUTH_REQUIRED_CODE = -32000
 
-// How to sign in, as a command the user runs in a terminal; npx runs it even
-// without the agent's own CLI installed. The agent picks the sign-in up on
-// the next message (see AgentChat), so the user just sends it again.
-const SIGN_IN_HINTS: Record<string, string> = {
-  claude:
-    "Sign in to Claude Code: run `npx @anthropic-ai/claude-code` in your terminal and use /login. Then send your message again.",
-  codex:
-    "Sign in to Codex: run `npx @openai/codex login` in your terminal. Then send your message again.",
-  pi: "Sign in to Pi: run `npx @earendil-works/pi-coding-agent` in your terminal and use /login. Then send your message again.",
-  cursor:
-    "Sign in to Cursor: run `cursor-agent login` in your terminal. Then send your message again.",
-  gemini:
-    "Sign in to Gemini CLI: run `npx @google/gemini-cli` in your terminal and sign in with Google. Then send your message again.",
-  copilot:
-    "Sign in to GitHub Copilot: run `npx @github/copilot login` in your terminal. Then send your message again.",
-  opencode:
-    "Sign in to OpenCode: run `npx opencode-ai auth login` in your terminal. Then send your message again.",
-}
-
+// The agent picks up the CLI's credentials when the user tries again.
 // Signed in, but the account may not use the agent.
 const NOT_ALLOWED_HINTS: Record<string, string> = {
   copilot:
@@ -71,10 +53,11 @@ export const describeAgentError = (
   const notAllowed = NOT_ALLOWED_HINTS[launch.id]
   if (notAllowed && isNotAllowedError(err)) return notAllowed
   if (isAuthError(err)) {
-    return (
-      SIGN_IN_HINTS[launch.id] ??
-      `${launch.label} needs you to sign in. Sign in with its own command line tool, then send your message again.`
-    )
+    if (launch.id === "antigravity")
+      return launch.authMethodId === "gemini-api-key"
+        ? "Check your Google AI Studio API key in GEMINI_API_KEY, then restart the connect command."
+        : "Sign in with agy in your terminal and try again, or export GEMINI_API_KEY and restart the connect command."
+    return `Open ${launch.label} in your terminal and sign in, then try again.`
   }
   const message = readableMessage(
     err instanceof Error ? err.message : String(err),

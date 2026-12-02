@@ -1,6 +1,7 @@
 // Two-screen wizard: pick agents, then review env vars and confirm. Esc clears
 // the current field and, when already empty, steps back to the previous prompt.
 import { checkbox } from "@inquirer/prompts"
+import { agentFlag, installedFirst } from "../agent/agentPresets.js"
 import { BRIDGE_PACKAGE } from "../bridgePackage.js"
 import {
   commandArg,
@@ -13,7 +14,6 @@ import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { brand, gray, green, red, renderBanner } from "./banner.js"
 import { armFastEscape, BACK, confirmBack, text } from "./prompts.js"
 import {
-  ALL_AGENT_IDS,
   buildAgents,
   type AgentConfig,
   type AgentId,
@@ -117,7 +117,7 @@ const printReview = (
 // `connect` asks which agent to run; name it when the user set up exactly
 // one, so there is nothing to ask.
 export const agentFlagOf = (selectedIds: AgentId[]): string =>
-  selectedIds.length === 1 ? ` --agent ${selectedIds[0]}` : ""
+  selectedIds.length === 1 ? ` --agent ${agentFlag(selectedIds[0])}` : ""
 
 export const runSetup = async (): Promise<number> => {
   if (!process.stdin.isTTY) {
@@ -163,13 +163,14 @@ export const runSetup = async (): Promise<number> => {
       const selectedIds = await checkbox<AgentId>({
         message:
           "Step 1 — Select coding agents to configure (Space toggles, Enter confirms)",
-        choices: ALL_AGENT_IDS.map((id) => ({
+        choices: installedFirst(detected).map((id) => ({
           name: detected.has(id)
             ? `${agents[id].displayName}  (detected)`
             : agents[id].displayName,
           value: id,
           checked: preselected.has(id),
         })),
+        pageSize: Object.keys(agents).length,
         loop: false,
         theme: {
           icon: { checked: brand(" ◉"), unchecked: " ◯", cursor: "❯" },

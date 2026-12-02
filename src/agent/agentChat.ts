@@ -26,7 +26,10 @@ import {
 } from "./agentConfig.js"
 import { AgentProcesses } from "./agentProcesses.js"
 import { LocalImageStream } from "./localImages.js"
-import { AGENT_MODE_INSTRUCTIONS } from "./questdbMcpHttpServer.js"
+import {
+  AGENT_MODE_INSTRUCTIONS,
+  type QuestdbMcpRoute,
+} from "./questdbMcpHttpServer.js"
 import { describeAgentError, isAuthError } from "./agentErrors.js"
 import type { AgentLaunch } from "./agentPresets.js"
 import type { AgentSessionStore } from "./agentSessionStore.js"
@@ -70,6 +73,8 @@ type LiveSession = {
   reopened?: boolean
 }
 
+class GeminiToolsUnavailable extends Error {}
+
 type WarmSession = LiveSession & { route: string }
 
 type ActiveTurn = {
@@ -77,6 +82,8 @@ type ActiveTurn = {
   connection: AcpAgentConnection | null
   sessionId: string | null
   cancelled: boolean
+  // Gemini starts a new message when it retries an interrupted stream.
+  geminiAttempt?: number
   // The reply, with the images it shows from disk written in.
   reply?: { stream: LocalImageStream; messageId: string | null }
   // The text of the message being sent, and of the one before it.
@@ -183,7 +190,7 @@ export class AgentChat implements AgentChannel {
   // Route segment of a session's MCP URL → its conversation. The warm
   // session's route is known before any conversation claims it (null): agents
   // connect to their MCP servers as soon as the session opens.
-  private routes = new Map<string, string | null>()
+  private routes = new Map<string, QuestdbMcpRoute>()
   private routeByConversation = new Map<string, string>()
   private activeTurns = new Map<string, ActiveTurn>()
   // An agent CLI often reads its credentials once, when it starts. After a
@@ -223,9 +230,8 @@ export class AgentChat implements AgentChannel {
     this.warm = this.openWarmSession()
   }
 
-  routeOf(route: string): { conversationId: string | null } | null {
-    const conversationId = this.routes.get(route)
-    return conversationId === undefined ? null : { conversationId }
+  routeOf(route: string): QuestdbMcpRoute | null {
+    return this.routes.get(route) ?? null
   }
 
   handleBrowserMessage(msg: AgentInboundMessage): void {
@@ -325,10 +331,9 @@ export class AgentChat implements AgentChannel {
 
   private async openWarmSession(): Promise<WarmSession | null> {
     this.setStatus({ state: "starting", error: null })
+    const route = this.newRoute()
     try {
       const connection = await this.processes.forWarmSession().connection()
-      const route = this.newRoute()
-      this.routes.set(route, null)
       const created = await this.newSession(connection, route)
       this.setStatus({
         state: "ready",
@@ -339,7 +344,9 @@ export class AgentChat implements AgentChannel {
       })
       return { ...created, route }
     } catch (err) {
-      if (isAuthError(err)) this.freshProcessNeeded = true
+      this.routes.delete(route)
+      if (isAuthError(err) || err instanceof GeminiToolsUnavailable)
+        this.freshProcessNeeded = true
       this.setStatus({
         state: "error",
         error: describeAgentError(err, this.config.launch),
@@ -349,6 +356,7 @@ export class AgentChat implements AgentChannel {
   }
 
   private async restart(): Promise<void> {
+    this.freshProcessNeeded = false
     await this.processes.stopAll()
     this.forgetLiveSessions()
     this.start()
@@ -392,11 +400,13 @@ export class AgentChat implements AgentChannel {
   // ---- Sessions -------------------------------------------------------------
 
   private newRoute(): string {
-    return randomBytes(16).toString("base64url")
+    const route = randomBytes(16).toString("base64url")
+    this.routes.set(route, { conversationId: null, toolsListed: false })
+    return route
   }
 
   private bindRoute(route: string, conversationId: string): void {
-    this.routes.set(route, conversationId)
+    this.routes.get(route)!.conversationId = conversationId
     this.routeByConversation.set(conversationId, route)
   }
 
@@ -412,6 +422,7 @@ export class AgentChat implements AgentChannel {
     connection: AcpAgentConnection,
     route: string,
   ): Promise<LiveSession> {
+    this.routes.get(route)!.toolsListed = false
     const response = await connection.agent.request("session/new", {
       cwd: this.info.cwd,
       mcpServers: [this.config.questdbMcpServerFor(route)],
@@ -421,12 +432,25 @@ export class AgentChat implements AgentChannel {
         },
       },
     })
+    this.checkGeminiTools(route)
     return {
       generation: connection.generation,
       sessionId: response.sessionId,
       config: toAgentConfig(response),
       isNew: true,
     }
+  }
+
+  // Gemini finishes MCP discovery before it opens the session, even when
+  // workspace trust or MCP settings silently disabled the server.
+  private checkGeminiTools(route: string): void {
+    if (
+      this.config.launch.id === "gemini" &&
+      !this.routes.get(route)?.toolsListed
+    )
+      throw new GeminiToolsUnavailable(
+        `Gemini CLI did not load the QuestDB tools. Open Gemini CLI in ${this.info.cwd}, run /permissions trust and choose Trust folder, then try again. If you already trust it, check that Gemini allows the questdb_console MCP server.`,
+      )
   }
 
   // Picks the agent's own session back up after a bridge restart. Resume
@@ -446,6 +470,7 @@ export class AgentChat implements AgentChannel {
       generation: connection.generation,
       sessionId,
     })
+    this.routes.get(route)!.toolsListed = false
     this.reopening.add(reopeningKey)
     try {
       const response = connection.capabilities.sessionCapabilities?.resume
@@ -454,6 +479,7 @@ export class AgentChat implements AgentChannel {
           ? await connection.agent.request("session/load", params)
           : null
       if (!response) return null
+      this.checkGeminiTools(route)
       return {
         generation: connection.generation,
         sessionId,
@@ -461,6 +487,7 @@ export class AgentChat implements AgentChannel {
         reopened: true,
       }
     } catch (err) {
+      if (err instanceof GeminiToolsUnavailable) throw err
       this.config.log(
         "WARN",
         `could not reopen agent session ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -635,18 +662,23 @@ export class AgentChat implements AgentChannel {
           text: `<questdb_console_instructions>\n${AGENT_MODE_INSTRUCTIONS}\n</questdb_console_instructions>`,
         })
       }
+      this.config.log("INFO", "sending prompt to agent")
       const response = await turn.connection.agent.request("session/prompt", {
         sessionId: session.sessionId,
         prompt,
       })
+      this.config.log("INFO", `agent turn finished: ${response.stopReason}`)
       this.endTurn(conversationId, {
         outcome: "completed",
         stopReason: response.stopReason,
         usage: toTokenUsage(response),
       })
     } catch (err) {
-      if (isAuthError(err)) this.freshProcessNeeded = true
       const error = describeAgentError(err, this.config.launch)
+      if (isAuthError(err) || err instanceof GeminiToolsUnavailable) {
+        this.freshProcessNeeded = true
+        this.setStatus({ state: "error", error })
+      }
       this.config.log("ERROR", `agent turn failed: ${error}`)
       this.endTurn(conversationId, { outcome: "failed", error })
     }
@@ -742,10 +774,21 @@ export class AgentChat implements AgentChannel {
     }
     const turn = this.activeTurns.get(conversationId)
     if (!turn) return
-    const parsed = toAgentUpdate(notification.update)
+    const gemini = this.config.launch.id === "gemini"
+    const parsed = toAgentUpdate(notification.update, this.config.launch.id)
     if (!parsed) return
     let update = parsed
     if (update.kind === "message_chunk") {
+      if (
+        gemini &&
+        notification.update._meta?.reset === true &&
+        notification.update._meta.retry === true
+      ) {
+        turn.geminiAttempt = (turn.geminiAttempt ?? 0) + 1
+      }
+      if (turn.geminiAttempt) {
+        update = { ...update, messageId: `gemini-retry-${turn.geminiAttempt}` }
+      }
       const startsMessage =
         !turn.reply || turn.reply.messageId !== update.messageId
       turn.messages ??= { current: "", previous: "" }
@@ -755,6 +798,7 @@ export class AgentChat implements AgentChannel {
       if (
         startsMessage &&
         turn.reply &&
+        !turn.geminiAttempt &&
         repeatsPrevious(turn.messages.previous, update.text)
       ) {
         turn.reply.messageId = update.messageId

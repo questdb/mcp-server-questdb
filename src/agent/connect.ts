@@ -10,8 +10,9 @@ import { findFreePort, generateToken } from "../sessionStore.js"
 import { createShutdownController } from "../shutdown.js"
 import { toolDeadlineMs } from "../toolDeadlines.js"
 import { deriveAllowedOrigins, startWsServer } from "../wsServer.js"
+import { confirmGeminiWorkspaceTrust } from "./geminiWorkspaceTrust.js"
 import { AgentChat } from "./agentChat.js"
-import { resolveAgentLaunch } from "./agentPresets.js"
+import { resolveAgentLaunch, type AgentLaunch } from "./agentPresets.js"
 import { AgentSessionStore } from "./agentSessionStore.js"
 import { sessionStorePath } from "./bridgeHome.js"
 import {
@@ -25,6 +26,17 @@ const printLines = (lines: string[]): void => {
   writeSync(process.stderr.fd, `${lines.join("\n")}\n`)
 }
 
+// External Claude executables receive MCP configuration on the command line.
+// Claude expands the environment reference when it reads the HTTP header.
+export const mcpAuthorizationFor = (
+  launch: AgentLaunch,
+  token: string,
+): string => {
+  if (launch.id !== "claude") return `Bearer ${token}`
+  launch.env.QUESTDB_CONSOLE_AGENT_TOKEN = token
+  return "Bearer ${QUESTDB_CONSOLE_AGENT_TOKEN}"
+}
+
 export const runConnect = async (
   options: ResolvedConnectOptions,
   logger: Logger,
@@ -33,6 +45,32 @@ export const runConnect = async (
 ): Promise<void> => {
   const { log } = logger
   const allowedOrigins = deriveAllowedOrigins(options.consoleOrigin)
+
+  const resolveLaunch = async () => {
+    try {
+      const launch = await resolveAgentLaunch(options.agent, {
+        workspace: options.workspace,
+        log,
+        notify: (line) => printLines([line]),
+      })
+      if (options.agent.kind === "preset" && launch.id === "gemini") {
+        // Gemini's /permissions trust command needs an existing directory.
+        await mkdir(options.workspace, { recursive: true })
+        await confirmGeminiWorkspaceTrust(options.workspace, launch.env)
+      }
+      return launch
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      const logFile = logger.getFilePath()
+      throw new Error(logFile ? `${reason}\nDetails: ${logFile}` : reason, {
+        cause: err,
+      })
+    }
+  }
+  const gemini =
+    options.agent.kind === "preset" && options.agent.id === "gemini"
+      ? await resolveLaunch()
+      : null
 
   const browserToken = generateToken()
   let port = 0
@@ -68,15 +106,14 @@ export const runConnect = async (
   port = ws.port
 
   const logFile = logger.getFilePath()
-  const launch = await resolveAgentLaunch(options.agent, {
-    log,
-    notify: (line) => printLines([line]),
-  }).catch((err: unknown) => {
-    const reason = err instanceof Error ? err.message : String(err)
-    throw new Error(logFile ? `${reason}\nDetails: ${logFile}` : reason)
-  })
+  const launch =
+    gemini ??
+    (await resolveLaunch().catch(async (err: unknown) => {
+      await ws.stop()
+      throw err
+    }))
   await onAgentResolved()
-  await mkdir(options.workspace, { recursive: true })
+  if (!gemini) await mkdir(options.workspace, { recursive: true })
 
   const store = new AgentSessionStore(
     sessionStorePath(),
@@ -86,6 +123,7 @@ export const runConnect = async (
   await store.load()
 
   const mcpToken = generateToken()
+  const authorization = mcpAuthorizationFor(launch, mcpToken)
   let chat: AgentChat | null = null
   const mcpHttp = await startQuestdbMcpHttpServer({
     session,
@@ -101,7 +139,7 @@ export const runConnect = async (
       type: "http",
       name: QUESTDB_MCP_SERVER_NAME,
       url: mcpHttp.urlFor(route),
-      headers: [{ name: "Authorization", value: `Bearer ${mcpToken}` }],
+      headers: [{ name: "Authorization", value: authorization }],
     }),
     store,
     send: (msg) => session.sendToBrowser(msg),

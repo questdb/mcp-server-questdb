@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { select } from "@inquirer/prompts"
@@ -20,30 +20,31 @@ const homeWith = (...folders: string[]): string => {
 }
 
 describe("choosing the agent connect runs", () => {
-  it("finds the installed agents by the folders their CLI creates", () => {
-    // Given
-    const home = homeWith(".codex", ".gemini", ".local/share/opencode")
-
-    // When
-    const found = installedAgents(home, {})
-
-    // Then
-    expect([...found]).toEqual(["codex", "gemini", "opencode"])
+  it("finds runnable CLIs on PATH or in a user bin directory, including fresh installs", () => {
+    const home = homeWith(".gemini", ".local/bin", "tools")
+    const suffix = process.platform === "win32" ? ".cmd" : ""
+    for (const file of [
+      join(home, "tools", "codex" + suffix),
+      join(home, ".local/bin", "claude" + suffix),
+    ]) {
+      writeFileSync(file, "", { mode: 0o755 })
+    }
+    expect([...installedAgents(home, { PATH: join(home, "tools") })]).toEqual([
+      "claude",
+      "codex",
+    ])
   })
 
-  it("follows CLAUDE_CONFIG_DIR and CODEX_HOME", () => {
-    // Given
-    const home = homeWith("elsewhere/claude")
-
-    // When
-    const found = installedAgents(home, {
-      CLAUDE_CONFIG_DIR: join(home, "elsewhere/claude"),
-      CODEX_HOME: join(home, "missing"),
-    })
-
-    // Then
-    expect([...found]).toEqual(["claude"])
-  })
+  it.skipIf(process.platform === "win32")(
+    "ignores non-executable files and stale config folders",
+    () => {
+      const home = homeWith(".codex", "bin")
+      const file = join(home, "bin", "codex")
+      writeFileSync(file, "")
+      chmodSync(file, 0o644)
+      expect(installedAgents(home, { PATH: join(home, "bin") }).size).toBe(0)
+    },
+  )
 
   it("offers the installed agents first, and preselects the last choice", () => {
     // When
@@ -55,10 +56,11 @@ describe("choosing the agent connect runs", () => {
       "codex",
       "gemini",
       "claude",
-      "copilot",
       "cursor",
+      "antigravity",
       "opencode",
       "pi",
+      "copilot",
     ])
     expect(firstRun.options[0]).toEqual({
       id: "codex",
@@ -95,9 +97,7 @@ describe("choosing the agent connect runs", () => {
     events.keypress("enter")
 
     // Then
-    expect(screen).toContain(
-      "Select an agent to use in QuestDB Web Console",
-    )
+    expect(screen).toContain("Select an agent to use in QuestDB Web Console")
     expect(screen.indexOf("Codex")).toBeLessThan(screen.indexOf("Claude Code"))
     expect(screen).toContain("installed")
     expect(await answer).toBe("codex")

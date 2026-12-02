@@ -41,6 +41,20 @@ jobs:
           node-version: "24"
           cache: yarn
       - run: yarn install --immutable
+      - name: Provide a user-installed CLI for this contract
+        env:
+          AGENT: ${{ matrix.agent }}
+        run: |
+          case "$AGENT" in
+            claude) package=@anthropic-ai/claude-code@2.1.333 ;;
+            codex) package=@openai/codex@0.172.0 ;;
+            gemini) package=@google/gemini-cli@0.71.1 ;;
+            copilot) package=@github/copilot@1.0.113 ;;
+            opencode) package=opencode-ai@1.19.6 ;;
+            pi) package=@earendil-works/pi-coding-agent@1.5.1 ;;
+          esac
+          npm install --prefix "$RUNNER_TEMP/contract-cli" --no-audit --no-fund "$package"
+          echo "$RUNNER_TEMP/contract-cli/node_modules/.bin" >> "$GITHUB_PATH"
       - run: yarn test:contract
         env:
           CONTRACT_AGENT: ${{ matrix.agent }}

@@ -160,6 +160,16 @@ describe("parseConnectOptions", () => {
     })
   })
 
+  it.each(["agy", "antigravity"])(
+    "selects Antigravity with --agent %s",
+    (name) => {
+      expect(connectOptionsOf(["--agent", name]).agent).toEqual({
+        kind: "preset",
+        id: "antigravity",
+      })
+    },
+  )
+
   it("rejects an unknown agent with the list of known ones", () => {
     // When
     const parsed = parseConnectOptions(["--agent", "kiro"], {}, "/")
@@ -168,7 +178,7 @@ describe("parseConnectOptions", () => {
     expect(parsed).toEqual({
       kind: "error",
       error:
-        "unknown agent 'kiro'. Use one of: claude, codex, gemini, copilot, cursor, opencode, pi",
+        "unknown agent 'kiro'. Use one of: claude, codex, cursor, agy, opencode, pi, copilot, gemini",
     })
   })
 
@@ -203,8 +213,7 @@ describe("connectUsage", () => {
       "npx @questdb/mcp-server-questdb connect [console-url] [options]",
       "Default console-url: $CONSOLE_ORIGIN, or http://127.0.0.1:9000",
       "--agent <name>",
-      "claude, codex, gemini, copilot,",
-      "cursor, opencode, pi.",
+      "claude, codex, cursor, agy, opencode, pi, copilot, gemini.",
       "Asks when left out.",
       "--workspace <dir>",
       "--agent-command",
@@ -213,7 +222,7 @@ describe("connectUsage", () => {
       "--no-open",
       "-h, --help",
     ]) {
-      expect(usage).toContain(text)
+      expect(usage.replace(/\s+/g, " ")).toContain(text)
     }
     expect(usage).not.toMatch(/bridge|--cwd|--console-origin|\bserve\b/)
     for (const line of usage.split("\n")) {
@@ -624,9 +633,30 @@ describe("agent errors", () => {
 
     // Then
     expect(gemini).toBe(
-      "Sign in to Gemini CLI: run `npx @google/gemini-cli` in your terminal and sign in with Google. Then send your message again.",
+      "Open Gemini CLI in your terminal and sign in, then try again.",
     )
     expect(copilot).toMatch(/cannot use Copilot CLI/)
+  })
+
+  it("tells Antigravity users how to recover for their chosen sign-in method", () => {
+    // Given
+    const agent = launch("antigravity", "Antigravity")
+    const error = Object.assign(new Error("Authentication required"), {
+      code: -32000,
+    })
+
+    // When
+    const signedOut = describeAgentError(error, agent)
+    const keyRejected = describeAgentError(error, {
+      ...agent,
+      authMethodId: "gemini-api-key",
+    })
+
+    // Then
+    expect(signedOut).toContain("Sign in with agy")
+    expect(keyRejected).toContain(
+      "Check your Google AI Studio API key in GEMINI_API_KEY",
+    )
   })
 
   it("shows the innermost message of an API error passed on as JSON", () => {
@@ -648,6 +678,42 @@ describe("agent errors", () => {
     // Then
     expect(message).toBe("API key not valid.")
   })
+})
+
+describe("the Antigravity preset", () => {
+  it.each([
+    ["test-only-key", "gemini-api-key"],
+    [undefined, undefined],
+  ])(
+    "uses the installed agy and selects API key authentication only with a key",
+    async (key, expectedMethod) => {
+      // Given a user-installed CLI, with or without an exported AI Studio key
+      const bin = mkdtempSync(join(tmpdir(), "agy-bin-"))
+      const command = join(
+        bin,
+        process.platform === "win32" ? "agy.exe" : "agy",
+      )
+      writeFileSync(command, "", { mode: 0o755 })
+      vi.stubEnv("PATH", bin)
+      vi.stubEnv("GEMINI_API_KEY", key)
+      try {
+        // When
+        const launch = await resolveAgentLaunch(
+          { kind: "preset", id: "antigravity" },
+          { log: vi.fn(), notify: vi.fn() },
+        )
+
+        // Then the key stays in the inherited environment
+        expect(launch.command).toBe(command)
+        expect(launch.args).toEqual(["acp"])
+        expect(launch.authMethodId).toBe(expectedMethod)
+        expect(launch.env).toEqual({})
+      } finally {
+        vi.unstubAllEnvs()
+        rmSync(bin, { recursive: true, force: true })
+      }
+    },
+  )
 })
 
 describe("the Cursor preset", () => {
@@ -757,7 +823,7 @@ describe("the Cursor preset", () => {
     const resolving = resolveCursor()
 
     // Then
-    await expect(resolving).rejects.toThrow(/Install the Cursor CLI/)
+    await expect(resolving).rejects.toThrow(/Could not find Cursor/)
   })
 })
 

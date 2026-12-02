@@ -4,6 +4,7 @@ import { parseArgs } from "node:util"
 import { ENV_PORT_PIN, type PortPin } from "../bindWithRetry.js"
 import { parsePort } from "../cli.js"
 import {
+  AGENT_FLAGS,
   AGENT_PRESETS,
   customAgentLaunch,
   isAgentPresetId,
@@ -35,8 +36,6 @@ export type ConnectOptionsResult =
   | { kind: "error"; error: string }
 
 const PORT_OPTION_PIN: PortPin = { name: "--port", unpin: "leave out --port" }
-
-const PRESET_IDS = Object.keys(AGENT_PRESETS)
 
 // A path under the home folder, written the short way.
 const tildePath = (path: string): string => {
@@ -77,7 +76,8 @@ export const connectUsage = (launch: string): string =>
       Default console-url: $CONSOLE_ORIGIN, or ${DEFAULT_CONSOLE_ORIGIN}
 
   Options:
-    --agent <name>           ${describe(`Agent to run: ${PRESET_IDS.join(", ")}. Asks when left out.`)}
+    --agent <name>           ${describe(`Agent to run: ${AGENT_FLAGS.join(", ")}.`)}
+                             Asks when left out.
     --workspace <dir>        Folder the agent works in.
                              Default: ${tildePath(defaultAgentWorkspace())}
     -h, --help               Print this help and exit
@@ -127,8 +127,9 @@ const resolveAgentChoice = (
     }
   }
   if (agent === undefined) return null
-  if (isAgentPresetId(agent)) return { kind: "preset", id: agent }
-  return `unknown agent '${agent}'. Use one of: ${PRESET_IDS.join(", ")}`
+  const id = agent === AGENT_PRESETS.antigravity.cli ? "antigravity" : agent
+  if (isAgentPresetId(id)) return { kind: "preset", id }
+  return `unknown agent '${agent}'. Use one of: ${AGENT_FLAGS.join(", ")}`
 }
 
 export const parseConnectOptions = (

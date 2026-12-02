@@ -1,10 +1,11 @@
 import { mkdtempSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { access } from "node:fs/promises"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { parseCli } from "../cli.js"
+import { ALL_AGENT_IDS } from "../agent/agentPresets.js"
 import {
-  ALL_AGENT_IDS,
   buildAgents,
   BRIDGE_PACKAGE_SPEC,
 } from "../setup/agents.js"
@@ -38,7 +39,7 @@ describe("agents — buildEntry", () => {
 
     // When building each entry
     // Then no env block is attached and the bridge spec is version-pinned
-    for (const id of ["claude", "cursor", "gemini", "pi"] as const) {
+    for (const id of ["claude", "cursor", "antigravity", "pi", "gemini"] as const) {
       expect(agents[id].buildEntry({})).toEqual({
         command: "npx",
         args: ["-y", BRIDGE_PACKAGE_SPEC],
@@ -88,7 +89,7 @@ describe("agents — buildEntry", () => {
     // When inspecting their formats
     // Then only Codex goes through `codex mcp`
     expect(agents.codex.format).toBe("codex-cli")
-    for (const id of ["claude", "cursor", "gemini", "opencode", "pi"] as const) {
+    for (const id of ALL_AGENT_IDS.filter((id) => id !== "codex")) {
       expect(agents[id].format).toBe("json")
     }
   })
@@ -118,12 +119,37 @@ describe("agents — Pi", () => {
       else process.env.PI_CODING_AGENT_DIR = saved
     }
   })
+})
 
-  it("lists Pi last among the agents setup configures", () => {
-    // Given the agents setup offers
-    // When reading their order
-    // Then Pi comes after the others
-    expect(ALL_AGENT_IDS.at(-1)).toBe("pi")
+describe("setup agent registry", () => {
+  it("offers every connect agent in the same order", () => {
+    expect(Object.keys(buildAgents())).toEqual(ALL_AGENT_IDS)
+    expect(ALL_AGENT_IDS).toEqual([
+      "claude",
+      "codex",
+      "cursor",
+      "antigravity",
+      "opencode",
+      "pi",
+      "copilot",
+      "gemini",
+    ])
+  })
+
+  it("writes the global Antigravity and Copilot stdio formats", () => {
+    const { antigravity, copilot } = buildAgents()
+    const env = { MCP_BRIDGE_PORT: "9123" }
+    const launch = { command: "npx", args: ["-y", BRIDGE_PACKAGE_SPEC], env }
+    expect(antigravity.configPaths).toEqual([
+      join(homedir(), ".gemini", "config", "mcp_config.json"),
+    ])
+    expect(copilot.configPaths).toEqual([
+      join(process.env.COPILOT_HOME || join(homedir(), ".copilot"), "mcp-config.json"),
+    ])
+    expect(antigravity.configKey).toBe("mcpServers")
+    expect(copilot.configKey).toBe("mcpServers")
+    expect(antigravity.buildEntry(env)).toEqual(launch)
+    expect(copilot.buildEntry(env)).toEqual({ ...launch, type: "local", tools: ["*"] })
   })
 })
 
@@ -161,14 +187,7 @@ describe("resolveConfigPath", () => {
 
     // When inspecting their candidate paths
     // Then each has at least one, and OpenCode has variants
-    for (const id of [
-      "claude",
-      "codex",
-      "cursor",
-      "opencode",
-      "gemini",
-      "pi",
-    ] as const) {
+    for (const id of ALL_AGENT_IDS) {
       expect(agents[id].configPaths.length).toBeGreaterThan(0)
     }
     expect(agents.opencode.configPaths.length).toBeGreaterThan(1)
@@ -379,6 +398,22 @@ describe("applyAgentConfig — codex CLI delegation", () => {
     stderr: "",
   }
 
+  it("creates a fresh custom CODEX_HOME before invoking Codex", async () => {
+    const dir = join(mkdtempSync(join(tmpdir(), "qdb-setup-")), "codex")
+    vi.stubEnv("CODEX_HOME", dir)
+    try {
+      const exec: ExecFn = async (args) => {
+        await access(dir)
+        return args[1] === "get"
+          ? { code: 1, stdout: "", stderr: "No MCP server named questdb" }
+          : { code: 0, stdout: "", stderr: "" }
+      }
+      expect((await applyAgentConfig(buildAgents().codex, {}, exec)).status).toBe("configured")
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it("PUTs via `codex mcp add` and reports configured on a fresh setup", async () => {
     // Given codex has no questdb server yet
     const { exec, calls } = fakeCodex([absent, added])
@@ -434,6 +469,7 @@ describe("applyAgentConfig — codex CLI delegation", () => {
 describe("agentFlagOf", () => {
   it("names the one agent set up, so connect has nothing to ask", () => {
     expect(agentFlagOf(["codex"])).toBe(" --agent codex")
+    expect(agentFlagOf(["antigravity"])).toBe(" --agent agy")
     expect(agentFlagOf(["claude"])).toBe(" --agent claude")
     expect(agentFlagOf(["codex", "gemini"])).toBe("")
   })

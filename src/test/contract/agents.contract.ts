@@ -5,11 +5,12 @@
 // gives otherwise, and, when a session opens, its settings and its use of the
 // QuestDB MCP server.
 //
-// Not part of `yarn test`: it installs every adapter from npm. Run it with
+// Requires the tested CLIs on PATH. It installs only their ACP adapters. Run with
 // `yarn test:contract`; CONTRACT_AGENT=<id> runs one agent. Cursor is left
 // out: it runs the user's own Cursor CLI, nothing the MCP server pins.
 
-import { mkdtempSync, rmSync } from "node:fs"
+import { mcpAuthorizationFor } from "../../agent/connect.js"
+import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type * as acp from "@agentclientprotocol/sdk"
@@ -48,6 +49,11 @@ const AGENTS: Record<Exclude<AgentPresetId, "cursor">, Expectation> = {
     promptAsksToSignIn: true,
   },
   codex: { resumes: true, newSession: "asks to sign in" },
+  antigravity: {
+    resumes: true,
+    newSession: "opens",
+    settings: { model: true, effort: true },
+  },
   gemini: { resumes: false, newSession: "asks to sign in" },
   copilot: { resumes: false, newSession: "asks to sign in" },
   // OpenCode answers without a sign-in, from a free model: its prompt would
@@ -133,10 +139,40 @@ describe.each(agents)("%s", (id) => {
       const log = (level: string, ...parts: unknown[]) =>
         logs.push(`${level} ${parts.map(String).join(" ")}`)
       const trail = () => `\n--- log ---\n${logs.slice(-40).join("\n")}`
+      // Antigravity accepts an API key locally; listing MCP tools needs no
+      // model request. Never use real credentials or prompt it in this test.
+      if (id === "antigravity")
+        process.env.GEMINI_API_KEY = "contract-placeholder"
       const launch = await resolveAgentLaunch(
         { kind: "preset", id },
         { log, notify: () => undefined },
       )
+      const installs = join(scratch, "mcp-server", "agents")
+      const roots = existsSync(installs)
+        ? readdirSync(installs).filter((root) => root.startsWith(`${id}-`))
+        : []
+      if (id === "claude" || id === "codex" || id === "pi") {
+        expect(roots).toHaveLength(1)
+        const modules = join(installs, roots[0], "node_modules")
+        expect(existsSync(join(modules, "@openai", "codex"))).toBe(false)
+        expect(
+          existsSync(join(modules, "@earendil-works", "pi-coding-agent")),
+        ).toBe(false)
+        const anthropic = join(modules, "@anthropic-ai")
+        expect(
+          existsSync(anthropic) &&
+            readdirSync(anthropic).some((name) =>
+              name.startsWith("claude-agent-sdk-"),
+            ),
+        ).toBe(false)
+      } else {
+        expect(roots).toEqual([])
+      }
+      const authorization = mcpAuthorizationFor(launch, MCP_TOKEN)
+      const routeState = {
+        conversationId: "contract-conversation",
+        toolsListed: false,
+      }
       let mcpRequests = 0
       const mcp = await startQuestdbMcpHttpServer({
         session: new BridgeSession({
@@ -149,7 +185,7 @@ describe.each(agents)("%s", (id) => {
         routeOf: (route) => {
           if (route !== ROUTE) return null
           mcpRequests++
-          return { conversationId: "contract-conversation" }
+          return routeState
         },
         log,
       })
@@ -169,12 +205,18 @@ describe.each(agents)("%s", (id) => {
 
       try {
         // When it starts
-        const connection = await agent.connection()
+        const connection = await agent.connection().catch((err: unknown) => {
+          throw new Error(`Agent failed to initialize.${trail()}`, {
+            cause: err,
+          })
+        })
 
         // Then it takes the QuestDB tools as an HTTP MCP server, reads
         // images, and can reopen its sessions
         const capabilities = connection.capabilities
-        expect(capabilities.mcpCapabilities?.http, trail()).toBe(true)
+        // agy 1.5.21 omits this capability flag. Verify actual discovery below.
+        if (id !== "antigravity")
+          expect(capabilities.mcpCapabilities?.http, trail()).toBe(true)
         expect(capabilities.promptCapabilities?.image, trail()).toBe(true)
         expect(capabilities.loadSession, trail()).toBe(true)
         expect(Boolean(capabilities.sessionCapabilities?.resume), trail()).toBe(
@@ -189,9 +231,7 @@ describe.each(agents)("%s", (id) => {
               type: "http",
               name: QUESTDB_MCP_SERVER_NAME,
               url: mcp.urlFor(ROUTE),
-              headers: [
-                { name: "Authorization", value: `Bearer ${MCP_TOKEN}` },
-              ],
+              headers: [{ name: "Authorization", value: authorization }],
             },
           ],
         })
@@ -216,7 +256,11 @@ describe.each(agents)("%s", (id) => {
 
         // And it connects to the QuestDB MCP server with the token it got
         expect(
-          await waitFor(() => mcpRequests > 0, MCP_TIMEOUT_MS),
+          await waitFor(
+            () =>
+              id === "antigravity" ? routeState.toolsListed : mcpRequests > 0,
+            MCP_TIMEOUT_MS,
+          ),
           `no request reached the QuestDB MCP server${trail()}`,
         ).toBe(true)
         expect(
@@ -243,6 +287,7 @@ describe.each(agents)("%s", (id) => {
           expect(isAuthError(error), `${String(error)}${trail()}`).toBe(true)
         }
       } finally {
+        if (id === "antigravity") delete process.env.GEMINI_API_KEY
         await agent.stop()
         await mcp.stop()
       }

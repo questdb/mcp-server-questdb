@@ -35,6 +35,7 @@ const tempFolder = (): string => {
 // The MCP server's home in a temporary folder, with only `npm` from `bin` on
 // the PATH, beside the system's own tools.
 const isolate = (bin: string): void => {
+  vi.stubEnv("HOME", tempFolder())
   vi.stubEnv("QUESTDB_MCP_SERVER_HOME", tempFolder())
   vi.stubEnv("PATH", [bin, "/bin", "/usr/bin"].join(delimiter))
 }
@@ -49,6 +50,7 @@ const fakeNpm = (script: string): { calls: () => string[] } => {
     `#!/bin/sh\necho "$*" >> "${callsFile}"\n${script}\n`,
   )
   chmodSync(join(bin, "npm"), 0o755)
+  writeFileSync(join(bin, "claude"), "", { mode: 0o755 })
   isolate(bin)
   return {
     calls: () =>
@@ -133,7 +135,7 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
 
     // Then
     await expect(installing).rejects.toThrow(
-      "npm could not install it: 404 Not Found - GET https://registry.npmjs.org/x - Not found",
+      "npm could not install the ACP adapter: 404 Not Found - GET https://registry.npmjs.org/x - Not found",
     )
   })
 
@@ -150,9 +152,12 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     // Then
     expect(npm.calls()).toHaveLength(1)
     expect(firstNotify).toHaveBeenCalledWith(
-      `Installing Claude Code (@agentclientprotocol/claude-agent-acp@${agentInstallOf("claude").version}). This runs once and can take a minute.`,
+      `Installing the Claude Code ACP adapter (@agentclientprotocol/claude-agent-acp@${agentInstallOf("claude").version}).`,
     )
     expect(secondNotify).not.toHaveBeenCalled()
+    expect(first.env.CLAUDE_CODE_EXECUTABLE).toEqual(
+      join(process.env.PATH!.split(delimiter)[0], "claude"),
+    )
     expect(second).toEqual(first)
   })
 
@@ -169,7 +174,7 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
 
     // Then
     expect(notify).toHaveBeenCalledWith(
-      "Installing Claude Code again: some of its files are missing.",
+      "Reinstalling the Claude Code ACP adapter because its executable is missing.",
     )
     expect(npm.calls()).toHaveLength(2)
     expect(resolved.args[0]).toBe(entry)
@@ -185,7 +190,7 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
 
     // Then
     await expect(resolving).rejects.toThrow(
-      "Claude Code was installed, but its program is missing.",
+      "The Claude Code ACP adapter is missing its executable after installation.",
     )
   })
 })

@@ -1,9 +1,12 @@
-import { existsSync } from "node:fs"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname } from "node:path"
 import {
+  AGENT_FLAGS,
+  ALL_AGENT_IDS,
+  installedFirst,
   AGENT_PRESETS,
+  findAgentCli,
   isAgentPresetId,
   type AgentPresetId,
 } from "./agentPresets.js"
@@ -13,40 +16,13 @@ import { lastAgentPath } from "./bridgeHome.js"
 // `connect` without --agent asks which agent to run. Agents the user already
 // uses come first, and the last choice is preselected, so it is one Enter.
 
-// Folders an agent's own CLI creates on first use.
-const signsOf = (
-  id: AgentPresetId,
-  home: string,
-  env: NodeJS.ProcessEnv,
-): string[] => {
-  switch (id) {
-    case "claude":
-      return [env.CLAUDE_CONFIG_DIR ?? join(home, ".claude")]
-    case "codex":
-      return [env.CODEX_HOME ?? join(home, ".codex")]
-    case "gemini":
-      return [join(home, ".gemini")]
-    case "copilot":
-      return [join(home, ".copilot")]
-    case "cursor":
-      return [join(home, ".cursor")]
-    case "opencode":
-      return [
-        join(home, ".config", "opencode"),
-        join(home, ".local", "share", "opencode"),
-      ]
-    case "pi":
-      return [join(home, ".pi")]
-  }
-}
-
 export const installedAgents = (
   home: string = homedir(),
   env: NodeJS.ProcessEnv = process.env,
 ): Set<AgentPresetId> =>
   new Set(
-    (Object.keys(AGENT_PRESETS) as AgentPresetId[]).filter((id) =>
-      signsOf(id, home, env).some((path) => existsSync(path)),
+    ALL_AGENT_IDS.filter((id) =>
+      findAgentCli(id, home, env),
     ),
   )
 
@@ -63,12 +39,7 @@ export const agentOptionsOf = (
   found: Set<AgentPresetId>,
   last: AgentPresetId | null,
 ): { options: AgentOption[]; preselected: AgentPresetId | undefined } => {
-  const ids = Object.keys(AGENT_PRESETS) as AgentPresetId[]
-  const ordered = [
-    ...ids.filter((id) => found.has(id)),
-    ...ids.filter((id) => !found.has(id)),
-  ]
-  const options = ordered.map((id) => ({
+  const options = installedFirst(found).map((id) => ({
     id,
     label: AGENT_PRESETS[id].label,
     installed: found.has(id),
@@ -102,9 +73,7 @@ export const writeLastAgent = async (
   }
 }
 
-export const NO_TTY_AGENT_ERROR = `connect cannot ask which agent to run here. Name it with --agent: ${Object.keys(
-  AGENT_PRESETS,
-).join(", ")}.`
+export const NO_TTY_AGENT_ERROR = `connect cannot ask which agent to run here. Name it with --agent: ${AGENT_FLAGS.join(", ")}.`
 
 // The question, for @inquirer/prompts' select.
 export const agentQuestionOf = (
@@ -115,6 +84,7 @@ export const agentQuestionOf = (
   return {
     message: "Select an agent to use in QuestDB Web Console",
     default: preselected,
+    pageSize: options.length,
     choices: options.map((option) => ({
       value: option.id,
       name: option.installed

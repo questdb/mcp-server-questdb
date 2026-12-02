@@ -271,6 +271,22 @@ const app = acp
       return { stopReason: "end_turn" }
     }
     cancelled.delete(sessionId)
+    if (prompt === "retry") {
+      await client.notify("session/update", text(sessionId, "Partial"))
+      await client.notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Retrying" },
+          _meta: { retry: true },
+        },
+      })
+      const restart = text(sessionId, "New")
+      restart.update._meta = { retry: true, reset: true }
+      await client.notify("session/update", restart)
+      await client.notify("session/update", text(sessionId, " response"))
+      return { stopReason: "end_turn" }
+    }
 
     if (prompt.includes("auth")) {
       throw acp.RequestError.authRequired()

@@ -18,6 +18,7 @@ const NOTICE_SEVERITIES: ReadonlySet<string> = new Set([
 // dropped on purpose.
 export const toAgentUpdate = (
   update: acp.SessionUpdate,
+  agentId?: string,
 ): AgentUpdate | null => {
   switch (update.sessionUpdate) {
     case "agent_message_chunk": {
@@ -27,6 +28,14 @@ export const toAgentUpdate = (
         : { kind: "message_chunk", messageId: update.messageId ?? null, text }
     }
     case "agent_thought_chunk":
+      if (agentId === "gemini" && update._meta?.retry === true) {
+        return {
+          kind: "notice",
+          severity: "warning",
+          title: "Gemini CLI is retrying the response",
+          description: "The previous response was interrupted.",
+        }
+      }
       return update.content.type === "text"
         ? { kind: "thought_chunk", text: update.content.text }
         : null
@@ -80,11 +89,18 @@ export const toAgentUpdate = (
     // - session_info_update: not shown;
     // - compaction_update, compaction_summary_chunk: sent only to clients
     //   that advertise compaction support.
+    // - plan_update, plan_removed and subagent messages require capabilities
+    //   the bridge does not advertise.
     case "user_message_chunk":
     case "config_option_update":
     case "current_mode_update":
     case "available_commands_update":
     case "session_info_update":
+    case "plan_update":
+    case "plan_removed":
+    case "subagent_update":
+    case "session_message":
+    case "session_message_chunk":
     case "compaction_update":
     case "compaction_summary_chunk":
       return null

@@ -31,9 +31,9 @@ const startServer = async (
     token: TOKEN,
     routeOf: (route) =>
       route === ROUTE
-        ? { conversationId: "conversation-1" }
+        ? { conversationId: "conversation-1", toolsListed: false }
         : route === UNCLAIMED_ROUTE
-          ? { conversationId: null }
+          ? { conversationId: null, toolsListed: false }
           : null,
     log: () => undefined,
   })

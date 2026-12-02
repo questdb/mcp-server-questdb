@@ -70,18 +70,23 @@ export const AGENT_MODE_NOT_PAIRED_RECOVERY =
   `Retry this tool once after a short wait; if it fails again, stop and tell ` +
   `the user that the Web Console is disconnected.`
 
+export type QuestdbMcpRoute = {
+  conversationId: string | null
+  toolsListed: boolean
+}
+
 type QuestdbMcpHttpServerConfig = {
   session: BridgeSession
   token: string
   // Resolves the route segment of a session's MCP URL; null for an unknown
   // route. A known route has no conversation until one claims its session.
-  routeOf: (route: string) => { conversationId: string | null } | null
+  routeOf: (route: string) => QuestdbMcpRoute | null
   log: Log
 }
 
 const createQuestdbMcpServer = (
   { session, log }: QuestdbMcpHttpServerConfig,
-  conversationId: string | null,
+  route: QuestdbMcpRoute,
 ) => {
   const server = new Server(
     { name: "questdb", version: MCP_BRIDGE_VERSION },
@@ -90,9 +95,11 @@ const createQuestdbMcpServer = (
       instructions: AGENT_MODE_INSTRUCTIONS,
     },
   )
-  server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: session.getAdvertisedTools().map(withAnnotations),
-  }))
+  server.setRequestHandler(ListToolsRequestSchema, () => {
+    const tools = session.getAdvertisedTools().map(withAnnotations)
+    route.toolsListed = tools.length > 0
+    return { tools }
+  })
   server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const { name } = req.params
     const args = req.params.arguments ?? {}
@@ -105,7 +112,7 @@ const createQuestdbMcpServer = (
         name,
         args,
         extra.signal,
-        conversationId ?? undefined,
+        route.conversationId ?? undefined,
       )
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err)
@@ -194,9 +201,10 @@ export const startQuestdbMcpHttpServer = (
       return respondWith(res, 403, "Host not allowed", config.log)
     }
     const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname
-    const route = path.startsWith(MCP_PATH_PREFIX)
-      ? config.routeOf(path.slice(MCP_PATH_PREFIX.length))
-      : null
+    // Clients can probe for OAuth metadata outside the MCP endpoint.
+    if (!path.startsWith(MCP_PATH_PREFIX))
+      return respondWith(res, 404, "Not found")
+    const route = config.routeOf(path.slice(MCP_PATH_PREFIX.length))
     if (!route) return respondWith(res, 404, "Not found", config.log)
     if (!hasValidBearer(req, config.token)) {
       return respondWith(res, 401, "Unauthorized", config.log)
@@ -207,7 +215,7 @@ export const startQuestdbMcpHttpServer = (
       return respondWith(res, 413, "Request too large")
     }
 
-    const server = createQuestdbMcpServer(config, route.conversationId)
+    const server = createQuestdbMcpServer(config, route)
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

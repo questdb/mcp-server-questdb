@@ -1,7 +1,7 @@
 # QuestDB MCP Server
 
-An MCP server that connects coding agents (Claude Code, Codex, Gemini CLI,
-GitHub Copilot, Cursor, OpenCode, Pi) to a running QuestDB Web Console. The
+An MCP server that connects coding agents (Claude Code, Codex, Cursor, Antigravity,
+OpenCode, Pi, GitHub Copilot, Gemini CLI) to a running QuestDB Web Console. The
 agent gets tools to create notebook cells, run queries, and build charts.
 Every action executes in the browser against your already-established
 QuestDB session.
@@ -28,12 +28,16 @@ It asks which agent to run, with the agents you already use first and your
 last choice preselected. `--agent codex` skips the question; a script must
 name the agent.
 
-1. The MCP server installs the agent's pinned [ACP](https://agentclientprotocol.com)
-   package on first use, into `~/.questdb/mcp-server/agents`. The versions
-   and the full dependency trees are locked in
-   `src/consts/agent-installs.json`; `npm ci` installs exactly that tree.
-   This first run needs npm, which comes with Node.js, and internet access.
-   An install whose files go missing is installed again.
+1. Install and sign in to the coding agent you want to use. The bridge looks for
+   its executable on PATH and in known user install directories. If it cannot
+   find the selected CLI, the command exits. Cursor, Antigravity, OpenCode,
+   GitHub Copilot, and Gemini CLI run their own ACP mode directly. Claude Code, Codex, and Pi
+   also need an ACP adapter. On first use the bridge downloads the pinned adapter
+   into `~/.questdb/mcp-server/agents`. Claude Code and Codex use the selected
+   executable; Pi loads the SDK from the user's Pi installation. Pi's adapter
+   requires Node.js 22.19 or later and a Pi SDK version from 1.3.0 up to 2.0.0
+   (exclusive). Adapter installation requires npm, and Codex archive extraction
+   also uses tar.
 2. It starts the agent and prints a link. Open it and accept the
    connection; the AI Assistant opens with the agent selected.
 3. Pick the agent's model and effort in the AI Assistant, next to the message box.
@@ -45,11 +49,23 @@ The agent runs in `~/.questdb/mcp-server/workspace` unless you pass
 | ---------- | -------------- | --------------------------------------- | ------------------------------------------------------ |
 | `claude`   | Claude Code    | `@agentclientprotocol/claude-agent-acp` | `claude`, then /login; or `ANTHROPIC_API_KEY`          |
 | `codex`    | Codex          | `@agentclientprotocol/codex-acp`        | `codex login`; or `OPENAI_API_KEY`                     |
-| `gemini`   | Gemini CLI     | `@google/gemini-cli --acp`              | `npx @google/gemini-cli` once; or `GEMINI_API_KEY`     |
-| `copilot`  | GitHub Copilot | `@github/copilot --acp`                 | `npx @github/copilot login`                            |
 | `cursor`   | Cursor         | your own Cursor CLI, `cursor-agent acp` | `cursor-agent login`; or `CURSOR_API_KEY`              |
-| `opencode` | OpenCode       | `opencode-ai`, `opencode acp`           | none for its free models; `npx opencode-ai auth login` |
+| `agy` | Antigravity | `agy acp` | Sign in with `agy`, or export `GEMINI_API_KEY` before running `connect` |
+| `opencode` | OpenCode       | `opencode-ai`, `opencode acp`           | `opencode auth login` for providers that require it |
 | `pi`       | Pi             | `@openma/pi-acp`                        | `pi`, then /login; or its provider's API key           |
+| `copilot`  | GitHub Copilot | `@github/copilot --acp`                 | `copilot login`                            |
+| `gemini`   | Gemini CLI     | `@google/gemini-cli --acp`              | Sign in through Gemini CLI or set `GEMINI_API_KEY`     |
+
+Antigravity CLI 1.5.0 or later includes ACP. When `GEMINI_API_KEY` is set in
+the terminal running `connect`, the bridge selects Antigravity's Gemini API
+key sign-in method. Otherwise Antigravity uses its existing sign-in.
+
+For Gemini CLI, `connect` checks workspace trust before starting the agent
+or opening the Web Console. Choose **Trust for this connection** for temporary
+access, or **Always trust this folder in Gemini** to save the workspace in
+Gemini’s trusted folders and skip the question on future connections.
+If a saved **Do not trust** rule applies, the prompt identifies it.
+Press Enter to cancel.
 
 The agent works like it does in its own CLI: whatever it asks permission for,
 the MCP server approves, so file edits and commands run without asking you.
@@ -97,8 +113,8 @@ npx @questdb/mcp-server-questdb setup
 
 It walks you through two steps:
 
-1. **Pick agents**: multi-select from the ones it detects (Claude Code,
-   Codex, Gemini CLI, Cursor, OpenCode, Pi).
+1. **Pick agents**: choose from Claude Code, Codex, Cursor, Antigravity, OpenCode,
+   Pi, GitHub Copilot, and Gemini CLI. Detected agents appear first and are preselected.
 2. **Review settings**: optionally override `CONSOLE_ORIGIN` and
    `MCP_BRIDGE_PORT`; press Enter to keep the defaults.
 

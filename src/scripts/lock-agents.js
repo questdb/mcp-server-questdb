@@ -11,14 +11,12 @@ import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
-// The Cursor preset runs the user's own Cursor CLI, so it is not pinned here.
+// Only CLIs without built-in ACP need a bridge-managed adapter.
 const ADAPTERS = {
-  claude: { name: "@agentclientprotocol/claude-agent-acp", version: "0.107.3" },
-  codex: { name: "@agentclientprotocol/codex-acp", version: "2.7.0" },
-  pi: { name: "@openma/pi-acp", version: "0.1.8" },
-  gemini: { name: "@google/gemini-cli", version: "0.68.0" },
-  copilot: { name: "@github/copilot", version: "1.0.113" },
-  opencode: { name: "opencode-ai", version: "1.19.6" },
+  claude: { name: "@agentclientprotocol/claude-agent-acp", version: "0.113.0" },
+  codex: { name: "@agentclientprotocol/codex-acp", version: "2.12.1" },
+  // The ACP SDK needs its zod peer. Pi itself is supplied by the user.
+  pi: { name: "@openma/pi-acp", version: "0.1.9", peers: { zod: "4.6.7" } },
 }
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -29,28 +27,30 @@ const npm = process.platform === "win32" ? "npm.cmd" : "npm"
 // from the failure as well.
 const runAudit = (dir) => {
   try {
-    return execFileSync(npm, ["audit", "--json"], { cwd: dir }).toString()
+    return execFileSync(npm, ["audit", "--omit=optional", "--json"], { cwd: dir }).toString()
   } catch (err) {
     return err.stdout?.toString() ?? ""
   }
 }
 
-const lockAdapter = ({ name, version }) => {
+const lockAdapter = ({ name, version, peers }) => {
   const dir = mkdtempSync(join(tmpdir(), "questdb-agent-lock-"))
   try {
     const packageJson = {
       name: "questdb-agent-adapter",
       private: true,
-      dependencies: { [name]: version },
+      dependencies: { [name]: version, ...peers },
     }
     writeFileSync(join(dir, "package.json"), JSON.stringify(packageJson))
     execFileSync(
       npm,
-      ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"],
+      ["install", "--package-lock-only", "--legacy-peer-deps", "--ignore-scripts", "--no-audit", "--no-fund"],
       { cwd: dir, stdio: "inherit", shell: process.platform === "win32" },
     )
     const audit = JSON.parse(runAudit(dir) || "{}")
-    const findings = audit.metadata?.vulnerabilities ?? {}
+    const findings = audit.metadata?.vulnerabilities
+    if (!findings) throw new Error(`npm audit did not return a report for ${name}@${version}`)
+    console.log(`${name}@${version}: ${JSON.stringify(findings)}`)
     if ((findings.high ?? 0) + (findings.critical ?? 0) > 0) {
       throw new Error(`${name}@${version} has high/critical advisories: ${JSON.stringify(findings)}`)
     }

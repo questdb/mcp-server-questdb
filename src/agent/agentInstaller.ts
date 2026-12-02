@@ -1,4 +1,6 @@
-import { spawn } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
+import { createHash } from "node:crypto"
+import { promisify } from "node:util"
 import { existsSync } from "node:fs"
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
@@ -68,7 +70,15 @@ const runNpmCi = (cwd: string, log: Log): Promise<void> =>
     const isWindows = process.platform === "win32"
     const child = spawn(
       isWindows ? "npm.cmd" : "npm",
-      ["ci", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev"],
+      [
+        "ci",
+        "--ignore-scripts",
+        "--no-audit",
+        "--no-fund",
+        "--omit=dev",
+        "--legacy-peer-deps",
+        "--omit=optional",
+      ],
       { cwd, stdio: ["ignore", "pipe", "pipe"], shell: isWindows },
     )
     const output: string[] = []
@@ -86,9 +96,75 @@ const runNpmCi = (cwd: string, log: Log): Promise<void> =>
       if (isWindows && /is not recognized/i.test(text)) {
         return reject(new Error(NPM_MISSING))
       }
-      reject(new Error(`npm could not install it: ${npmFailureReason(text)}`))
+      reject(
+        new Error(
+          `npm could not install the ACP adapter: ${npmFailureReason(text)}`,
+        ),
+      )
     })
   })
+
+// codex-acp ships its complete adapter in dist/index.js. Installing its
+// declared dependency tree would also install Codex. Extract just the adapter
+// from the same integrity-locked npm release instead.
+const exec = promisify(execFile)
+const installCodexAdapter = async (
+  dir: string,
+  install: AgentInstall,
+): Promise<void> => {
+  const packages = install.packageLock.packages as Record<
+    string,
+    { integrity: string }
+  >
+  const expected = packages[`node_modules/${install.package}`].integrity
+  const windows = process.platform === "win32"
+  const spec = `${install.package}@${install.version}`
+  try {
+    await exec(
+      windows ? "npm.cmd" : "npm",
+      ["pack", "--ignore-scripts", "--json", spec],
+      { cwd: dir, shell: windows },
+    )
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT")
+      throw new Error(NPM_MISSING, { cause: err })
+    throw new Error(
+      `Could not download the Codex ACP adapter. Check your npm registry connection and try again.`,
+      { cause: err },
+    )
+  }
+  const archive = join(
+    dir,
+    `agentclientprotocol-codex-acp-${install.version}.tgz`,
+  )
+  if (!existsSync(archive))
+    throw new Error("npm returned an unexpected Codex ACP adapter archive.")
+  const digest = createHash("sha512")
+    .update(await readFile(archive))
+    .digest("base64")
+  if (`sha512-${digest}` !== expected)
+    throw new Error(
+      "The Codex ACP adapter download failed its integrity check. Try again.",
+    )
+  const dest = join(dir, "node_modules", install.package)
+  await mkdir(dest, { recursive: true })
+  try {
+    await exec("tar", [
+      "-xf",
+      archive,
+      "-C",
+      dest,
+      "--strip-components=1",
+      "package/package.json",
+      "package/dist/index.js",
+    ])
+  } catch {
+    throw new Error(
+      "Could not unpack the Codex ACP adapter. Make sure tar is available on PATH and try again.",
+    )
+  }
+  await rm(archive)
+}
 
 // The entry script an installed package declares as its executable; null
 // when the install is missing it.
@@ -146,7 +222,8 @@ export const ensureAgentInstalled = async (
         join(staging, "package-lock.json"),
         JSON.stringify(install.packageLock),
       )
-      await runNpmCi(staging, log)
+      if (id === "codex") await installCodexAdapter(staging, install)
+      else await runNpmCi(staging, log)
       await writeFile(join(staging, INSTALLED_MARKER), install.version)
       if (replace || !isAgentInstalled(id, install)) {
         // A root without the marker is an interrupted install; replace it.
