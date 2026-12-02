@@ -12,7 +12,7 @@
         "developerName": "QuestDB",
         "shortDescription": "Query QuestDB, build notebooks",
         "websiteURL": "https://questdb.com",
-        "privacyPolicyURL": "https://github.com/questdb/mcp-server-questdb/blob/73d176545ac5a8df492e8c85ca9fb6b147c8f1bf/chatgpt/PRIVACY.md",
+        "privacyPolicyURL": "https://github.com/questdb/mcp-server-questdb/blob/master/chatgpt/PRIVACY.md",
         "termsOfServiceURL": "https://questdb.com/terms/"
       }
     }
