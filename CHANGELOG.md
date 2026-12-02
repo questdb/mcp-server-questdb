@@ -5,7 +5,7 @@ All notable changes to `@questdb/mcp-server-questdb` (formerly
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
-## 0.5.1 - 2026-12-02
+## Unreleased
 ### Added
 
 - ChatGPT Desktop plugin packaging, including a local MCP configuration and integration privacy notice.
