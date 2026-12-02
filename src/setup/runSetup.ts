@@ -60,7 +60,7 @@ const runEnvAndConfirm = async (
         message: "MCP_BRIDGE_PORT",
         default: values.port,
         description:
-          "Port for the bridge to bind. Auto-allocates a free port by default",
+          "Port for the MCP server to bind. Auto-allocates a free port by default",
         validate: validatePort,
         theme: brandTheme,
       })
@@ -126,8 +126,8 @@ export const runSetup = async (): Promise<number> => {
   out(
     gray(
       DISTRIBUTION_CHANNEL === "standalone"
-        ? `  Pinning bridge v${MCP_BRIDGE_VERSION} (${selfPath()}) — must match the version your QuestDB Web Console expects.`
-        : `  Pinning bridge v${MCP_BRIDGE_VERSION} — must match the version your QuestDB Web Console expects.`,
+        ? `  Pinning MCP server v${MCP_BRIDGE_VERSION} (${selfPath()}) — must match the version your QuestDB Web Console expects.`
+        : `  Pinning MCP server v${MCP_BRIDGE_VERSION} — must match the version your QuestDB Web Console expects.`,
     ) + "\n\n",
   )
 

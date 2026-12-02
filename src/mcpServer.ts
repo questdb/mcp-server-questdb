@@ -36,12 +36,12 @@ const SERVER_INSTRUCTIONS = [
   "════════════════════ PAIRING FLOW — READ FIRST ════════════════════",
   "",
   "Before ANY functional tool works, the user must pair their browser",
-  "to this bridge. Once the Web Console URL is known, complete the",
+  "to this MCP server. Once the Web Console URL is known, complete the",
   "three steps below in order in the same turn.",
   "",
   "  STEP 1 — Call `get_pairing_credentials`.",
   "    Pass console_origin only when the user supplied their QuestDB Web Console URL.",
-  "    Otherwise omit it so the bridge can use its configured origin. Never guess.",
+  "    Otherwise omit it so the MCP server can use its configured origin. Never guess.",
   "    On console_origin_required, ask the user for their Web Console",
   "    URL and wait for their reply before retrying. Surface any other origin error before continuing.",
   "    On receipt of credentials, the response includes: deepLink, wsUrl, token, userMessage,",
@@ -195,7 +195,7 @@ export const dispatchToolCall = async (
         {
           type: "text",
           text:
-            "INTERNAL_ERROR: the bridge failed to forward this call. " +
+            "INTERNAL_ERROR: the MCP server failed to forward this call. " +
             "Retry; if the failure persists, refresh the browser tab.",
         },
       ],

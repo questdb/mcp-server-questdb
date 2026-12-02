@@ -47,11 +47,11 @@ const LAUNCH =
     ? `node ${commandArg(selfPath())}`
     : `npx ${BRIDGE_PACKAGE}`
 
-const USAGE = `${BRIDGE_PACKAGE} — bridge coding agents to a running QuestDB Web Console.
+const USAGE = `${BRIDGE_PACKAGE} — connect coding agents to a running QuestDB Web Console.
 
 Usage:
-  ${LAUNCH} [start]    Start the bridge (default when no command is given)
-  ${LAUNCH} setup      Configure the bridge for your coding agents (interactive)
+  ${LAUNCH} [start]    Start the MCP server (default when no command is given)
+  ${LAUNCH} setup      Configure the MCP server for your coding agents (interactive)
   ${LAUNCH} upgrade    Re-pin existing coding-agent configs to this version
   ${LAUNCH} --version  Print the version and exit
   ${LAUNCH} --help     Print this help and exit

@@ -238,8 +238,8 @@ export class BridgeSession {
         return {
           reason: "console_origin_conflict",
           userMessage: this.config.consoleOrigin !== undefined
-            ? `CONSOLE_ORIGIN is set to ${this.consoleUrl.origin}. Update it and restart the bridge to use another origin.`
-            : `This bridge is pairing with ${this.consoleUrl.origin}. Restart it to pair with another origin.`,
+            ? `CONSOLE_ORIGIN is set to ${this.consoleUrl.origin}. Update it and restart the MCP server to use another origin.`
+            : `This MCP server is pairing with ${this.consoleUrl.origin}. Restart it to pair with another origin.`,
         }
       }
       // One token belongs to one console origin for the lifetime of this bridge.
