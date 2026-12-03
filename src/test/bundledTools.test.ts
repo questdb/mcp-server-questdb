@@ -96,7 +96,8 @@ describe("bundledTools", () => {
       "queries",
       "right_axis",
       "horizontal",
-      "thresholds",
+      "references",
+      "single_query",
     ])
     const props = tool.inputSchema.properties as Record<string, unknown>
     const queries = props.queries as { items: { required: string[] } }
@@ -108,7 +109,6 @@ describe("bundledTools", () => {
       "axis",
       "enabled",
       "name",
-      "events",
       "heatmap",
       "band",
       "range",
@@ -174,9 +174,7 @@ describe("bundledTools", () => {
       (t) => t.name === "set_cell_chart_config",
     )
     if (!tool) throw new Error("set_cell_chart_config missing")
-    const validate = new AjvJsonSchemaValidator().getValidator(
-      tool.inputSchema,
-    )
+    const validate = new AjvJsonSchemaValidator().getValidator(tool.inputSchema)
     const query = {
       type: "line",
       y_columns: ["v"],
@@ -185,7 +183,6 @@ describe("bundledTools", () => {
       axis: null,
       enabled: null,
       name: null,
-      events: null,
       heatmap: null,
       band: null,
       range: null,
@@ -202,8 +199,22 @@ describe("bundledTools", () => {
       x_column: null,
       queries: [query],
       right_axis: null,
+      single_query: null,
       horizontal: null,
-      thresholds: null,
+      references: [
+        {
+          type: "band",
+          kind: "time",
+          axis: "x",
+          source: 1,
+          from: "start",
+          to: "end",
+          value: null,
+          label: null,
+          labelColumn: "deployment",
+          color: "olive",
+        },
+      ],
     })
 
     // Then
