@@ -113,6 +113,7 @@ describe("bundledTools", () => {
       "heatmap",
       "color_scale",
       "series_colors",
+      "category_colors",
       "role_colors",
       "band",
       "range",
@@ -190,6 +191,7 @@ describe("bundledTools", () => {
       heatmap: null,
       color_scale: null,
       series_colors: null,
+      category_colors: null,
       role_colors: null,
       band: null,
       range: null,
@@ -256,6 +258,7 @@ describe("bundledTools", () => {
       name: null,
       heatmap: null,
       color_scale: null,
+      category_colors: null,
       band: { lower: "bid", upper: "ask" },
       range: null,
       box: null,
@@ -289,6 +292,82 @@ describe("bundledTools", () => {
     // Then only the named hues are accepted
     expect(named.valid).toBe(true)
     expect(invalid.valid).toBe(false)
+  })
+
+  it("validates category hues and bindings on patch and bulk tools", () => {
+    // Given the JSON schemas bundled for the patch and bulk tool surfaces
+    const schemaOf = (name: string) => {
+      const tool = BUNDLED_FUNCTIONAL_TOOLS.find((tool) => tool.name === name)
+      if (!tool) throw new Error(name + " missing")
+      return tool.inputSchema
+    }
+    const validator = new AjvJsonSchemaValidator()
+    const chart = schemaOf("set_cell_chart_config")
+    const visuals = schemaOf("set_cell_visual")
+    const bulk = schemaOf("apply_notebook_state")
+    type Shape = {
+      properties: Record<string, Shape>
+      required: string[]
+      items: Shape
+    }
+    const chartQuery = (chart as unknown as Shape).properties.queries.items
+    const visualShape = (visuals as unknown as Shape).properties.visual
+    const bulkChart = (bulk as unknown as Shape).properties.cells.items
+      .properties.chart_config
+    const blankRecord = ({ required }: Shape) =>
+      Object.fromEntries(required.map((key) => [key, null]))
+    const query = {
+      ...blankRecord(chartQuery),
+      type: "pie",
+      y_columns: ["volume"],
+      category_colors: [
+        { column: "asset", metric: null, value: "", color: "orange" },
+      ],
+    }
+    const visual = {
+      ...blankRecord(visualShape),
+      type: "volumeProfile",
+      category_colors: [
+        { source: 0, column: "asset", to: null, value: null, color: "purple" },
+        { source: 0, column: "asset", to: null, value: "", color: "orange" },
+      ],
+      bar_colors: [{ source: 1, color: "pink" }],
+    }
+
+    // When setting or clearing a typed pin, or passing a raw color
+    const setChart = validator.getValidator(chart)
+    const setVisual = validator.getValidator(visuals)
+    const chartPatch = {
+      ...blankRecord(chart as unknown as Shape),
+      buffer_id: 1,
+      cell_id: "chart",
+    }
+    expect(setChart({ ...chartPatch, queries: [query] }).valid).toBe(true)
+    expect(
+      setChart({ ...chartPatch, queries: [{ ...query, category_colors: [] }] })
+        .valid,
+    ).toBe(true)
+    expect(setVisual({ buffer_id: 1, cell_id: "chart", visual }).valid).toBe(
+      true,
+    )
+    expect(
+      setVisual({
+        buffer_id: 1,
+        cell_id: "chart",
+        visual: { ...visual, bar_colors: [{ source: 0, color: "#abcdef" }] },
+      }).valid,
+    ).toBe(false)
+
+    // Then the bulk surface carries the exact same field definitions
+    expect(
+      bulkChart.properties.queries.items.properties.category_colors,
+    ).toEqual(chartQuery.properties.category_colors)
+    expect(bulkChart.properties.visual.properties.category_colors).toEqual(
+      visualShape.properties.category_colors,
+    )
+    expect(bulkChart.properties.visual.properties.bar_colors).toEqual(
+      visualShape.properties.bar_colors,
+    )
   })
 
   it("validates a named World map point hue", () => {
