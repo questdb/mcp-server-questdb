@@ -402,6 +402,46 @@ describe("bundledTools", () => {
     expect(check("#abcdef").valid).toBe(false)
   })
 
+  it("exposes the same Gauge and Bullet base hue in the visual and bulk tools", () => {
+    // Given both bundled schemas for editing a visual
+    const schemaOf = (name: string) => {
+      const tool = BUNDLED_FUNCTIONAL_TOOLS.find((tool) => tool.name === name)
+      if (!tool) throw new Error(`${name} missing`)
+      return tool.inputSchema
+    }
+    type Shape = {
+      properties: Record<string, Shape>
+      required: string[]
+      items: Shape
+    }
+    const setVisual = schemaOf("set_cell_visual")
+    const visual = (setVisual as unknown as Shape).properties.visual
+    const bulkVisual = (schemaOf("apply_notebook_state") as unknown as Shape)
+      .properties.cells.items.properties.chart_config.properties.visual
+    const defaults = Object.fromEntries(
+      visual.required.map((field) => [field, null]),
+    )
+    const validate = new AjvJsonSchemaValidator().getValidator(setVisual)
+
+    // When setting a fallback hue, clearing it, or passing an unknown hue
+    const check = (type: string, base_color: string | null) =>
+      validate({
+        buffer_id: 1,
+        cell_id: "reading",
+        visual: { ...defaults, type, base_color },
+      })
+
+    // Then only named hues and Default are accepted and the field definitions agree
+    expect(check("gauge", "purple").valid).toBe(true)
+    expect(check("bullet", "teal").valid).toBe(true)
+    expect(check("bullet", null).valid).toBe(true)
+    expect(check("gauge", "future-hue").valid).toBe(false)
+    expect(bulkVisual.properties.base_color).toEqual(
+      visual.properties.base_color,
+    )
+    expect(bulkVisual.required).toContain("base_color")
+  })
+
   it("validates named Scatter ramps and rejects unsupported palette IDs", () => {
     // Given a chart patch without changes to query mappings
     const tool = BUNDLED_FUNCTIONAL_TOOLS.find(
