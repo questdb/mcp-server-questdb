@@ -96,6 +96,7 @@ describe("bundledTools", () => {
       "queries",
       "right_axis",
       "horizontal",
+      "scatter_color_scales",
       "references",
       "single_query",
     ])
@@ -110,6 +111,7 @@ describe("bundledTools", () => {
       "enabled",
       "name",
       "heatmap",
+      "color_scale",
       "band",
       "range",
       "box",
@@ -184,6 +186,7 @@ describe("bundledTools", () => {
       enabled: null,
       name: null,
       heatmap: null,
+      color_scale: null,
       band: null,
       range: null,
       box: null,
@@ -201,6 +204,7 @@ describe("bundledTools", () => {
       right_axis: null,
       single_query: null,
       horizontal: null,
+      scatter_color_scales: null,
       references: [
         {
           type: "band",
@@ -219,5 +223,40 @@ describe("bundledTools", () => {
 
     // Then
     expect(result.valid).toBe(true)
+  })
+
+  it("validates named Scatter ramps and rejects unsupported palette IDs", () => {
+    // Given a chart patch without changes to query mappings
+    const tool = BUNDLED_FUNCTIONAL_TOOLS.find(
+      (t) => t.name === "set_cell_chart_config",
+    )
+    if (!tool) throw new Error("set_cell_chart_config missing")
+    const validate = new AjvJsonSchemaValidator().getValidator(tool.inputSchema)
+    const patch = {
+      buffer_id: 1,
+      cell_id: "c",
+      x_column: null,
+      queries: null,
+      right_axis: null,
+      single_query: null,
+      horizontal: null,
+      references: null,
+    }
+
+    // When supplying a named ramp, clearing the list, or supplying an unknown ID
+    const named = validate({
+      ...patch,
+      scatter_color_scales: [{ column: "humidity", color: "purple" }],
+    })
+    const clear = validate({ ...patch, scatter_color_scales: [] })
+    const invalid = validate({
+      ...patch,
+      scatter_color_scales: [{ column: "humidity", color: "#abcdef" }],
+    })
+
+    // Then the bridge accepts both write operations and rejects a raw color
+    expect(named.valid).toBe(true)
+    expect(clear.valid).toBe(true)
+    expect(invalid.valid).toBe(false)
   })
 })
