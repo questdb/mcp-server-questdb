@@ -39,6 +39,21 @@ describe("bundledTools", () => {
     expect(BUNDLED_TOOL_NAMES.has("apply_notebook_state")).toBe(true)
   })
 
+  it("exposes Edit and Preview as the notebook display modes", () => {
+    const tool = BUNDLED_FUNCTIONAL_TOOLS.find(
+      (t) => t.name === "set_notebook_mode",
+    )
+    expect(tool?.inputSchema).toEqual({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        buffer_id: { type: "number" },
+        mode: { type: "string", enum: ["edit", "preview"] },
+      },
+      required: ["buffer_id", "mode"],
+    })
+  })
+
   it("apply_notebook_state mirrors the UI's required-field shape", () => {
     const tool = BUNDLED_FUNCTIONAL_TOOLS.find(
       (t) => t.name === "apply_notebook_state",
@@ -66,9 +81,14 @@ describe("bundledTools", () => {
       "layout_mode",
       "auto_refresh_default",
       "maximized_cell_id",
+      "notebook_mode",
       "variables",
       "cells",
     ])
+    expect(props.notebook_mode).toMatchObject({
+      type: ["string", "null"],
+      enum: ["edit", "preview", null],
+    })
   })
 
   it("does not reference the hallucinated `get_pairing_status` tool", () => {
