@@ -112,6 +112,8 @@ describe("bundledTools", () => {
       "name",
       "heatmap",
       "color_scale",
+      "series_colors",
+      "role_colors",
       "band",
       "range",
       "box",
@@ -187,6 +189,8 @@ describe("bundledTools", () => {
       name: null,
       heatmap: null,
       color_scale: null,
+      series_colors: null,
+      role_colors: null,
       band: null,
       range: null,
       box: null,
@@ -223,6 +227,100 @@ describe("bundledTools", () => {
 
     // Then
     expect(result.valid).toBe(true)
+  })
+
+  it("validates named metric and role hues on replacement queries", () => {
+    // Given the set_cell_chart_config schema used by the MCP bridge
+    const tool = BUNDLED_FUNCTIONAL_TOOLS.find(
+      (tool) => tool.name === "set_cell_chart_config",
+    )
+    if (!tool) throw new Error("set_cell_chart_config missing")
+    const validate = new AjvJsonSchemaValidator().getValidator(tool.inputSchema)
+    const patch = {
+      buffer_id: 1,
+      cell_id: "chart",
+      x_column: null,
+      right_axis: null,
+      single_query: null,
+      horizontal: null,
+      scatter_color_scales: null,
+      references: null,
+    }
+    const query = {
+      type: "band",
+      y_columns: ["price"],
+      ohlc: null,
+      partition_by_column: null,
+      axis: null,
+      enabled: null,
+      name: null,
+      heatmap: null,
+      color_scale: null,
+      band: { lower: "bid", upper: "ask" },
+      range: null,
+      box: null,
+      percent_stack: null,
+      pie_shape: null,
+      scatter: null,
+    }
+
+    // When setting named hues or passing a raw color
+    const named = validate({
+      ...patch,
+      queries: [
+        {
+          ...query,
+          series_colors: [{ column: "price", color: "purple" }],
+          role_colors: { band: "amber", range: null, box: null },
+        },
+      ],
+    })
+    const invalid = validate({
+      ...patch,
+      queries: [
+        {
+          ...query,
+          series_colors: [],
+          role_colors: { band: "#abcdef", range: null, box: null },
+        },
+      ],
+    })
+
+    // Then only the named hues are accepted
+    expect(named.valid).toBe(true)
+    expect(invalid.valid).toBe(false)
+  })
+
+  it("validates a named World map point hue", () => {
+    // Given the schema for the visual replacement tool
+    const tool = BUNDLED_FUNCTIONAL_TOOLS.find(
+      (tool) => tool.name === "set_cell_visual",
+    )
+    if (!tool) throw new Error("set_cell_visual missing")
+    const properties = tool.inputSchema.properties as Record<
+      string,
+      { required: string[] }
+    >
+    const schema = properties.visual
+    const validate = new AjvJsonSchemaValidator().getValidator(tool.inputSchema)
+    const visual = {
+      ...Object.fromEntries(schema.required.map((field) => [field, null])),
+      type: "map",
+      map_mode: "points",
+    }
+
+    // When setting or clearing the hue
+    const check = (point_color: string | null) =>
+      validate({
+        buffer_id: 1,
+        cell_id: "map",
+        visual: { ...visual, point_color },
+      })
+
+    // Then the bridge accepts a hue or Default and rejects a raw color
+    expect(check("olive").valid).toBe(true)
+    expect(check(null).valid).toBe(true)
+    expect(check("#abcdef").valid).toBe(false)
   })
 
   it("validates named Scatter ramps and rejects unsupported palette IDs", () => {
