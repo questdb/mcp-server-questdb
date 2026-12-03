@@ -1,0 +1,309 @@
+import { execFile } from "node:child_process"
+import {
+  accessSync,
+  constants,
+  existsSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from "node:fs"
+import { homedir } from "node:os"
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path"
+import type { Log } from "../types.js"
+import { spawnCommandOf } from "./acpAgentProcess.js"
+import {
+  agentInstallOf,
+  ensureAgentInstalled,
+  isAgentInstalled,
+  packageBinPath,
+} from "./agentInstaller.js"
+
+export type AgentLaunch = {
+  id: string
+  label: string
+  command: string
+  args: string[]
+  env: Record<string, string>
+  // The ACP auth method the bridge calls before the first session, for agents
+  // that need one even when their own CLI is signed in.
+  authMethodId?: string
+  // Runs a separate agent process for each conversation, for agents that
+  // share the MCP servers of all their sessions.
+  processPerConversation?: boolean
+  // Runs the command through the shell, for Windows .cmd launchers.
+  shell?: boolean
+}
+
+type CliCheck = { args: string[]; accepts: RegExp; otherwise: string }
+
+type AgentPreset = {
+  label: string
+  cli: string
+  args: string[]
+  adapterEnv?: "CLAUDE_CODE_EXECUTABLE" | "CODEX_PATH" | "PI_ACP_PI_PACKAGE_DIR"
+  check?: CliCheck
+  authMethodId?: string
+  processPerConversation?: boolean
+}
+
+const isWindows = process.platform === "win32"
+
+export const AGENT_PRESETS = {
+  claude: {
+    label: "Claude Code",
+    cli: "claude",
+    args: [],
+    adapterEnv: "CLAUDE_CODE_EXECUTABLE",
+  },
+  codex: { label: "Codex", cli: "codex", args: [], adapterEnv: "CODEX_PATH" },
+  cursor: {
+    label: "Cursor",
+    cli: "cursor-agent",
+    args: ["acp"],
+    authMethodId: "cursor_login",
+    check: {
+      args: ["help", "acp"],
+      accepts: /^Usage: \S+ acp\b/m,
+      otherwise:
+        "Your Cursor CLI is too old to work with the QuestDB Web Console. Update it with `cursor-agent update`, then run the connect command again.",
+    },
+  },
+  antigravity: { label: "Antigravity", cli: "agy", args: ["acp"] },
+  opencode: {
+    label: "OpenCode",
+    cli: "opencode",
+    args: ["acp"],
+    processPerConversation: true,
+  },
+  pi: { label: "Pi", cli: "pi", args: [], adapterEnv: "PI_ACP_PI_PACKAGE_DIR" },
+  copilot: { label: "GitHub Copilot", cli: "copilot", args: ["--acp"] },
+  gemini: { label: "Gemini CLI", cli: "gemini", args: ["--acp"] },
+} as const satisfies Record<string, AgentPreset>
+
+export type AgentPresetId = keyof typeof AGENT_PRESETS
+
+// Preset ids also identify saved conversations. The CLI can use a shorter name.
+export const agentFlag = (id: AgentPresetId): string =>
+  id === "antigravity" ? AGENT_PRESETS.antigravity.cli : id
+
+export const ALL_AGENT_IDS = Object.keys(AGENT_PRESETS) as AgentPresetId[]
+export const AGENT_FLAGS = ALL_AGENT_IDS.map(agentFlag)
+
+export const installedFirst = (
+  found: ReadonlySet<AgentPresetId>,
+): AgentPresetId[] => [
+  ...ALL_AGENT_IDS.filter((id) => found.has(id)),
+  ...ALL_AGENT_IDS.filter((id) => !found.has(id)),
+]
+
+export const isAgentPresetId = (value: string): value is AgentPresetId =>
+  Object.hasOwn(AGENT_PRESETS, value)
+
+export type AgentChoice =
+  | { kind: "preset"; id: AgentPresetId }
+  | { kind: "custom"; launch: AgentLaunch }
+
+export const customAgentLaunch = (
+  commandLine: string,
+  label: string,
+): AgentLaunch => {
+  const [command, ...args] = commandLine.trim().split(/\s+/)
+  return { id: "custom", label, command, args, env: {} }
+}
+
+const executable = (path: string): boolean => {
+  if (!isAbsolute(path)) return false
+  try {
+    accessSync(path, isWindows ? constants.F_OK : constants.X_OK)
+    return statSync(path).isFile()
+  } catch {
+    return false
+  }
+}
+
+// Both the picker and connect must resolve the same runnable file. A settings
+// folder outlives an uninstall and a freshly installed CLI may have none.
+export const findAgentCli = (
+  id: AgentPresetId,
+  home = homedir(),
+  env = process.env,
+): string | undefined => {
+  const name = AGENT_PRESETS[id].cli
+  const override =
+    id === "codex"
+      ? env.CODEX_PATH
+      : id === "claude"
+        ? env.CLAUDE_CODE_EXECUTABLE
+        : undefined
+  if (override) return executable(override) ? override : undefined
+  const names = isWindows
+    ? [name + ".exe", name + ".cmd", name + ".bat"]
+    : [name]
+  const dirs = (env.PATH ?? "").split(delimiter).filter(isAbsolute)
+  dirs.push(join(home, ".local", "bin"))
+  if (id === "opencode") dirs.push(join(home, ".opencode", "bin"))
+  if (id === "pi")
+    dirs.push(
+      join(env.PI_CODING_AGENT_DIR || join(home, ".pi", "agent"), "bin"),
+    )
+  if (isWindows && env.APPDATA) dirs.push(join(env.APPDATA, "npm"))
+  const paths = dirs.flatMap((dir) => names.map((file) => join(dir, file)))
+  if (id === "cursor")
+    paths.push(join(home, ".local", "bin", isWindows ? "agent.exe" : "agent"))
+  return paths.find(executable)
+}
+
+// Pi's standalone installer uses a launcher outside the SDK package.
+const piPackageFor = (cli: string): string => {
+  if (process.env.PI_ACP_PI_PACKAGE_DIR)
+    return process.env.PI_ACP_PI_PACKAGE_DIR
+  const bin = dirname(realpathSync(cli))
+  const installs = join(bin, "..", "install")
+  try {
+    const version = readFileSync(
+      join(installs, "current-version"),
+      "utf8",
+    ).trim()
+    if (/^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/.test(version)) {
+      const pkg = join(
+        installs,
+        "releases",
+        version,
+        "node_modules",
+        "@earendil-works",
+        "pi-coding-agent",
+      )
+      if (existsSync(join(pkg, "package.json"))) return pkg
+    }
+  } catch {
+    /* npm installs are resolved by the adapter from the CLI path */
+  }
+  const npmPackage = join(
+    bin,
+    "node_modules",
+    "@earendil-works",
+    "pi-coding-agent",
+  )
+  return existsSync(join(npmPackage, "package.json")) ? npmPackage : cli
+}
+
+// What resolving a preset tells the user, like that it installs the agent.
+export type ResolveContext = {
+  log: Log
+  notify: (line: string) => void
+  workspace?: string
+}
+
+const CHECK_TIMEOUT_MS = 15_000
+
+// A check that cannot run does not block the agent: it is logged, and the
+// agent's own start reports a real problem.
+const runCliCheck = (command: string, check: CliCheck, log: Log) =>
+  new Promise<void>((resolve, reject) => {
+    const shell = isWindows && command.endsWith(".cmd")
+    execFile(
+      spawnCommandOf({ command, shell }),
+      check.args,
+      { timeout: CHECK_TIMEOUT_MS, shell, windowsHide: true },
+      (err, stdout, stderr) => {
+        if (err) {
+          log("WARN", `could not check ${command}: ${err.message}`)
+          return resolve()
+        }
+        if (check.accepts.test(`${stdout}${stderr}`)) return resolve()
+        reject(new Error(check.otherwise))
+      },
+    )
+  })
+
+const adapterEntry = async (
+  id: AgentPresetId,
+  { log, notify }: ResolveContext,
+): Promise<string> => {
+  const install = agentInstallOf(id)
+  const label = AGENT_PRESETS[id].label
+  if (!isAgentInstalled(id, install)) {
+    notify(
+      `Installing the ${label} ACP adapter (${install.package}@${install.version}).`,
+    )
+  }
+  const root = await ensureAgentInstalled(id, install, log)
+  const entry = await packageBinPath(root, install.package)
+  if (entry) return entry
+  notify(
+    `Reinstalling the ${label} ACP adapter because its executable is missing.`,
+  )
+  await ensureAgentInstalled(id, install, log, { replace: true })
+  const repaired = await packageBinPath(root, install.package)
+  if (!repaired)
+    throw new Error(
+      `The ${label} ACP adapter is missing its executable after installation.`,
+    )
+  return repaired
+}
+
+export const resolveAgentLaunch = async (
+  choice: AgentChoice,
+  context: ResolveContext,
+): Promise<AgentLaunch> => {
+  if (choice.kind === "custom") {
+    const { command } = choice.launch
+    const paths = /[\\/]/.test(command)
+      ? [resolve(context.workspace ?? process.cwd(), command)]
+      : (process.env.PATH ?? "")
+          .split(delimiter)
+          .filter(isAbsolute)
+          .map((dir) => join(dir, command))
+    const found = paths
+      .flatMap((path) =>
+        isWindows && !/\.(exe|cmd|bat)$/i.test(path)
+          ? [path + ".exe", path + ".cmd", path + ".bat"]
+          : [path],
+      )
+      .find(executable)
+    if (!found)
+      throw new Error(
+        `Could not find the custom agent command '${command}'. Check the executable path and run connect again.`,
+      )
+    return {
+      ...choice.launch,
+      command: found,
+      ...(isWindows && /\.(cmd|bat)$/i.test(found) && { shell: true }),
+    }
+  }
+  const preset: AgentPreset = AGENT_PRESETS[choice.id]
+  const cli = findAgentCli(choice.id)
+  if (!cli)
+    throw new Error(
+      `Could not find ${preset.label} (${preset.cli}). Make sure its CLI is installed and available on PATH, then run connect again.`,
+    )
+  if (preset.check) await runCliCheck(cli, preset.check, context.log)
+  if (choice.id === "pi") {
+    const [major, minor] = process.versions.node.split(".").map(Number)
+    if (major < 22 || (major === 22 && minor < 19))
+      throw new Error(
+        "The Pi ACP adapter requires Node.js 22.19 or later. Update Node.js, then run connect again.",
+      )
+  }
+  const adapter = preset.adapterEnv
+  const command = adapter ? process.execPath : cli
+  const args = adapter ? [await adapterEntry(choice.id, context)] : preset.args
+  const env: Record<string, string> = {}
+  if (adapter) env[adapter] = choice.id === "pi" ? piPackageFor(cli) : cli
+  if (choice.id === "pi") env.PI_ACP_QUIET_STARTUP = "1"
+  const authMethodId =
+    choice.id === "antigravity" && process.env.GEMINI_API_KEY
+      ? "gemini-api-key"
+      : preset.authMethodId
+  context.log("INFO", `using installed ${preset.label}: ${cli}`)
+  return {
+    id: choice.id,
+    label: preset.label,
+    command,
+    args,
+    env,
+    ...(authMethodId && { authMethodId }),
+    ...(preset.processPerConversation && { processPerConversation: true }),
+    ...(isWindows && /\.(cmd|bat)$/i.test(command) && { shell: true }),
+  }
+}

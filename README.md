@@ -1,11 +1,106 @@
 # QuestDB MCP Server
 
-An MCP server that connects coding agents (Claude Code, Codex, Cursor, OpenCode, Gemini CLI) to a
-running QuestDB Web Console. The agent gets tools to create notebook
-cells, run queries, and build charts. Every action executes in the
-browser against your already-established QuestDB session.
+An MCP server that connects coding agents (Claude Code, Codex, Cursor, Antigravity,
+OpenCode, Pi, GitHub Copilot, Gemini CLI) to a running QuestDB Web Console. The
+agent gets tools to create notebook cells, run queries, and build charts.
+Every action executes in the browser against your already-established
+QuestDB session.
 
-## Setup
+Your coding agent can work with the Web Console in two ways:
+
+- **In the AI Assistant**: run `npx @questdb/mcp-server-questdb connect <console-url>`.
+  Analyze your data, monitor your instance and build dashboards with the
+  agent in the Web Console. See [below](#let-your-coding-agent-work-in-the-web-consoles-ai-assistant-connect).
+- **From your terminal**: set it up once with the steps below, then ask it
+  to connect to the QuestDB Web Console.
+
+## Let your coding agent work in the Web Console's AI Assistant (`connect`)
+
+`connect` turns the direction around: your coding agent works in the AI
+Assistant of the Web Console. Analyze your data, monitor your instance and
+build dashboards with it there.
+
+```bash
+npx @questdb/mcp-server-questdb connect https://questdb.example.com
+```
+
+It asks which agent to run, with the agents you already use first and your
+last choice preselected. `--agent codex` skips the question; a script must
+name the agent.
+
+1. Install and sign in to the coding agent you want to use. The bridge looks for
+   its executable on PATH and in known user install directories. If it cannot
+   find the selected CLI, the command exits. Cursor, Antigravity, OpenCode,
+   GitHub Copilot, and Gemini CLI run their own ACP mode directly. Claude Code, Codex, and Pi
+   also need an ACP adapter. On first use the bridge downloads the pinned adapter
+   into `~/.questdb/mcp-server/agents`. Claude Code and Codex use the selected
+   executable; Pi loads the SDK from the user's Pi installation. Pi's adapter
+   requires Node.js 22.19 or later and a Pi SDK version from 1.3.0 up to 2.0.0
+   (exclusive). Adapter installation requires npm, and Codex archive extraction
+   also uses tar.
+2. It starts the agent and prints a link. Open it and accept the
+   connection; the AI Assistant opens with the agent selected.
+3. Pick the agent's model and effort in the AI Assistant, next to the message box.
+
+The agent runs in `~/.questdb/mcp-server/workspace` unless you pass
+`--workspace`. Each agent signs in with its own login:
+
+| `--agent`  | Agent          | Runs                                    | Sign in                                                |
+| ---------- | -------------- | --------------------------------------- | ------------------------------------------------------ |
+| `claude`   | Claude Code    | `@agentclientprotocol/claude-agent-acp` | `claude`, then /login; or `ANTHROPIC_API_KEY`          |
+| `codex`    | Codex          | `@agentclientprotocol/codex-acp`        | `codex login`; or `OPENAI_API_KEY`                     |
+| `cursor`   | Cursor         | your own Cursor CLI, `cursor-agent acp` | `cursor-agent login`; or `CURSOR_API_KEY`              |
+| `agy` | Antigravity | `agy acp` | Sign in with `agy`, or export `GEMINI_API_KEY` before running `connect` |
+| `opencode` | OpenCode       | `opencode-ai`, `opencode acp`           | `opencode auth login` for providers that require it |
+| `pi`       | Pi             | `@openma/pi-acp`                        | `pi`, then /login; or its provider's API key           |
+| `copilot`  | GitHub Copilot | `@github/copilot --acp`                 | `copilot login`                            |
+| `gemini`   | Gemini CLI     | `@google/gemini-cli --acp`              | Sign in through Gemini CLI or set `GEMINI_API_KEY`     |
+
+Antigravity CLI 1.5.0 or later includes ACP. When `GEMINI_API_KEY` is set in
+the terminal running `connect`, the bridge selects Antigravity's Gemini API
+key sign-in method. Otherwise Antigravity uses its existing sign-in.
+
+For Gemini CLI, `connect` checks workspace trust before starting the agent
+or opening the Web Console. Choose **Trust for this connection** for temporary
+access, or **Always trust this folder in Gemini** to save the workspace in
+Gemini’s trusted folders and skip the question on future connections.
+If a saved **Do not trust** rule applies, the prompt identifies it.
+Press Enter to cancel.
+
+The agent works like it does in its own CLI: whatever it asks permission for,
+the MCP server approves, so file edits and commands run without asking you.
+Questions the agent asks you, such as which of a few options to take, appear
+in the AI Assistant in place of the message box.
+
+Cursor is not installed by the MCP server: install the
+[Cursor CLI](https://cursor.com/cli) yourself. It needs a Cursor CLI from
+March 2026 or later, which has ACP; `cursor-agent update` updates an older
+one.
+
+OpenCode shares the MCP servers of all its sessions, so the MCP server runs
+one OpenCode process per conversation (at most four at a time; an idle one is
+stopped and its session picked up again on its next message).
+
+| Argument                  | Description                                                                                    |
+| ------------------------- | ---------------------------------------------------------------------------------------------- |
+| `[console-url]`           | The Web Console's address. Default: `$CONSOLE_ORIGIN`, or `http://127.0.0.1:9000`.             |
+| `--agent <name>`          | The agent to run, from the table above. Asks when left out.                                    |
+| `--workspace <dir>`       | The folder the agent works in. Default: `~/.questdb/mcp-server/workspace`.                     |
+| `--agent-command "<cmd>"` | Advanced: run another ACP agent instead, named with `--agent-name <name>`.                     |
+| `--port <n>`              | Advanced: fixed port for the console's connection. Default: `$MCP_BRIDGE_PORT`, or a free one. |
+| `--no-open`               | Advanced: print the console link without opening it.                                           |
+| `-h`, `--help`            | Print these arguments and exit.                                                                |
+
+The QuestDB tools reach the agent as an MCP server named `questdb_console`
+on a loopback port, with a separate route per conversation. Conversations
+keep their agent session across MCP server restarts. If the agent's own
+configuration also has a QuestDB MCP server (for example from `setup`), the
+agent may pick that one instead; remove it from the agent's configuration
+when you use `connect`. To update the pinned packages, edit
+`src/scripts/lock-agents.js` and run it; it refuses versions with high or
+critical advisories.
+
+## Let your coding agent work from your terminal (`setup`)
 
 ### Quick setup (recommended)
 
@@ -18,8 +113,8 @@ npx @questdb/mcp-server-questdb setup
 
 It walks you through two steps:
 
-1. **Pick agents**: multi-select from the ones it detects (Claude Code,
-   Codex, Cursor, OpenCode, Gemini CLI).
+1. **Pick agents**: choose from Claude Code, Codex, Cursor, Antigravity, OpenCode,
+   Pi, GitHub Copilot, and Gemini CLI. Detected agents appear first and are preselected.
 2. **Review settings**: optionally set `CONSOLE_ORIGIN` and
    `MCP_BRIDGE_PORT`; press Enter to keep the defaults.
 
@@ -84,37 +179,40 @@ binary you run: a bundle writes file-path configs; npx writes npx configs.
 
 ## Commands
 
-Your MCP client runs the MCP server for you via the config above, so you
-rarely invoke it by hand. When you do:
+Your coding agent starts the MCP server for you from the config above, so
+you rarely run it by hand. The commands you run:
 
-| Command                                     | Description                                                |
-| ------------------------------------------- | ---------------------------------------------------------- |
-| `npx @questdb/mcp-server-questdb` (no args) | Start the MCP server — same as `start`.                    |
-| `npx @questdb/mcp-server-questdb start`     | Start the MCP server.                                      |
-| `npx @questdb/mcp-server-questdb setup`     | Configure the MCP server for your coding agents.           |
-| `npx @questdb/mcp-server-questdb --version` | Print the version and exit. Alias: `-v`.                   |
-| `npx @questdb/mcp-server-questdb --help`    | Print this help and exit. Alias: `-h`.                     |
+| Command                                                 | Description                                                              |
+| ------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `npx @questdb/mcp-server-questdb [start]`                 | Start the MCP server. This is the default when called without arguments. |
+| `npx @questdb/mcp-server-questdb connect [console-url]` | Let your coding agent work in the Web Console's AI Assistant. See below. |
+| `npx @questdb/mcp-server-questdb setup`                 | Set up your coding agents to work from your terminal (interactive).      |
+| `npx @questdb/mcp-server-questdb upgrade`               | Update the version your coding agents use.                               |
+| `npx @questdb/mcp-server-questdb --version`             | Print the version and exit. Alias: `-v`.                                 |
+| `npx @questdb/mcp-server-questdb --help`                | Print the commands and their options, and exit. Alias: `-h`.             |
 
 An unknown command exits non-zero with a short error. Pin a version with
-`npx @questdb/mcp-server-questdb@0.3.0 start`. (Installed on your `PATH`, the
+`npx @questdb/mcp-server-questdb@<version>`. (Installed on your `PATH`, the
 executable is named `mcp-server-questdb`.)
 
-## Pairing
+## Connecting to the Web Console
 
 Before any notebook / chart / SQL tool works, your browser has to pair
 with the MCP server. If you set `CONSOLE_ORIGIN`, it uses that URL.
 Otherwise, include your Web Console URL in your request or the agent will ask for it.
 The selected origin applies for the lifetime of the MCP server process.
 
-When the agent needs to pair, it calls `get_pairing_credentials` and
+When the agent needs to connect, it calls `get_pairing_credentials` and
 shows you **both**:
 
-- A one-click deep link — open it in the tab showing your Web Console.
-- A WebSocket URL + token — paste into the **MCP pill** at the bottom
-  of the Web Console if the deep link doesn't land in the right tab.
+- A one-click link — open it in the tab showing your Web Console.
+- An address and key — if the link doesn't land in the right tab, click the
+  agent status at the bottom of the screen (**Connect agent**), open **Enter
+  details manually**, and paste them.
 
-Either path lands you on a consent prompt. Accept it and the agent's
-next tool call goes through.
+Either way, the Web Console asks you to accept the connection. Accept it and
+the agent's next tool call goes through. The Web Console then shows the
+agent's name (or "Agent") at the bottom of the screen.
 
 Each MCP server run generates a fresh port and pairing token, held only in
 memory. On restart the old credentials stop working — the agent will

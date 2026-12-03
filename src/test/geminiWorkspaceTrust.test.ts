@@ -1,0 +1,233 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest"
+import { runConnect } from "../agent/connect.js"
+import { Logger } from "../logger.js"
+import * as agentPresets from "../agent/agentPresets.js"
+import * as ports from "../sessionStore.js"
+import {
+  saveWorkspaceTrust,
+  confirmGeminiWorkspaceTrust,
+  geminiWorkspaceTrust,
+} from "../agent/geminiWorkspaceTrust.js"
+
+vi.mock("@inquirer/prompts", () => ({ select: vi.fn() }))
+
+let home: string
+let workspace: string
+let rules: string
+const settings = (enabled: boolean) =>
+  JSON.stringify({ security: { folderTrust: { enabled } } })
+
+beforeEach(() => {
+  home = realpathSync(mkdtempSync(join(tmpdir(), "gemini-trust-")))
+  workspace = join(home, "work", "folder")
+  mkdirSync(join(home, ".gemini"))
+  mkdirSync(workspace, { recursive: true })
+  rules = join(home, ".gemini", "trustedFolders.json")
+  vi.stubEnv("GEMINI_CLI_HOME", home)
+  vi.stubEnv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", join(home, "system.json"))
+  vi.stubEnv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", join(home, "defaults.json"))
+  for (const key of [
+    "GEMINI_RESTRICTED_MODE",
+    "GEMINI_CLI_TRUST_WORKSPACE",
+    "GEMINI_CLI_TRUSTED_FOLDERS_PATH",
+    "SANDBOX",
+  ])
+    vi.stubEnv(key, undefined)
+})
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
+  rmSync(home, { recursive: true, force: true })
+})
+
+describe("Gemini connect preflight", () => {
+  it("exits connect before allocating a port or starting the selected agent", async () => {
+    vi.stubEnv("LOG_PATH", join(home, "logs"))
+    const findPort = vi
+      .spyOn(ports, "findFreePort")
+      .mockRejectedValue(new Error("unexpected port allocation"))
+    vi.spyOn(agentPresets, "resolveAgentLaunch").mockResolvedValue({
+      id: "gemini",
+      label: "Gemini CLI",
+      command: "gemini",
+      args: ["--acp"],
+      env: {},
+    })
+    const remember = vi.fn()
+    await expect(
+      runConnect(
+        {
+          agent: { kind: "preset", id: "gemini" },
+          workspace,
+          consoleOrigin: "http://localhost:9000",
+          consoleUrl: "http://localhost:9000",
+          pinnedPort: null,
+          openBrowser: true,
+        },
+        new Logger(),
+        remember,
+      ),
+    ).rejects.toThrow(`/permissions trust ${workspace}`)
+    expect(findPort).not.toHaveBeenCalled()
+    expect(remember).not.toHaveBeenCalled()
+  })
+
+  it("requires a trust decision for the actual workspace and rejects adjacent paths", () => {
+    expect(geminiWorkspaceTrust(workspace)).toBe("unknown")
+    writeFileSync(
+      rules,
+      JSON.stringify({ [workspace.slice(0, -1)]: "TRUST_FOLDER" }),
+    )
+    expect(geminiWorkspaceTrust(workspace)).toBe("unknown")
+  })
+
+  it("uses Gemini's most specific folder or parent rule, including an explicit denial", () => {
+    const sibling = join(home, "work", "other")
+    writeFileSync(rules, JSON.stringify({ [sibling]: "TRUST_PARENT" }))
+    expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
+    writeFileSync(
+      rules,
+      JSON.stringify({
+        [join(home, "work")]: "TRUST_FOLDER",
+        [workspace]: "DO_NOT_TRUST",
+      }),
+    )
+    expect(geminiWorkspaceTrust(workspace)).toBe("denied")
+  })
+
+  it.each(["once", "always", "cancel", "interrupt"])(
+    "handles a saved denial with the user's chosen scope (%s)",
+    async (answer) => {
+      const input = process.stdin.isTTY
+      const output = process.stdout.isTTY
+      process.stdin.isTTY = process.stdout.isTTY = true
+      onTestFinished(() => {
+        process.stdin.isTTY = input
+        process.stdout.isTTY = output
+      })
+      const saved = JSON.stringify({ [workspace]: "DO_NOT_TRUST" })
+      writeFileSync(rules, saved)
+      const childEnv: Record<string, string> = {}
+      const { select } = await import("@inquirer/prompts")
+      const prompt = vi.mocked(select)
+      prompt.mockClear()
+      if (answer === "interrupt")
+        prompt.mockRejectedValueOnce(new Error("cancelled"))
+      else prompt.mockResolvedValueOnce(answer)
+      const result = confirmGeminiWorkspaceTrust(workspace, childEnv)
+      if (answer === "always" || answer === "once") await result
+      else await expect(result).rejects.toThrow(/cancelled/i)
+      expect(childEnv).toEqual(
+        answer === "once" ? { GEMINI_CLI_TRUST_WORKSPACE: "true" } : {},
+      )
+      expect(prompt.mock.calls[0][0].message).toContain("Do not trust")
+      expect(prompt.mock.calls[0][0].default).toBe("cancel")
+      expect(process.env.GEMINI_CLI_TRUST_WORKSPACE).toBeUndefined()
+      if (answer === "always") {
+        expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
+        await confirmGeminiWorkspaceTrust(workspace, {})
+        expect(prompt).toHaveBeenCalledTimes(1)
+      } else expect(readFileSync(rules, "utf8")).toBe(saved)
+    },
+  )
+
+  it("saves concurrent workspace decisions while retaining an inherited denial and unrelated entries", async () => {
+    const other = join(home, "work", "other")
+    mkdirSync(other)
+    writeFileSync(
+      rules,
+      `{
+ // keep the parent decision
+ "${join(home, "work").replaceAll("\\", "\\\\")}": "DO_NOT_TRUST"
+}
+`,
+    )
+    await Promise.all([
+      saveWorkspaceTrust(workspace, "denied"),
+      saveWorkspaceTrust(other, "denied"),
+    ])
+    expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
+    expect(geminiWorkspaceTrust(other)).toBe("trusted")
+    expect(geminiWorkspaceTrust(join(home, "work", "sibling"))).toBe("denied")
+    expect(readFileSync(rules, "utf8")).toContain("// keep the parent decision")
+  })
+
+  it("creates the trust file on first use and refuses to overwrite a new denial", async () => {
+    const custom = join(home, "custom", "trust.json")
+    vi.stubEnv("GEMINI_CLI_TRUSTED_FOLDERS_PATH", custom)
+    await saveWorkspaceTrust(workspace, "unknown")
+    expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
+    const denied = JSON.stringify({ [workspace]: "DO_NOT_TRUST" })
+    writeFileSync(custom, denied)
+    await expect(saveWorkspaceTrust(workspace, "unknown")).rejects.toThrow(
+      "rule changed",
+    )
+    expect(readFileSync(custom, "utf8")).toBe(denied)
+  })
+
+  it.skipIf(process.platform === "win32")(
+    "resolves workspace symlinks using Gemini's trust-file override",
+    () => {
+      const alias = join(home, "alias")
+      symlinkSync(workspace, alias)
+      const custom = join(home, "trust.json")
+      vi.stubEnv("GEMINI_CLI_TRUSTED_FOLDERS_PATH", custom)
+      writeFileSync(custom, JSON.stringify({ [workspace]: "TRUST_FOLDER" }))
+      expect(geminiWorkspaceTrust(alias)).toBe("trusted")
+    },
+  )
+
+  it("honors session-only trust and restricted mode in Gemini's order", () => {
+    vi.stubEnv("GEMINI_CLI_TRUST_WORKSPACE", "true")
+    expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
+    vi.stubEnv("GEMINI_RESTRICTED_MODE", "true")
+    expect(() => geminiWorkspaceTrust(workspace)).toThrow(
+      "GEMINI_RESTRICTED_MODE=true",
+    )
+    vi.stubEnv("GEMINI_RESTRICTED_MODE", undefined)
+    vi.stubEnv("GEMINI_CLI_TRUST_WORKSPACE", "false")
+    writeFileSync(rules, JSON.stringify({ [workspace]: "TRUST_FOLDER" }))
+    expect(() => geminiWorkspaceTrust(workspace)).toThrow(
+      "GEMINI_CLI_TRUST_WORKSPACE=false",
+    )
+  })
+
+  it("uses user settings, and only reads project settings after initial trust", () => {
+    mkdirSync(join(workspace, ".gemini"))
+    const local = join(workspace, ".gemini", "settings.json")
+    writeFileSync(local, settings(false))
+    expect(geminiWorkspaceTrust(workspace)).toBe("unknown")
+    writeFileSync(join(home, ".gemini", "settings.json"), settings(false))
+    expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
+    writeFileSync(local, settings(true))
+    expect(geminiWorkspaceTrust(workspace)).toBe("unknown")
+  })
+
+  it("reports a malformed trust file instead of pairing", () => {
+    writeFileSync(rules, "not JSON")
+    expect(() => geminiWorkspaceTrust(workspace)).toThrow(rules)
+    writeFileSync(rules, JSON.stringify({ [workspace]: "yes" }))
+    expect(() => geminiWorkspaceTrust(workspace)).toThrow(
+      "Invalid Gemini CLI folder trust rule",
+    )
+  })
+})

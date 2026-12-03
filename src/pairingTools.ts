@@ -228,8 +228,8 @@ const buildVersionUserMessage = (
   const pkg = bridgePackageForVersion(m.expectedBridgeVersion)
   const instruction = upgradeInstruction(m.expectedBridgeVersion, channel)
   return (
-    `Web Console expects ${pkg} v${m.expectedBridgeVersion} but ` +
-    `you're running v${m.bridgeVersion}. ` +
+    `The QuestDB Web Console needs ${pkg} v${m.expectedBridgeVersion}, but ` +
+    `this coding agent runs v${m.bridgeVersion}. ` +
     `${instruction.charAt(0).toUpperCase()}${instruction.slice(1)}, then restart ` +
     `this coding agent (the running MCP server keeps the old version until restart).`
   )
@@ -354,7 +354,7 @@ export const createPairingToolHandlers = (
         consoleOrigin: state.consoleOrigin,
         permissions: state.permissions,
         message:
-          "Already paired with the QuestDB Web Console; notebook tools are available.",
+          "Already connected to the QuestDB Web Console; notebook tools are available.",
       }
       if (state.versionMismatch) {
         Object.assign(
@@ -386,15 +386,16 @@ export const createPairingToolHandlers = (
         : "Automatic browser open was skipped (auto_open_browser:false). Show the user the userMessage so they can open the deep link or pair manually."
     const userMessage =
       (opened
-        ? `A browser tab pointing at the QuestDB Web Console should have just ` +
-          `opened — follow the pairing instructions there.\n\n` +
-          `If no tab opened, pair manually:\n\n`
-        : `To pair with the QuestDB Web Console:\n\n`) +
-      `  Option 1 — click this link and follow the instructions: ${url}\n\n` +
-      `  Option 2 — open the QuestDB Web Console, click the MCP connection status at\n` +
-      `  the bottom of the screen, and enter these values manually:\n` +
-      `    WebSocket URL: ${wsUrl}\n` +
-      `    Token:         ${token}\n`
+        ? `A QuestDB Web Console tab should have just opened — accept the ` +
+          `connection there.\n\n` +
+          `If no tab opened, connect another way:\n\n`
+        : `To connect to the QuestDB Web Console:\n\n`) +
+      `  Option 1 — open this link and accept the connection: ${url}\n\n` +
+      `  Option 2 — in the QuestDB Web Console, click the agent status at the\n` +
+      `  bottom of the screen ("Connect agent"), open "Enter details manually",\n` +
+      `  and enter (if an agent is connected there, disconnect it first):\n` +
+      `    Address: ${wsUrl}\n` +
+      `    Key:     ${token}\n`
     return {
       content: [
         {
