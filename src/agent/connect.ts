@@ -9,7 +9,7 @@ import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { findFreePort, generateToken } from "../sessionStore.js"
 import { createShutdownController } from "../shutdown.js"
 import { toolDeadlineMs } from "../toolDeadlines.js"
-import { deriveAllowedOrigins, startWsServer } from "../wsServer.js"
+import { startWsServer } from "../wsServer.js"
 import { confirmGeminiWorkspaceTrust } from "./geminiWorkspaceTrust.js"
 import { AgentChat } from "./agentChat.js"
 import { resolveAgentLaunch, type AgentLaunch } from "./agentPresets.js"
@@ -44,7 +44,6 @@ export const runConnect = async (
   onAgentResolved: () => Promise<void> = async () => {},
 ): Promise<void> => {
   const { log } = logger
-  const allowedOrigins = deriveAllowedOrigins(options.consoleOrigin)
 
   const resolveLaunch = async () => {
     try {
@@ -78,8 +77,7 @@ export const runConnect = async (
   const session = new BridgeSession({
     token: browserToken,
     getPort: () => port,
-    consoleOrigin: options.consoleOrigin,
-    consoleUrl: options.consoleUrl,
+    consoleOrigin: `${options.consoleUrl}/`,
     getDeadlineMs: toolDeadlineMs,
     log,
     notPairedRecovery: AGENT_MODE_NOT_PAIRED_RECOVERY,
@@ -96,7 +94,6 @@ export const runConnect = async (
       startWsServer({
         port: p,
         token: browserToken,
-        allowedOrigins,
         session,
         log,
       }),

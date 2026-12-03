@@ -1,7 +1,7 @@
+import { parseConsoleUrl } from "../consoleOrigin.js"
 import { parsePort } from "../cli.js"
 import type { BridgeEnv } from "./agents.js"
 
-export const DEFAULT_CONSOLE_ORIGIN = "http://127.0.0.1:9000"
 export const DEFAULT_PORT_LABEL = "auto"
 
 export type SetupAnswers = {
@@ -11,17 +11,13 @@ export type SetupAnswers = {
 
 export const validateConsoleOrigin = (raw: string): true | string => {
   const value = raw.trim()
-  if (value === "") return true // blank → keep the default
-  let url: URL
+  if (value === "") return true
   try {
-    url = new URL(value)
-  } catch {
-    return `Not a valid URL: ${value}`
+    parseConsoleUrl(value)
+    return true
+  } catch (err) {
+    return err instanceof Error ? err.message : "Invalid Web Console URL"
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return "Origin must use http:// or https://"
-  }
-  return true
 }
 
 export const validatePort = (raw: string): true | string => {
@@ -32,14 +28,13 @@ export const validatePort = (raw: string): true | string => {
   return true
 }
 
-// Emit only values the user changed from their default; origin is normalized so
-// a trailing slash doesn't read as a change.
 export const buildBridgeEnv = (answers: SetupAnswers): BridgeEnv => {
   const env: BridgeEnv = {}
 
   const origin = answers.consoleOrigin.trim()
-  if (origin !== "" && normalizeOrigin(origin) !== DEFAULT_CONSOLE_ORIGIN) {
-    env.CONSOLE_ORIGIN = normalizeOrigin(origin)
+  if (origin !== "") {
+    const url = parseConsoleUrl(origin)
+    env.CONSOLE_ORIGIN = url.pathname === "/" ? url.origin : url.href
   }
 
   const port = answers.port.trim()
@@ -48,12 +43,4 @@ export const buildBridgeEnv = (answers: SetupAnswers): BridgeEnv => {
   }
 
   return env
-}
-
-const normalizeOrigin = (value: string): string => {
-  try {
-    return new URL(value).origin
-  } catch {
-    return value
-  }
 }

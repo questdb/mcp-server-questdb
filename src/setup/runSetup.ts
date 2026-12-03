@@ -21,7 +21,6 @@ import {
 import { applyAgentConfig, detectInstalledAgents } from "./applyConfig.js"
 import {
   buildBridgeEnv,
-  DEFAULT_CONSOLE_ORIGIN,
   DEFAULT_PORT_LABEL,
   type SetupAnswers,
   validateConsoleOrigin,
@@ -57,7 +56,7 @@ const runEnvAndConfirm = async (
       const r = await text({
         message: "CONSOLE_ORIGIN",
         default: values.consoleOrigin,
-        description: "Origin of your running QuestDB Web Console",
+        description: "QuestDB Web Console URL (leave blank to choose when pairing)",
         validate: validateConsoleOrigin,
         theme: brandTheme,
       })
@@ -145,7 +144,7 @@ export const runSetup = async (): Promise<number> => {
   )
 
   const values: SetupAnswers = {
-    consoleOrigin: DEFAULT_CONSOLE_ORIGIN,
+    consoleOrigin: "",
     port: DEFAULT_PORT_LABEL,
   }
 
@@ -230,8 +229,10 @@ export const runSetup = async (): Promise<number> => {
       out(
         "  Done. Restart your coding agent if it was running, then ask it to connect to the QuestDB Web Console. It will show you a link to open.\n\n",
       )
+      const consoleUrl = env.CONSOLE_ORIGIN
+      const consoleArg = consoleUrl ? ` ${commandArg(consoleUrl)}` : ""
       out(
-        `  To let your coding agent work in the Web Console's AI Assistant instead, run ${gray(`${pinnedLaunch()} connect ${values.consoleOrigin}${agentFlagOf(selectedIds)}`)}.\n\n`,
+        `  To let your coding agent work in the Web Console's AI Assistant instead, run ${gray(`${pinnedLaunch()} connect${consoleArg}${agentFlagOf(selectedIds)}`)}.\n\n`,
       )
       if (DISTRIBUTION_CHANNEL === "standalone") {
         out(

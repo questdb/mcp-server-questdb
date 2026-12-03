@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from "vitest"
 import { WebSocket } from "ws"
 import { BridgeSession } from "../bridgeSession.js"
+import { startWsServer } from "../wsServer.js"
 import {
-  startWsServer,
+  parseConsoleUrl,
   deriveAllowedOrigins,
   InvalidConsoleOriginError,
-} from "../wsServer.js"
+} from "../consoleOrigin.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import type { AnyMessage, ToolSchema } from "../types.js"
 
@@ -34,7 +35,6 @@ const startBridge = async (): Promise<{
   const ws = await startWsServer({
     port,
     token: TOKEN,
-    allowedOrigins: ["http://localhost:9000", "http://127.0.0.1:9000"],
     session,
   })
   return { port, session, stop: ws.stop }
@@ -449,30 +449,30 @@ describe("WebSocket round-trip", () => {
 
 describe("deriveAllowedOrigins", () => {
   it("expands loopback CONSOLE_ORIGIN to both 127.0.0.1 and localhost forms", () => {
-    const out = deriveAllowedOrigins("http://localhost:9000")
+    const out = deriveAllowedOrigins(parseConsoleUrl("http://localhost:9000"))
     expect(out).toContain("http://localhost:9000")
     expect(out).toContain("http://127.0.0.1:9000")
   })
 
   it("does NOT expand non-loopback HTTPS origins (strict match)", () => {
-    const out = deriveAllowedOrigins("https://console.example.com")
+    const out = deriveAllowedOrigins(parseConsoleUrl("https://console.example.com"))
     expect(out).toEqual(["https://console.example.com"])
   })
 
   it("does NOT include [::1] (HTTP server binds 127.0.0.1 only)", () => {
-    const out = deriveAllowedOrigins("http://127.0.0.1:9000")
+    const out = deriveAllowedOrigins(parseConsoleUrl("http://127.0.0.1:9000"))
     expect(out.some((o) => o.includes("[::1]"))).toBe(false)
   })
 
   it("normalizes a trailing slash in CONSOLE_ORIGIN", () => {
-    const out = deriveAllowedOrigins("http://127.0.0.1:9000/")
+    const out = deriveAllowedOrigins(parseConsoleUrl("http://127.0.0.1:9000/"))
     expect(out).toContain("http://127.0.0.1:9000")
     expect(out).toContain("http://localhost:9000")
     expect(out.some((o) => o.endsWith("/"))).toBe(false)
   })
 
   it("accepts an explicit IPv6 origin without expanding it", () => {
-    const out = deriveAllowedOrigins("http://[::1]:9000")
+    const out = deriveAllowedOrigins(parseConsoleUrl("http://[::1]:9000"))
     expect(out).toEqual(["http://[::1]:9000"])
   })
 
@@ -487,10 +487,10 @@ describe("deriveAllowedOrigins", () => {
     ]
     for (const { input, expectInMessage } of cases) {
       it(`rejects "${input}"`, () => {
-        expect(() => deriveAllowedOrigins(input)).toThrow(
+        expect(() => parseConsoleUrl(input)).toThrow(
           InvalidConsoleOriginError,
         )
-        expect(() => deriveAllowedOrigins(input)).toThrow(expectInMessage)
+        expect(() => parseConsoleUrl(input)).toThrow(expectInMessage)
       })
     }
   })

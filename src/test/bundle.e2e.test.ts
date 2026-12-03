@@ -377,9 +377,18 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
   })
 
   it("pairing WebSocket enforces the token and accepts a bearer", async () => {
-    const creds = await session.rpc(3, "tools/call", {
+    const missing = await session.rpc(3, "tools/call", {
       name: "get_pairing_credentials",
-      arguments: { auto_open_browser: false },
+      arguments: {},
+    })
+    const issue = JSON.parse(missing.result!.content![0].text) as Record<string, unknown>
+    expect(Object.keys(issue).sort()).toEqual(["reason", "userMessage"])
+    expect(issue.reason).toBe("console_origin_required")
+    expect(issue.userMessage).toContain("URL")
+    const origin = "https://console.example.test:9443"
+    const creds = await session.rpc(4, "tools/call", {
+      name: "get_pairing_credentials",
+      arguments: { auto_open_browser: false, console_origin: origin },
     })
     const text = creds.result?.content?.[0]?.text
     expect(text).toBeDefined()
@@ -393,7 +402,7 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     // The console names the agent from its MCP clientInfo.
     expect(new URL(deepLink!).searchParams.get("mcp-client")).toBe("e2e")
 
-    const origin = "http://127.0.0.1:9000"
+    expect(await wsAttempt(`${wsUrl}/?token=${encodeURIComponent(token!)}`, "http://127.0.0.1:9000")).toContain("403")
     expect(await wsAttempt(`${wsUrl}/?token=wrong`, origin)).toContain("401")
     expect(
       await wsAttempt(`${wsUrl}/?token=${encodeURIComponent(token!)}`, origin),

@@ -9,17 +9,28 @@ import {
   type DistributionChannel,
 } from "./distribution.js"
 import { requireBridgeVersion } from "./protocolVersion.js"
-import type { MCPPermissions, ToolResultPayload, ToolSchema } from "./types.js"
+import type {
+  MCPPermissions,
+  ToolResultPayload,
+  AnnotatedToolSchema,
+} from "./types.js"
 
-export const CONNECT_TOOL: ToolSchema = {
+export const CONNECT_TOOL: AnnotatedToolSchema = {
   name: "get_pairing_credentials",
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
   description:
     "Get the credentials the user needs to pair their browser with this " +
     "MCP server — calling this tool does NOT itself pair anything. It " +
     "returns a deep_link, ws_url, token, AND a pre-rendered `userMessage` " +
     "with the exact text to show the user. " +
     "REQUIRED FLOW — do all three in the defined: " +
-    "(1) call this tool, " +
+    "(1) call this tool with the user's Web Console URL if they provided one, " +
+    "otherwise omit console_origin. If console_origin_required is returned, ask the user " +
+    "for their Web Console URL and wait for their answer before continuing. On success, " +
     "(2) write a message to the user containing the `userMessage` text " +
     "(or your own equivalent showing deep_link + ws_url + token), " +
     "(3) call `wait_for_pairing`. " +
@@ -33,6 +44,12 @@ export const CONNECT_TOOL: ToolSchema = {
   inputSchema: {
     type: "object",
     properties: {
+      console_origin: {
+        type: "string",
+        description:
+          "HTTP(S) URL of the QuestDB Web Console supplied by the user. " +
+          "Omit to use CONSOLE_ORIGIN or the origin already selected for this MCP server. Never guess a URL.",
+      },
       auto_open_browser: {
         type: "boolean",
         description:
@@ -47,8 +64,13 @@ export const CONNECT_TOOL: ToolSchema = {
   },
 }
 
-export const WAIT_TOOL: ToolSchema = {
+export const WAIT_TOOL: AnnotatedToolSchema = {
   name: "wait_for_pairing",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    openWorldHint: false,
+  },
   description:
     "Poll for completion of pairing started by `get_pairing_credentials`. " +
     "PREREQUISITE: you have already written a message to the user " +
@@ -63,7 +85,7 @@ export const WAIT_TOOL: ToolSchema = {
     "on success, or `{paired:false, reason:'timeout', retryCount, " +
     "maxRetriesHint:10}` on timeout — call again to keep waiting (up " +
     "to ~10 retries / ~8 min) until the user pairs. " +
-    "If this MCP server's version doesn't match what the web console expects, " +
+    "If the MCP server version doesn't match what the web console expects, " +
     "the success payload includes a `warning`, a pre-rendered `userMessage`, " +
     "and `assistantNextActions`; you MUST show the `userMessage` to the user " +
     "verbatim AND suggest the exact upgrade instruction it " +
@@ -131,7 +153,7 @@ export type WaitForPairResult =
   | { paired: false; reason: "incompatible"; incompatible: VersionMismatch }
 
 export type PairingToolsContext = {
-  beginPairingAttempt: () => void
+  beginPairingAttempt: (origin?: unknown) => { reason: string; userMessage: string } | void
   buildDeepLink: () => string
   getCredentials: () => { wsUrl: string; token: string }
   getPairingState: () => PairingSnapshot
@@ -209,7 +231,7 @@ const buildVersionUserMessage = (
     `The QuestDB Web Console needs ${pkg} v${m.expectedBridgeVersion}, but ` +
     `this coding agent runs v${m.bridgeVersion}. ` +
     `${instruction.charAt(0).toUpperCase()}${instruction.slice(1)}, then restart ` +
-    `this coding agent so it uses the new version.`
+    `this coding agent (the running MCP server keeps the old version until restart).`
   )
 }
 
@@ -231,28 +253,46 @@ const buildVersionMismatchActions = (
   m: VersionMismatch,
   channel: DistributionChannel,
 ): string[] => [
-  "You MUST show the `userMessage` text to the user verbatim — they need to know an update is needed.",
+  "You MUST show the `userMessage` text to the user verbatim — they need to know the MCP server is out of date.",
   `You MUST suggest the version switch: ${upgradeInstruction(m.expectedBridgeVersion, channel)} — offer to carry it out for them; it re-pins your coding-agent config to the matching MCP server version.`,
   "After it succeeds, tell the user to restart this coding agent so the upgraded MCP server launches (the running process stays on the old version until restart).",
 ]
 
-const attachVersionMismatch = (
-  payload: Record<string, unknown>,
+// ChatGPT manages its packaged bridge. Standalone CLI upgrade commands
+// update coding-agent configs and cannot switch the plugin's bridge.
+type PairingChannel = DistributionChannel | "chatgpt"
+
+const versionMismatchDetails = (
   m: VersionMismatch,
-  channel: DistributionChannel,
-): void => {
-  payload.warning = buildVersionWarning(m, channel)
-  payload.userMessage = buildVersionUserMessage(m, channel)
-  payload.assistantNextActions = buildVersionMismatchActions(m, channel)
-  payload.upgradeCommand = buildUpgradeCommand(m.expectedBridgeVersion, channel)
+  channel: PairingChannel,
+  paired: boolean,
+): Record<string, unknown> => {
+  if (channel === "chatgpt") {
+    const userMessage =
+      `The QuestDB Web Console expects MCP server v${m.expectedBridgeVersion}. ` +
+      `Your ChatGPT plugin includes v${m.bridgeVersion}. Check for a compatible ` +
+      `QuestDB plugin or Web Console update.`
+    return { warning: "version_mismatch", userMessage }
+  }
+  const assistantNextActions = paired
+    ? buildVersionMismatchActions(m, channel)
+    : [
+        "Show the `userMessage` text to the user verbatim.",
+        `Suggest the version switch: ${upgradeInstruction(m.expectedBridgeVersion, channel)} — offer to carry it out for them; it re-pins your coding-agent config to the matching MCP server version.`,
+        "After it succeeds, have them restart this coding agent so the new MCP server launches.",
+        "Stop calling wait_for_pairing — pairing cannot succeed until the MCP server version is updated.",
+      ]
+  return {
+    warning: buildVersionWarning(m, channel, paired),
+    userMessage: buildVersionUserMessage(m, channel),
+    upgradeCommand: buildUpgradeCommand(m.expectedBridgeVersion, channel),
+    assistantNextActions,
+  }
 }
 
-// Returned when the console tried to pair but its expected bridge major differs
-// — pairing was refused, so this is a terminal error for the agent: surface the
-// upgrade instruction and stop polling rather than burning retries.
 const buildIncompatiblePayload = (
   inc: VersionMismatch,
-  channel: DistributionChannel,
+  channel: PairingChannel,
 ): ToolResultPayload => ({
   content: [
     {
@@ -260,15 +300,7 @@ const buildIncompatiblePayload = (
       text: JSON.stringify({
         paired: false,
         reason: "incompatible_bridge",
-        warning: buildVersionWarning(inc, channel, false),
-        userMessage: buildVersionUserMessage(inc, channel),
-        upgradeCommand: buildUpgradeCommand(inc.expectedBridgeVersion, channel),
-        assistantNextActions: [
-          "Show the `userMessage` text to the user verbatim.",
-          `Suggest the version switch: ${upgradeInstruction(inc.expectedBridgeVersion, channel)} — offer to carry it out for them; it re-pins your coding-agent config to the matching MCP server version.`,
-          "After it succeeds, have them restart this coding agent so the new MCP server launches.",
-          "Stop calling wait_for_pairing — pairing cannot succeed until the MCP server version is updated.",
-        ],
+        ...versionMismatchDetails(inc, channel, false),
       }),
     },
   ],
@@ -284,9 +316,10 @@ const buildBindFailurePayload = (err: unknown): ToolResultPayload => ({
         reason: "bridge_bind_failed",
         error: err instanceof Error ? err.message : String(err),
         userMessage:
-          "Your coding agent could not open a local port for the QuestDB Web " +
-          "Console. If you set MCP_BRIDGE_PORT, make sure that port is free " +
-          "(or unset it to use a free port), then try connecting again.",
+          "The QuestDB MCP server could not open its local connection — its " +
+          "WebSocket port could not be bound. If you set MCP_BRIDGE_PORT, make " +
+          "sure that port is free (or unset it to auto-allocate a port), then " +
+          "try pairing again.",
         assistantNextActions: [
           "Show the `userMessage` text to the user.",
           "If MCP_BRIDGE_PORT is pinned, suggest freeing that port or unsetting it, then call get_pairing_credentials again to retry.",
@@ -302,12 +335,19 @@ type Counters = { waitRetries: number }
 export const createPairingToolHandlers = (
   ctx: PairingToolsContext,
   counters: Counters = { waitRetries: 0 },
-  channel: DistributionChannel = DISTRIBUTION_CHANNEL,
+  channel: PairingChannel = DISTRIBUTION_CHANNEL,
 ) => {
   const handleConnectWebConsole = async (
     args?: Record<string, unknown>,
   ): Promise<ToolResultPayload> => {
-    let state = ctx.getPairingState()
+    const issue = ctx.beginPairingAttempt(args?.console_origin)
+    if (issue) {
+      return {
+        content: [{ type: "text", text: JSON.stringify(issue) }],
+        isError: true,
+      }
+    }
+    const state = ctx.getPairingState()
     if (state.paired) {
       const payload: Record<string, unknown> = {
         paired: true,
@@ -317,18 +357,16 @@ export const createPairingToolHandlers = (
           "Already connected to the QuestDB Web Console; notebook tools are available.",
       }
       if (state.versionMismatch) {
-        attachVersionMismatch(payload, state.versionMismatch, channel)
+        Object.assign(
+          payload,
+          versionMismatchDetails(state.versionMismatch, channel, true),
+        )
       }
       return {
         content: [{ type: "text", text: JSON.stringify(payload) }],
       }
     }
-    // Calling get_pairing_credentials is an explicit request to try again.
-    // Supersede a cached refusal from an already-closed console before minting
-    // and presenting credentials for the next browser.
-    ctx.beginPairingAttempt()
-    state = ctx.getPairingState()
-    if (!state.paired && state.incompatible) {
+    if (state.incompatible) {
       return buildIncompatiblePayload(state.incompatible, channel)
     }
     try {
@@ -414,7 +452,10 @@ export const createPairingToolHandlers = (
         permissions: initial.permissions,
       }
       if (initial.versionMismatch) {
-        attachVersionMismatch(payload, initial.versionMismatch, channel)
+        Object.assign(
+          payload,
+          versionMismatchDetails(initial.versionMismatch, channel, true),
+        )
       }
       return {
         content: [{ type: "text", text: JSON.stringify(payload) }],
@@ -431,7 +472,10 @@ export const createPairingToolHandlers = (
         permissions: result.permissions,
       }
       if (result.versionMismatch) {
-        attachVersionMismatch(payload, result.versionMismatch, channel)
+        Object.assign(
+          payload,
+          versionMismatchDetails(result.versionMismatch, channel, true),
+        )
       }
       return {
         content: [{ type: "text", text: JSON.stringify(payload) }],

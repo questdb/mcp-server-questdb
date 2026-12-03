@@ -105,7 +105,7 @@ critical advisories.
 ### Quick setup (recommended)
 
 The interactive wizard detects your installed coding agents and
-writes the MCP server into each one's MCP config:
+registers the QuestDB MCP server with each one:
 
 ```bash
 npx @questdb/mcp-server-questdb setup
@@ -115,12 +115,12 @@ It walks you through two steps:
 
 1. **Pick agents**: choose from Claude Code, Codex, Cursor, Antigravity, OpenCode,
    Pi, GitHub Copilot, and Gemini CLI. Detected agents appear first and are preselected.
-2. **Review settings**: optionally override `CONSOLE_ORIGIN` and
+2. **Review settings**: optionally set `CONSOLE_ORIGIN` and
    `MCP_BRIDGE_PORT`; press Enter to keep the defaults.
 
 The wizard pins each agent's config to the MCP server version that ran it. Your
 QuestDB Web Console expects a specific MCP server version. If you're on an older
-console, run the matching version: `npx @questdb/mcp-server-questdb@<version> setup`. The config it writes will launch that same version. (When unsure, connect first; on a version mismatch the agent is told which version to switch to.)
+console, run the matching version: `npx @questdb/mcp-server-questdb@<version> setup`. The config it writes will launch that same version. (When unsure, pair first; on a version mismatch the agent is told which version to switch to.)
 For versions earlier than 0.3.0, use the former package name instead:
 `npx @questdb/mcp-bridge@<version> setup`.
 
@@ -147,8 +147,8 @@ policies) can use the standalone bundle attached to each supported version's
 a single self-contained `.mjs` file needing only Node ≥ 22, making no
 network connections except the local WebSocket to your Web Console.
 
-Standalone bundles are available starting with version 0.4.0. All
-supported QuestDB Web Console versions request version 0.4.0 or later.
+Standalone bundles are available starting with MCP server version 0.4.0. All
+supported QuestDB Web Console versions request MCP server version 0.4.0 or later.
 
 Download the bundle (`mcp-server-questdb-<version>.mjs`) and
 `THIRD_PARTY_NOTICES.txt` from the release, then move the bundle to a
@@ -170,12 +170,12 @@ binary you run: a bundle writes file-path configs; npx writes npx configs.
 
 ### Environment variables
 
-| Label             | Value                               | Default Value                                | Description                                                                                                                                                                   |
-| ----------------- | ----------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CONSOLE_ORIGIN`  | origin URL                          | `http://127.0.0.1:9000`                      | QuestDB Web Console origin. `127.0.0.1` and `localhost` are interchangeable.                                                                                                  |
-| `MCP_BRIDGE_PORT` | `1`–`65535`                         | auto-allocated                               | When specified, the MCP server uses a fixed port. The port is bound on the first connection attempt; connecting fails with a `bridge_bind_failed` error if the port is taken. |
-| `LOG_PATH`        | file path                           | `/tmp/questdb-mcp-bridge/<ISO-ts>-<pid>.log` | Override the log file location.                                                                                                                                               |
-| `LOG_LEVEL`       | `ERROR` / `WARN` / `INFO` / `DEBUG` | `INFO`                                       | `DEBUG` adds heartbeats and full tool payloads.                                                                                                                               |
+| Label             | Value                               | Default Value                                | Description                                                                                                                                                         |
+| ----------------- | ----------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CONSOLE_ORIGIN`  | origin URL                          | selected during pairing                      | QuestDB Web Console origin. `127.0.0.1` and `localhost` are interchangeable.                                                                                        |
+| `MCP_BRIDGE_PORT` | `1`–`65535`                         | auto-allocated                               | Sets a fixed port for the MCP server. It binds the port on the first pairing attempt. If the port is taken, pairing returns a `bridge_bind_failed` error. |
+| `LOG_PATH`        | file path                           | `/tmp/questdb-mcp-bridge/<ISO-ts>-<pid>.log` | Override the log file location.                                                                                                                                     |
+| `LOG_LEVEL`       | `ERROR` / `WARN` / `INFO` / `DEBUG` | `INFO`                                       | `DEBUG` adds heartbeats and full tool payloads.                                                                                                                     |
 
 ## Commands
 
@@ -184,6 +184,7 @@ you rarely run it by hand. The commands you run:
 
 | Command                                                 | Description                                                              |
 | ------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `npx @questdb/mcp-server-questdb [start]`                 | Start the MCP server. This is the default when called without arguments. |
 | `npx @questdb/mcp-server-questdb connect [console-url]` | Let your coding agent work in the Web Console's AI Assistant. See below. |
 | `npx @questdb/mcp-server-questdb setup`                 | Set up your coding agents to work from your terminal (interactive).      |
 | `npx @questdb/mcp-server-questdb upgrade`               | Update the version your coding agents use.                               |
@@ -196,8 +197,10 @@ executable is named `mcp-server-questdb`.)
 
 ## Connecting to the Web Console
 
-Before any notebook / chart / SQL tool works, your coding agent has to
-connect to the Web Console. The agent drives the flow.
+Before any notebook / chart / SQL tool works, your browser has to pair
+with the MCP server. If you set `CONSOLE_ORIGIN`, it uses that URL.
+Otherwise, include your Web Console URL in your request or the agent will ask for it.
+The selected origin applies for the lifetime of the MCP server process.
 
 When the agent needs to connect, it calls `get_pairing_credentials` and
 shows you **both**:
@@ -211,9 +214,9 @@ Either way, the Web Console asks you to accept the connection. Accept it and
 the agent's next tool call goes through. The Web Console then shows the
 agent's name (or "Agent") at the bottom of the screen.
 
-Each run generates a fresh port and key, held only in memory. On restart the
-old ones stop working — the agent will show new ones the next time it needs
-to connect.
+Each MCP server run generates a fresh port and pairing token, held only in
+memory. On restart the old credentials stop working — the agent will
+surface new ones the next time it needs to pair.
 
 ## Logs
 
@@ -239,6 +242,15 @@ At `DEBUG` (full payloads as continuation lines):
 2026-05-15T12:29:27.318Z [INFO] tool_result: run_query ok
 2026-05-15T12:29:27.318Z [DEBUG]   content: [{"type":"text","text":"..."}]
 ```
+
+## ChatGPT Desktop plugin
+
+Run `yarn install --immutable` and `yarn package:chatgpt` to create
+`out/questdb-chatgpt-<version>.zip` (requires Node.js 22+, Yarn, and Python 3).
+The ChatGPT plugin caps logging at `INFO`, including when `LOG_LEVEL=DEBUG`.
+The ZIP includes the local stdio server and its dependencies. ChatGPT Desktop
+launches it with `node` on the user's PATH. You can supply your Web Console URL in chat when pairing.
+See the [plugin privacy policy](chatgpt/PRIVACY.md).
 
 ## License
 

@@ -3,6 +3,7 @@ import {
   dispatchToolCall,
   safePairingCredentialsSummary,
 } from "../mcpServer.js"
+import { scopedToolContent, withoutQueryRows } from "../toolResults.js"
 import type { Log, ToolResultPayload } from "../types.js"
 
 const okText = (text: string): ToolResultPayload => ({
@@ -187,6 +188,7 @@ describe("dispatchToolCall — request handler", () => {
       {
         session: { callBrowserTool: () => Promise.resolve(okText("x")) },
         pairing: pairingThatReturns(credentials),
+        debugEnabled: true,
         log,
       },
       "get_pairing_credentials",
@@ -209,11 +211,72 @@ describe("dispatchToolCall — request handler", () => {
           callBrowserTool: () => Promise.resolve(okText("VISIBLE_CONTENT")),
         },
         pairing: pairingThatReturns(credentials),
+        debugEnabled: true,
         log,
       },
       "list_cells",
       {},
     )
     expect(lines.some((l) => l.includes("VISIBLE_CONTENT"))).toBe(true)
+  })
+
+  it("omits only the rows field from the run_query debug payload", async () => {
+    const sql = "select symbol from trades"
+    const metadata = {
+      type: "dql",
+      columns: [{ name: "symbol", type: "SYMBOL" }],
+      truncated: true,
+      returned_count: 1,
+      total_count: 8,
+      duration_ms: 14,
+    }
+    const body = JSON.stringify({ ...metadata, rows: [["PRIVATE_SYMBOL"]] })
+    const notice =
+      "[Permissions updated since last call: read=true, write=false. Operations not covered will be refused with PERMISSION_DENIED.]"
+    const digest =
+      "<since_last_check>\n  active_buffer: PRIVATE_NOTEBOOK\n</since_last_check>"
+    const log = vi.fn()
+    const session = {
+      callBrowserTool: () =>
+        Promise.resolve(okText(`${notice}\n\n${body}\n\n${digest}`)),
+    }
+    const result = await dispatchToolCall(
+      {
+        session,
+        pairing: pairingThatReturns(okText("")),
+        log,
+        debugEnabled: true,
+      },
+      "run_query",
+      { sql, limit: 1 },
+    )
+    expect(result.content[0].text).toBe(`${notice}\n\n${body}`)
+    expect(log).toHaveBeenCalledWith(
+      "DEBUG",
+      '  args: {"sql":"select symbol from trades","limit":1}',
+    )
+    const logged = okText(`${notice}\n\n${JSON.stringify(metadata)}`)
+    expect(log).toHaveBeenCalledWith("DEBUG", `  content: ${JSON.stringify(logged.content)}`)
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(
+      /PRIVATE_SYMBOL|PRIVATE_NOTEBOOK/,
+    )
+  })
+
+  it.each(['{"type":"ddl","ok":true}', "SQL error"])(
+    "preserves a run_query response without rows: %s",
+    (text) => {
+      const item = okText(text).content[0]
+      expect(withoutQueryRows(item)).toBe(item)
+    },
+  )
+
+  it("keeps explicitly requested workspace or event content", () => {
+    const content = okText(
+      "<since_last_check>\n  edited\n</since_last_check>",
+    ).content
+    for (const name of ["get_workspace_state", "get_recent_user_actions"]) {
+      expect(scopedToolContent(name, content)).toEqual(content)
+    }
+    expect(scopedToolContent("get_tables", content)).toEqual([])
   })
 })

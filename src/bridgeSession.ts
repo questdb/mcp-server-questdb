@@ -16,6 +16,7 @@
 // - "agent" in `src/setup/` means a coding agent whose MCP config we write; in
 //   `src/agent/` it means the agent process chat mode runs. Same programs,
 //   different roles.
+import { parseConsoleUrl, deriveAllowedOrigins, InvalidConsoleOriginError } from "./consoleOrigin.js"
 import { randomBytes } from "node:crypto"
 import { MCP_BRIDGE_VERSION, parseMajor } from "./protocolVersion.js"
 import type {
@@ -164,10 +165,7 @@ const DEFAULT_NOT_PAIRED_RECOVERY =
 export type BridgeSessionConfig = {
   token: string
   getPort: () => number
-  consoleOrigin: string
-  // The Web Console's address, when it is served under a path. The pairing
-  // link opens it; defaults to the origin.
-  consoleUrl?: string
+  consoleOrigin?: string
   getDeadlineMs: (toolName: string) => number | null
   log?: Log
   // What a tool call made while no console is paired tells the caller to do.
@@ -244,7 +242,17 @@ export class BridgeSession {
   // can name it. Chat mode names its agent through `agentChannel` instead.
   private mcpClientName: string | null = null
 
-  constructor(private config: BridgeSessionConfig) {}
+  private consoleUrl?: URL
+
+  constructor(private config: BridgeSessionConfig) {
+    if (config.consoleOrigin !== undefined) {
+      this.consoleUrl = parseConsoleUrl(config.consoleOrigin)
+    }
+  }
+
+  getAllowedOrigins(): string[] {
+    return this.consoleUrl ? deriveAllowedOrigins(this.consoleUrl) : []
+  }
 
   attachAgentChannel(channel: AgentChannel): void {
     this.agentChannel = channel
@@ -299,7 +307,10 @@ export class BridgeSession {
     }
     const mcpClient = this.mcpClientForConsole()
     if (mcpClient) params.set("mcp-client", mcpClient)
-    return `${this.config.consoleUrl ?? this.config.consoleOrigin}/?${params.toString()}`
+    if (!this.consoleUrl) throw new Error("Web Console origin is required")
+    const link = new URL(this.consoleUrl)
+    link.search = params.toString()
+    return link.href
   }
 
   getCredentials(): { wsUrl: string; token: string } {
@@ -312,7 +323,32 @@ export class BridgeSession {
   // An explicit credentials request starts a new pairing attempt. Keep a
   // rejected console's mismatch long enough for wait_for_pairing to report it,
   // but do not let that historical result block a later user-driven repair.
-  beginPairingAttempt(): void {
+  beginPairingAttempt(requestedOrigin?: unknown) {
+    if (requestedOrigin !== undefined) {
+      let url: URL
+      try {
+        url = parseConsoleUrl(requestedOrigin)
+      } catch (err) {
+        if (!(err instanceof InvalidConsoleOriginError)) throw err
+        return { reason: "invalid_console_origin", userMessage: err.message }
+      }
+      if (this.consoleUrl && !this.getAllowedOrigins().includes(url.origin)) {
+        return {
+          reason: "console_origin_conflict",
+          userMessage: this.config.consoleOrigin !== undefined
+            ? `CONSOLE_ORIGIN is set to ${this.consoleUrl.origin}. Update it and restart the MCP server to use another origin.`
+            : `This MCP server is pairing with ${this.consoleUrl.origin}. Restart it to pair with another origin.`,
+        }
+      }
+      // One token belongs to one console origin for the lifetime of this bridge.
+      this.consoleUrl ??= url
+    }
+    if (!this.consoleUrl) {
+      return {
+        reason: "console_origin_required",
+        userMessage: "What is the URL of your QuestDB Web Console? Copy it from your browser’s address bar.",
+      }
+    }
     if (this.state === "S0" && !this.browser) {
       this.incompatibleConsole = null
     }
