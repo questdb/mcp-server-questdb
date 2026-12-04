@@ -5,6 +5,7 @@ import {
   type BridgeSessionConfig,
 } from "../bridgeSession.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
+import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
 import {
   WS_CLOSE_CODES,
   type AnyMessage,
@@ -1254,6 +1255,79 @@ describe("BridgeSession — tool argument validation", () => {
       })
     }
   }
+
+  it.each(["set_cell_chart_config", "apply_notebook_state"])(
+    "relays %s with and without a left-axis-capable Console",
+    async (name) => {
+      // Given the bundled tool schema and the older Console's chart schema
+      const tool = BUNDLED_FUNCTIONAL_TOOLS.find(
+        (entry) => entry.name === name,
+      )!
+      type Shape = {
+        required: string[]
+        properties: Record<string, Shape>
+        items: Shape
+      }
+      const blank = (schema: Shape) =>
+        Object.fromEntries(schema.required.map((key) => [key, null]))
+      const bulk = name === "apply_notebook_state"
+      for (const supportsLeftAxis of [false, true]) {
+        const inputSchema = structuredClone(
+          tool.inputSchema,
+        ) as unknown as Shape
+        const cell = bulk ? inputSchema.properties.cells.items : undefined
+        const chart = cell?.properties.chart_config ?? inputSchema
+        if (!supportsLeftAxis) delete chart.properties.left_axis
+        const { session } = makeSession()
+        const browser = makeFakeBrowser()
+        session.attachBrowser(browser.conn)
+        sendHello(session, "the-token", [{ ...tool, inputSchema }])
+        const args = (settings: object) =>
+          cell
+            ? {
+                ...blank(inputSchema),
+                buffer_id: 1,
+                cells: [
+                  {
+                    ...blank(cell),
+                    id: "c",
+                    preserve_value: true,
+                    chart_config: { ...blank(chart), ...settings },
+                  },
+                ],
+              }
+            : { ...blank(inputSchema), buffer_id: 1, cell_id: "c", ...settings }
+
+        // When an old client omits left_axis or a new client sends a null
+        for (const left of [{}, { left_axis: null }]) {
+          const pending = session.callBrowserTool(name, args(left))
+          const call = browser.sent.at(-1)
+          expect(call).toMatchObject({
+            arguments: args(supportsLeftAxis ? left : {}),
+          })
+          if (!supportsLeftAxis && call?.type === "tool_call")
+            expect(JSON.stringify(call.arguments)).not.toContain("left_axis")
+          resolvePending(session, call)
+          expect((await pending).isError).toBe(false)
+        }
+
+        // Then explicit bounds are delivered only when the paired Console supports them
+        const update = { left_axis: { name: null, min: 0, max: 10 } }
+        const pending = session.callBrowserTool(name, args(update))
+        if (supportsLeftAxis) {
+          const call = browser.sent.at(-1)
+          expect(call).toMatchObject({ arguments: args(update) })
+          resolvePending(session, call)
+          expect((await pending).isError).toBe(false)
+        } else {
+          const result = await pending
+          expect(result.isError).toBe(true)
+          expect(result.content[0]?.text).toContain("does not support left-axis settings")
+        }
+        session.handleSocketClose(browser.conn)
+      }
+    },
+  )
 
   it("rejects args that violate the tool's input schema without relaying", async () => {
     const { session } = makeSession()

@@ -87,14 +87,12 @@ describe("bundledTools", () => {
       (t) => t.name === "set_cell_chart_config",
     )
     if (!tool) throw new Error("set_cell_chart_config missing")
-    // "Explicit-everything" patch convention (same as apply_notebook_state):
-    // every field is required but nullable — the agent passes null to preserve.
+    // left_axis is optional so clients built before it can still patch charts.
     expect(tool.inputSchema.required).toEqual([
       "buffer_id",
       "cell_id",
       "x_column",
       "queries",
-      "left_axis",
       "right_axis",
       "horizontal",
       "scatter_color_scales",
@@ -102,6 +100,7 @@ describe("bundledTools", () => {
       "single_query",
     ])
     const props = tool.inputSchema.properties as Record<string, unknown>
+    expect(props).toHaveProperty("left_axis")
     const queries = props.queries as {
       items: { anyOf: { required: string[] }[] }
     }
@@ -325,7 +324,8 @@ describe("bundledTools", () => {
       items: Shape
       anyOf: Shape[]
     }
-    const chartQuery = (chart as unknown as Shape).properties.queries.items.anyOf[0]
+    const chartQuery = (chart as unknown as Shape).properties.queries.items
+      .anyOf[0]
     const visualShape = (visuals as unknown as Shape).properties.visual
     const bulkChart = (bulk as unknown as Shape).properties.cells.items
       .properties.chart_config
