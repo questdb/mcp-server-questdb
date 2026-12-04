@@ -101,8 +101,10 @@ describe("bundledTools", () => {
       "single_query",
     ])
     const props = tool.inputSchema.properties as Record<string, unknown>
-    const queries = props.queries as { items: { required: string[] } }
-    expect(queries.items.required).toEqual([
+    const queries = props.queries as {
+      items: { anyOf: { required: string[] }[] }
+    }
+    expect(queries.items.anyOf[0].required).toEqual([
       "type",
       "y_columns",
       "ohlc",
@@ -202,7 +204,7 @@ describe("bundledTools", () => {
     }
 
     // When an agent leaves every option alone
-    const result = validate({
+    const payload = {
       buffer_id: 1,
       cell_id: "c",
       x_column: null,
@@ -225,10 +227,19 @@ describe("bundledTools", () => {
           color: "olive",
         },
       ],
-    })
+    }
 
-    // Then
-    expect(result.valid).toBe(true)
+    // Then ordinary queries and an existing Events mapping both validate.
+    expect(validate(payload).valid).toBe(true)
+    const events = { time: "ts", end: null, label: "note", tone: null }
+    const saved = { ...query, type: "events", events }
+    expect(validate({ ...payload, queries: [saved] }).valid).toBe(true)
+    expect(
+      validate({
+        ...payload,
+        queries: [{ ...saved, events: { ...events, time: 42 } }],
+      }).valid,
+    ).toBe(false)
   })
 
   it("validates named metric and role hues on replacement queries", () => {
@@ -309,8 +320,9 @@ describe("bundledTools", () => {
       properties: Record<string, Shape>
       required: string[]
       items: Shape
+      anyOf: Shape[]
     }
-    const chartQuery = (chart as unknown as Shape).properties.queries.items
+    const chartQuery = (chart as unknown as Shape).properties.queries.items.anyOf[0]
     const visualShape = (visuals as unknown as Shape).properties.visual
     const bulkChart = (bulk as unknown as Shape).properties.cells.items
       .properties.chart_config
@@ -360,7 +372,7 @@ describe("bundledTools", () => {
 
     // Then the bulk surface carries the exact same field definitions
     expect(
-      bulkChart.properties.queries.items.properties.category_colors,
+      bulkChart.properties.queries.items.anyOf[0].properties.category_colors,
     ).toEqual(chartQuery.properties.category_colors)
     expect(bulkChart.properties.visual.properties.category_colors).toEqual(
       visualShape.properties.category_colors,
