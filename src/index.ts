@@ -4,11 +4,8 @@ import { BridgeSession } from "./bridgeSession.js"
 import { BRIDGE_PACKAGE } from "./bridgePackage.js"
 import { commandArg, DISTRIBUTION_CHANNEL, selfPath } from "./distribution.js"
 import { MCP_BRIDGE_VERSION } from "./protocolVersion.js"
-import {
-  startWsServer,
-  deriveAllowedOrigins,
-  InvalidConsoleOriginError,
-} from "./wsServer.js"
+import { startWsServer } from "./wsServer.js"
+import { InvalidConsoleOriginError } from "./consoleOrigin.js"
 import { startMcpServer } from "./mcpServer.js"
 import { type AttemptListenFn } from "./bindWithRetry.js"
 import { createWsListener } from "./wsListener.js"
@@ -17,8 +14,6 @@ import { parseCli, parsePort } from "./cli.js"
 import { Logger } from "./logger.js"
 import { readFileSync, writeSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-
-const DEFAULT_CONSOLE_ORIGIN = "http://127.0.0.1:9000"
 
 const PER_TOOL_TIMEOUT_MS: Record<string, number> = {
   run_cell: 300_000,
@@ -52,11 +47,11 @@ const LAUNCH =
     ? `node ${commandArg(selfPath())}`
     : `npx ${BRIDGE_PACKAGE}`
 
-const USAGE = `${BRIDGE_PACKAGE} — bridge coding agents to a running QuestDB Web Console.
+const USAGE = `${BRIDGE_PACKAGE} — connect coding agents to a running QuestDB Web Console.
 
 Usage:
-  ${LAUNCH} [start]    Start the bridge (default when no command is given)
-  ${LAUNCH} setup      Configure the bridge for your coding agents (interactive)
+  ${LAUNCH} [start]    Start the MCP server (default when no command is given)
+  ${LAUNCH} setup      Configure the MCP server for your coding agents (interactive)
   ${LAUNCH} upgrade    Re-pin existing coding-agent configs to this version
   ${LAUNCH} --version  Print the version and exit
   ${LAUNCH} --help     Print this help and exit
@@ -120,17 +115,7 @@ const main = async () => {
   }
   const pinnedPort = "pinned" in portChoice ? portChoice.pinned : null
 
-  const consoleOrigin = process.env.CONSOLE_ORIGIN ?? DEFAULT_CONSOLE_ORIGIN
-  let allowedOrigins: string[]
-  try {
-    allowedOrigins = deriveAllowedOrigins(consoleOrigin)
-  } catch (err) {
-    if (err instanceof InvalidConsoleOriginError) {
-      fatal(err.message, 2)
-    }
-    throw err
-  }
-
+  const consoleOrigin = process.env.CONSOLE_ORIGIN
   const token = generateToken()
 
   let port = 0
@@ -153,7 +138,6 @@ const main = async () => {
     startWsServer({
       port: p,
       token,
-      allowedOrigins,
       session,
       log,
       onFatalError: (kind, err) => fatalShutdown(kind, err),
@@ -170,11 +154,16 @@ const main = async () => {
     log,
   })
 
-  const mcp = await startMcpServer({ session, log, ensureListening })
+  const mcp = await startMcpServer({
+    session,
+    log,
+    ensureListening,
+    debugEnabled: logger.getLevelName() === "DEBUG",
+  })
 
   log("INFO", `${BRIDGE_PACKAGE} v${MCP_BRIDGE_VERSION}`)
   log("INFO", `ws server: deferred until first pairing`)
-  log("INFO", `console origin: ${consoleOrigin}`)
+  if (consoleOrigin) log("INFO", `console origin: ${new URL(consoleOrigin).origin}`)
   log("INFO", `log file: ${logger.getFilePath() ?? "(disabled — stderr only)"}`)
   log("INFO", `log level: ${logger.getLevelName()}`)
 
@@ -198,6 +187,7 @@ const main = async () => {
 }
 
 main().catch((err: unknown) => {
+  if (err instanceof InvalidConsoleOriginError) fatal(`CONSOLE_ORIGIN: ${err.message}`, 2)
   const text = err instanceof Error ? (err.stack ?? err.message) : String(err)
   fatal(`startup error: ${text}`, 1)
 })

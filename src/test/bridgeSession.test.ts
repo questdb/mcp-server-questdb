@@ -1206,6 +1206,27 @@ describe("BridgeSession — getPairingSnapshot", () => {
 })
 
 describe("BridgeSession — deep link", () => {
+  it("uses the configured origin and rejects a conflicting request", () => {
+    const { session } = makeSession()
+    expect(session.beginPairingAttempt()).toBeUndefined()
+    expect(session.beginPairingAttempt("https://other.example")?.reason).toBe("console_origin_conflict")
+    expect(new URL(session.buildDeepLink()).origin).toBe("http://127.0.0.1:9000")
+  })
+
+  it("reuses the first valid user URL for the link and listener", () => {
+    const { session } = makeSession({ consoleOrigin: undefined })
+    expect(session.beginPairingAttempt("file:///bad")?.reason).toBe("invalid_console_origin")
+    expect(session.getAllowedOrigins()).toEqual([])
+    expect(session.beginPairingAttempt("https://db.example/console/?tab=1#editor")).toBeUndefined()
+    expect(session.beginPairingAttempt("https://other.example")?.reason).toBe("console_origin_conflict")
+    expect(session.beginPairingAttempt()).toBeUndefined()
+    expect(session.getAllowedOrigins()).toEqual(["https://db.example"])
+    const url = new URL(session.buildDeepLink())
+    expect(url.pathname).toBe("/console/")
+    expect(url.hash).toBe("")
+    expect(url.searchParams.has("tab")).toBe(false)
+  })
+
   it("buildDeepLink combines CONSOLE_ORIGIN + port + token", () => {
     const { session } = makeSession()
     const link = session.buildDeepLink()

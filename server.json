@@ -21,9 +21,8 @@
       "environmentVariables": [
         {
           "name": "CONSOLE_ORIGIN",
-          "description": "QuestDB Web Console origin.",
-          "format": "string",
-          "default": "http://127.0.0.1:9000"
+          "description": "QuestDB Web Console URL. When unset, choose the URL during pairing.",
+          "format": "string"
         },
         {
           "name": "MCP_BRIDGE_PORT",

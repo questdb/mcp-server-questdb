@@ -303,6 +303,24 @@ describe("get_pairing_credentials handler", () => {
     ).toBe(true)
   })
 
+  it("directs desktop plugin users to a compatible update on version mismatch", async () => {
+    const ctx = makeCtx({
+      waitForPair: () => Promise.resolve({
+        paired: false,
+        reason: "incompatible",
+        incompatible: { bridgeVersion: "0.5.0", expectedBridgeVersion: "1.0.0" },
+      }),
+    })
+    const handlers = createPairingToolHandlers(ctx, undefined, "chatgpt")
+    const result = await handlers.handleWaitForPairing({})
+    const content = result.content[0]
+    if (content.type !== "text") throw new Error("Expected a text pairing result")
+    const payload = JSON.parse(content.text) as Record<string, unknown>
+    expect(payload.reason).toBe("incompatible_bridge")
+    expect(payload.userMessage).toContain("ChatGPT plugin includes v0.5.0")
+    expect(payload.upgradeCommand).toBeUndefined()
+  })
+
   it("renders standalone download guidance for an injected channel", async () => {
     const { handleConnectWebConsole } = createPairingToolHandlers(
       makeCtx({

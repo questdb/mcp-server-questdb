@@ -29,6 +29,7 @@
   "scripts": {
     "build": "rimraf dist && tsc -p tsconfig.build.json && cp -R src/consts/. dist/consts/ && test -f dist/consts/shared-definitions.json && chmod +x dist/index.js",
     "bundle": "node src/scripts/bundle.js",
+    "package:chatgpt": "yarn bundle && python3 src/scripts/package-chatgpt.py",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "eslint src",

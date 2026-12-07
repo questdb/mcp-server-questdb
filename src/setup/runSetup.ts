@@ -20,7 +20,6 @@ import {
 import { applyAgentConfig, detectInstalledAgents } from "./applyConfig.js"
 import {
   buildBridgeEnv,
-  DEFAULT_CONSOLE_ORIGIN,
   DEFAULT_PORT_LABEL,
   type SetupAnswers,
   validateConsoleOrigin,
@@ -50,7 +49,7 @@ const runEnvAndConfirm = async (
       const r = await text({
         message: "CONSOLE_ORIGIN",
         default: values.consoleOrigin,
-        description: "Origin of your running QuestDB Web Console",
+        description: "QuestDB Web Console URL (leave blank to choose when pairing)",
         validate: validateConsoleOrigin,
         theme: brandTheme,
       })
@@ -61,7 +60,7 @@ const runEnvAndConfirm = async (
         message: "MCP_BRIDGE_PORT",
         default: values.port,
         description:
-          "Port for the bridge to bind. Auto-allocates a free port by default",
+          "Port for the MCP server to bind. Auto-allocates a free port by default",
         validate: validatePort,
         theme: brandTheme,
       })
@@ -127,13 +126,13 @@ export const runSetup = async (): Promise<number> => {
   out(
     gray(
       DISTRIBUTION_CHANNEL === "standalone"
-        ? `  Pinning bridge v${MCP_BRIDGE_VERSION} (${selfPath()}) — must match the version your QuestDB Web Console expects.`
-        : `  Pinning bridge v${MCP_BRIDGE_VERSION} — must match the version your QuestDB Web Console expects.`,
+        ? `  Pinning MCP server v${MCP_BRIDGE_VERSION} (${selfPath()}) — must match the version your QuestDB Web Console expects.`
+        : `  Pinning MCP server v${MCP_BRIDGE_VERSION} — must match the version your QuestDB Web Console expects.`,
     ) + "\n\n",
   )
 
   const values: SetupAnswers = {
-    consoleOrigin: DEFAULT_CONSOLE_ORIGIN,
+    consoleOrigin: "",
     port: DEFAULT_PORT_LABEL,
   }
 

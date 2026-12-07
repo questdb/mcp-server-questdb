@@ -170,7 +170,7 @@ describe("validatePort", () => {
 
 describe("buildBridgeEnv", () => {
   const defaults = {
-    consoleOrigin: "http://127.0.0.1:9000",
+    consoleOrigin: "",
     port: "auto",
   }
 
@@ -183,15 +183,9 @@ describe("buildBridgeEnv", () => {
     expect(env).toEqual({})
   })
 
-  it("treats a trailing-slash default origin as unchanged", () => {
-    // Given the default origin with a trailing slash
+  it("preserves an explicitly chosen localhost URL", () => {
     const answers = { ...defaults, consoleOrigin: "http://127.0.0.1:9000/" }
-
-    // When building the env
-    const env = buildBridgeEnv(answers)
-
-    // Then the normalized origin still matches the default and is omitted
-    expect(env).toEqual({})
+    expect(buildBridgeEnv(answers)).toEqual({ CONSOLE_ORIGIN: "http://127.0.0.1:9000" })
   })
 
   it("emits each changed var, normalizing the origin and port", () => {
