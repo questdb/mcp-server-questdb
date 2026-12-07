@@ -108,10 +108,14 @@ describe("bundledTools", () => {
       "buffer_id",
       "cell_id",
       "x_column",
+      "fit_x_axis_to_data",
       "queries",
       "right_axis",
     ])
     const props = tool.inputSchema.properties as Record<string, unknown>
+    expect(props.fit_x_axis_to_data).toMatchObject({
+      type: ["boolean", "null"],
+    })
     const queries = props.queries as { items: { required: string[] } }
     expect(queries.items.required).toEqual([
       "type",
