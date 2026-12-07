@@ -81,6 +81,35 @@ describe("bundledTools", () => {
     }
   })
 
+  it("preserves an inferred highlight identity through both authoring schemas", () => {
+    // Given the single-cell and bulk schemas that receive saved grid settings
+    type Shape = {
+      properties: Record<string, Shape>
+      items: Shape
+    }
+    const propertiesOf = (name: string) => {
+      const tool = BUNDLED_FUNCTIONAL_TOOLS.find((tool) => tool.name === name)
+      if (!tool) throw new Error(`${name} missing`)
+      return (tool.inputSchema as unknown as Shape).properties
+    }
+    const setCell = propertiesOf("set_cell_highlight_config").highlight_config
+    const bulk = propertiesOf("apply_notebook_state").cells.items.properties
+      .highlight_config
+
+    // When the parser sees either an inferred or configured identity
+    const validate = new AjvJsonSchemaValidator().getValidator(setCell)
+    const check = (identity_columns: string[] | string | null) =>
+      validate({ identity_columns, rules: [] }).valid
+
+    // Then null and named column lists round-trip through matching schemas
+    expect(setCell.properties.identity_columns).toEqual(
+      bulk.properties.identity_columns,
+    )
+    expect(check(null)).toBe(true)
+    expect(check(["symbol"])).toBe(true)
+    expect(check("symbol")).toBe(false)
+  })
+
   it("set_cell_chart_config required matches the UI's full field list", () => {
     const tool = BUNDLED_FUNCTIONAL_TOOLS.find(
       (t) => t.name === "set_cell_chart_config",
