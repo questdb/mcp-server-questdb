@@ -63,7 +63,6 @@ describe("bundledTools", () => {
       "highlight_config",
       "formats",
       "interactions",
-      "grid_mode",
     ])
     expect(tool.inputSchema.required).toEqual([
       "buffer_id",
