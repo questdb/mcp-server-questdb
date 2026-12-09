@@ -9,7 +9,7 @@ import { CONNECT_TOOL, WAIT_TOOL } from "../pairingTools.js"
 describe("bundledTools", () => {
   it("publishes explicit hints on every advertised tool", () => {
     const tools = [CONNECT_TOOL, WAIT_TOOL, ...BUNDLED_FUNCTIONAL_TOOLS]
-    expect(tools).toHaveLength(42)
+    expect(tools).toHaveLength(47)
     for (const tool of tools) {
       expect(typeof tool.annotations.readOnlyHint).toBe("boolean")
       expect(typeof tool.annotations.destructiveHint).toBe("boolean")
@@ -19,6 +19,7 @@ describe("bundledTools", () => {
       "run_query",
       "run_cell",
       "delete_cell",
+      "delete_tab",
       "apply_notebook_state",
       "set_cell_visual",
       "set_cell_custom_chart",
@@ -72,6 +73,46 @@ describe("bundledTools", () => {
     expect(BUNDLED_TOOL_NAMES.has("apply_notebook_state")).toBe(true)
   })
 
+  it("exposes tab management tools for every tab kind", () => {
+    for (const name of [
+      "archive_tab",
+      "restore_tab",
+      "activate_tab",
+      "delete_tab",
+      "rename_tab",
+    ]) {
+      const tool = BUNDLED_FUNCTIONAL_TOOLS.find((t) => t.name === name)
+      if (!tool) throw new Error(`${name} missing`)
+      expect(tool.inputSchema).toMatchObject({
+        required: name === "rename_tab" ? ["buffer_id", "label"] : ["buffer_id"],
+      })
+      expect(tool.annotations).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: name === "delete_tab",
+      })
+    }
+    expect(BUNDLED_TOOL_NAMES.has("delete_notebook")).toBe(false)
+  })
+
+  it("exposes Edit and Preview as the notebook display modes", () => {
+    const tool = BUNDLED_FUNCTIONAL_TOOLS.find(
+      (t) => t.name === "set_notebook_mode",
+    )
+    expect(tool?.inputSchema).toEqual({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        buffer_id: { type: "number" },
+        mode: { type: "string", enum: ["edit", "preview"] },
+      },
+      required: ["buffer_id", "mode"],
+    })
+    expect(tool?.annotations).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: false,
+    })
+  })
+
   it("apply_notebook_state mirrors the UI's required-field shape", () => {
     const tool = BUNDLED_FUNCTIONAL_TOOLS.find(
       (t) => t.name === "apply_notebook_state",
@@ -101,10 +142,15 @@ describe("bundledTools", () => {
       "layout_mode",
       "auto_refresh_default",
       "maximized_cell_id",
+      "notebook_mode",
       "variables",
       "cells",
       "chart_sync",
     ])
+    expect(props.notebook_mode).toMatchObject({
+      type: ["string", "null"],
+      enum: ["edit", "preview", null],
+    })
   })
 
   it("does not reference the hallucinated `get_pairing_status` tool", () => {
@@ -147,7 +193,7 @@ describe("bundledTools", () => {
       (t) => t.name === "set_cell_chart_config",
     )
     if (!tool) throw new Error("set_cell_chart_config missing")
-    // left_axis is optional so clients built before it can still patch charts.
+    // New axis fields are optional so older clients can still patch charts.
     expect(tool.inputSchema.required).toEqual([
       "buffer_id",
       "cell_id",
@@ -161,6 +207,9 @@ describe("bundledTools", () => {
     ])
     const props = tool.inputSchema.properties as Record<string, unknown>
     expect(props).toHaveProperty("left_axis")
+    expect(props.fit_x_axis_to_data).toMatchObject({
+      type: ["boolean", "null"],
+    })
     const queries = props.queries as {
       items: { anyOf: { required: string[] }[] }
     }
