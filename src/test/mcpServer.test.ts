@@ -18,7 +18,9 @@ const pairingThatReturns = (
 describe("dispatchToolCall — request handler", () => {
   it("forwards a functional tool through the session and mirrors its result", async () => {
     // Given a session that returns a successful payload
-    const session = { callBrowserTool: vi.fn(() => Promise.resolve(okText("rows"))) }
+    const session = {
+      callBrowserTool: vi.fn(() => Promise.resolve(okText("rows"))),
+    }
 
     // When a functional tool is dispatched
     const out = await dispatchToolCall(
@@ -33,7 +35,10 @@ describe("dispatchToolCall — request handler", () => {
       { a: 1 },
       undefined,
     )
-    expect(out).toEqual({ content: [{ type: "text", text: "rows" }], isError: false })
+    expect(out).toEqual({
+      content: [{ type: "text", text: "rows" }],
+      isError: false,
+    })
   })
 
   it("mirrors an error payload from the session as isError:true", async () => {
@@ -78,7 +83,9 @@ describe("dispatchToolCall — request handler", () => {
 
   it("routes pairing tools to the pairing handlers, not the session", async () => {
     // Given a session that must never be called for a pairing tool
-    const session = { callBrowserTool: vi.fn(() => Promise.resolve(okText("nope"))) }
+    const session = {
+      callBrowserTool: vi.fn(() => Promise.resolve(okText("nope"))),
+    }
 
     // When get_pairing_credentials and wait_for_pairing are dispatched
     const creds = await dispatchToolCall(
@@ -98,22 +105,84 @@ describe("dispatchToolCall — request handler", () => {
     expect(session.callBrowserTool).not.toHaveBeenCalled()
   })
 
-  it("logs pairing arguments and response content at DEBUG like other tools", async () => {
-    const log = vi.fn()
-    const credentials = okText(JSON.stringify({ token: "example-token" }))
-    await dispatchToolCall(
-      {
-        session: { callBrowserTool: vi.fn() },
-        pairing: pairingThatReturns(credentials),
-        log,
-        debugEnabled: true,
-      },
-      "get_pairing_credentials",
-      { auto_open_browser: false },
-    )
-    expect(log).toHaveBeenCalledWith("DEBUG", '  args: {"auto_open_browser":false}')
-    expect(log).toHaveBeenCalledWith("DEBUG", `  content: ${JSON.stringify(credentials.content)}`)
-  })
+  it.each([false, true])(
+    "returns pairing details to the caller and only logs the summary at DEBUG (%s)",
+    async (debugEnabled) => {
+      // Given a pairing response with a caller-only field
+      const log = vi.fn()
+      const credentials = okText(
+        JSON.stringify({ paired: false, token: "fixture-token" }),
+      )
+
+      // When pairing is requested
+      const result = await dispatchToolCall(
+        {
+          session: { callBrowserTool: vi.fn() },
+          pairing: pairingThatReturns(credentials),
+          log,
+          debugEnabled,
+        },
+        "get_pairing_credentials",
+        { auto_open_browser: false },
+      )
+
+      // Then the caller gets the response and the log only gets safe metadata
+      expect(result.content).toEqual(credentials.content)
+      expect(log.mock.calls.filter(([level]) => level === "DEBUG")).toEqual(
+        debugEnabled
+          ? [
+              ["DEBUG", '  args: {"auto_open_browser":false}'],
+              ["DEBUG", '  content: {"paired":false}'],
+            ]
+          : [],
+      )
+    },
+  )
+
+  it.each([false, true])(
+    "returns the PNG without logging base64 (trailing workspace digest: %s)",
+    async (hasDigest) => {
+      // Given the mixed tool response sent by the console
+      const content: ToolResultPayload["content"] = [
+        { type: "text", text: "Chart image" },
+        { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+      ]
+      const browserContent = hasDigest
+        ? [
+            ...content,
+            {
+              type: "text" as const,
+              text: "<since_last_check>\n  active_buffer: preview\n</since_last_check>",
+            },
+          ]
+        : content
+      const log = vi.fn()
+
+      // When the bridge forwards the image
+      const result = await dispatchToolCall(
+        {
+          session: {
+            callBrowserTool: () => Promise.resolve({ content: browserContent }),
+          },
+          pairing: pairingThatReturns(okText("")),
+          log,
+          debugEnabled: true,
+        },
+        "get_cell_image",
+        {},
+      )
+
+      // Then the image remains in the response and the log records its size
+      expect(result.content).toEqual(content)
+      expect(log.mock.calls.filter(([level]) => level === "DEBUG")).toEqual([
+        ["DEBUG", "  args: {}"],
+        [
+          "DEBUG",
+          `  content: ${JSON.stringify([content[0], { type: "image", mimeType: "image/png", base64Chars: 12 }])}`,
+        ],
+      ])
+    },
+  )
 
   it("omits only the rows field from the run_query debug payload", async () => {
     const sql = "select symbol from trades"
@@ -151,7 +220,10 @@ describe("dispatchToolCall — request handler", () => {
       '  args: {"sql":"select symbol from trades","limit":1}',
     )
     const logged = okText(`${notice}\n\n${JSON.stringify(metadata)}`)
-    expect(log).toHaveBeenCalledWith("DEBUG", `  content: ${JSON.stringify(logged.content)}`)
+    expect(log).toHaveBeenCalledWith(
+      "DEBUG",
+      `  content: ${JSON.stringify(logged.content)}`,
+    )
     expect(JSON.stringify(log.mock.calls)).not.toMatch(
       /PRIVATE_SYMBOL|PRIVATE_NOTEBOOK/,
     )

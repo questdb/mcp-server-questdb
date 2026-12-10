@@ -12,7 +12,7 @@ export const scopedToolContent = (
   if (name === "get_workspace_state" || name === "get_recent_user_actions")
     return content
   const last = content.at(-1)
-  if (!last || !last.text.endsWith(digestEnd)) return content
+  if (last?.type !== "text" || !last.text.endsWith(digestEnd)) return content
   const index = last.text.lastIndexOf("\n\n" + digestStart)
   if (index >= 0)
     return [
@@ -26,9 +26,12 @@ export const scopedToolContent = (
 const permissionNotice = /^\[Permissions updated since last call: [^\n]*\]\n\n/
 
 export const withoutQueryRows = (item: ToolContent): ToolContent => {
+  if (item.type !== "text") return item
   const prefix = item.text.match(permissionNotice)?.[0] ?? ""
   try {
-    const payload = JSON.parse(item.text.slice(prefix.length)) as { rows?: unknown } | null
+    const payload = JSON.parse(item.text.slice(prefix.length)) as {
+      rows?: unknown
+    } | null
     if (Array.isArray(payload?.rows)) {
       delete payload.rows
       return { ...item, text: prefix + JSON.stringify(payload) }
@@ -37,4 +40,42 @@ export const withoutQueryRows = (item: ToolContent): ToolContent => {
     // The console can return a plain-text error.
   }
   return item
+}
+
+const safePairingCredentialsSummary = (
+  content: ToolContent[],
+): string | null => {
+  const first = content[0]
+  if (first?.type !== "text") return null
+  try {
+    const parsed = JSON.parse(first.text) as Record<string, unknown>
+    return JSON.stringify({
+      paired: parsed.paired,
+      consoleOrigin: parsed.consoleOrigin,
+      permissions: parsed.permissions,
+      browserOpened: parsed.browserOpened,
+    })
+  } catch {
+    return null
+  }
+}
+
+export const toolResultLogContent = (
+  name: string,
+  content: ToolContent[],
+): string | null => {
+  if (name === "get_pairing_credentials")
+    return safePairingCredentialsSummary(content)
+  return JSON.stringify(
+    content.map((item) => {
+      if (item.type === "image") {
+        return {
+          type: item.type,
+          mimeType: item.mimeType,
+          base64Chars: item.data.length,
+        }
+      }
+      return name === "run_query" ? withoutQueryRows(item) : item
+    }),
+  )
 }

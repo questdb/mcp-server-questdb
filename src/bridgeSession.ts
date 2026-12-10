@@ -19,6 +19,7 @@ import type {
 import { WS_CLOSE_CODES } from "./types.js"
 import type { PairingSnapshot, VersionMismatch } from "./pairingTools.js"
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv"
+import { chartArgsForConsole } from "./chartToolCompatibility.js"
 
 const HEARTBEAT_INTERVAL_MS = 5_000
 const PONG_TIMEOUT_MS = 10_000
@@ -466,6 +467,26 @@ export class BridgeSession {
       })
     }
     const validate = this.toolValidators.get(toolName)
+    if (
+      toolName === "set_cell_chart_config" ||
+      toolName === "apply_notebook_state"
+    ) {
+      const schema = this.browserTools.find(
+        ({ name }) => name === toolName,
+      )?.inputSchema
+      const adapted = chartArgsForConsole(toolName, args, schema)
+      if (!adapted)
+        return Promise.resolve({
+          content: [
+            {
+              type: "text",
+              text: "VALIDATION_ERROR: The paired QuestDB Web Console does not support left-axis settings. Omit left_axis or pair with a newer Console.",
+            },
+          ],
+          isError: true,
+        })
+      args = adapted
+    }
     if (validate) {
       let valid: boolean
       let errorMessage: string | undefined
@@ -678,7 +699,8 @@ export class BridgeSession {
             type: "text",
             text:
               "BROWSER_PROTOCOL_ERROR: paired browser returned a malformed " +
-              "tool_result.content (expected an array of {type:'text', text:string}). " +
+              "tool_result.content (expected an array of {type:'text', text:string} " +
+              "or {type:'image', data:base64, mimeType:'image/png'}). " +
               "Retry the tool call; if the failure persists, the browser may need " +
               "a refresh.",
           },
@@ -863,17 +885,22 @@ const isValidPermissions = (value: unknown): value is MCPPermissions =>
   typeof (value as { read?: unknown }).read === "boolean" &&
   typeof (value as { write?: unknown }).write === "boolean"
 
-const isValidToolContent = (content: unknown): content is ToolContent[] => {
-  if (!Array.isArray(content)) return false
-  for (const item of content) {
-    if (
-      typeof item !== "object" ||
-      item === null ||
-      (item as { type?: unknown }).type !== "text" ||
-      typeof (item as { text?: unknown }).text !== "string"
-    ) {
-      return false
-    }
-  }
-  return true
+// Base64 PNG data, as the browser sends a picture of a chart.
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/
+
+const isValidContentItem = (item: unknown): boolean => {
+  if (typeof item !== "object" || item === null) return false
+  const { type, text, data, mimeType } = item as Record<string, unknown>
+  if (type === "text") return typeof text === "string"
+  if (type === "image")
+    return (
+      mimeType === "image/png" &&
+      typeof data === "string" &&
+      data.length > 0 &&
+      BASE64.test(data)
+    )
+  return false
 }
+
+const isValidToolContent = (content: unknown): content is ToolContent[] =>
+  Array.isArray(content) && content.every(isValidContentItem)
