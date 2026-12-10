@@ -5,6 +5,11 @@ All notable changes to `@questdb/mcp-server-questdb` (formerly
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/).
 
+## 0.6.0 - 2026-12-10
+### Added
+- package the QuestDB MCP server for ChatGPT Desktop [#13](https://github.com/questdb/mcp-server-questdb/pull/13)
+- combine tab, preview, and dashboard MCP tools [#15](https://github.com/questdb/mcp-server-questdb/pull/15)
+
 ## 0.5.0 - 2026-09-30
 ### Added
 - publish standalone GitHub release bundle [#5](https://github.com/questdb/mcp-server-questdb/pull/5)
