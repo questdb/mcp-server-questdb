@@ -13,6 +13,7 @@ import type { BridgeSession } from "../bridgeSession.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { tokensMatch } from "../sessionStore.js"
 import { toolResultSummary } from "../toolLog.js"
+import { toolResultLogContent } from "../toolResults.js"
 import type { Log, ToolResultPayload, ToolSchema } from "../types.js"
 
 const MCP_PATH_PREFIX = "/mcp/"
@@ -37,12 +38,12 @@ export const AGENT_MODE_INSTRUCTIONS = [
   "    <notebook_context>.",
   "  • Validate SQL with validate_query before you put it in a cell.",
   "  • Check your changes with these tools: get_notebook_state, get_cell",
-  "    and list_cells show notebooks and cells with their results, and",
-  "    run_query shows query results. Think about whether they can show",
-  "    what you need before you reach for screenshots, a browser or other",
-  "    computer-use tools: those take far longer. Use them only for what",
-  "    these tools cannot show, like how a chart looks, or when the user",
-  "    asks for them.",
+  "    and list_cells show notebooks and cells with their results,",
+  "    get_cell_image shows how a chart looks, and run_query shows query",
+  "    results. Think about whether they can show what you need before",
+  "    you reach for screenshots, a browser or other computer-use tools:",
+  "    those take far longer. Use them only for what these tools cannot",
+  "    show, or when the user asks for them.",
   "  • Permission scopes (schema, read, write) gate the database only.",
   "    PERMISSION_DENIED names the missing scope: tell the user, do not",
   "    retry.",
@@ -125,7 +126,8 @@ const createQuestdbMcpServer = (
       result.isError === true ? "WARN" : "INFO",
       `agent ${toolResultSummary(name, result, Date.now() - startedAt)}`,
     )
-    log("DEBUG", `  content: ${JSON.stringify(result.content)}`)
+    const content = toolResultLogContent(name, result.content)
+    if (content !== null) log("DEBUG", `  content: ${content}`)
     return { content: result.content, isError: result.isError === true }
   })
   return server
@@ -143,6 +145,7 @@ const READ_ONLY_TOOLS = new Set([
   "get_questdb_documentation",
   "list_cells",
   "get_cell",
+  "get_cell_image",
   "get_notebook_state",
   "get_workspace_state",
   "get_recent_user_actions",
@@ -150,7 +153,7 @@ const READ_ONLY_TOOLS = new Set([
 const DESTRUCTIVE_TOOLS = new Set([
   "run_query",
   "run_cell",
-  "delete_notebook",
+  "delete_tab",
   "delete_cell",
 ])
 

@@ -6,7 +6,7 @@ import {
   startQuestdbMcpHttpServer,
 } from "../agent/questdbMcpHttpServer.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
-import type { AnyMessage } from "../types.js"
+import type { AnyMessage, Log, ToolContent } from "../types.js"
 
 const TOKEN = "mcp-test-token"
 const ROUTE = "route-1"
@@ -25,6 +25,7 @@ const startServer = async (
     consoleOrigin: "http://127.0.0.1:9000",
     getDeadlineMs: () => 1_000,
   }),
+  log: Log = () => undefined,
 ) => {
   const server = await startQuestdbMcpHttpServer({
     session,
@@ -35,7 +36,7 @@ const startServer = async (
         : route === UNCLAIMED_ROUTE
           ? { conversationId: null, toolsListed: false }
           : null,
-    log: () => undefined,
+    log,
   })
   servers.push(server)
   return server
@@ -105,6 +106,18 @@ describe("questdb MCP HTTP server", () => {
     expect(byName.get("apply_notebook_state")).toMatchObject({
       readOnlyHint: false,
       destructiveHint: false,
+    })
+    expect(byName.get("get_cell_image")).toMatchObject({
+      readOnlyHint: true,
+      destructiveHint: false,
+    })
+    expect(byName.get("archive_tab")).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: false,
+    })
+    expect(byName.get("delete_tab")).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: true,
     })
   })
 
@@ -193,6 +206,75 @@ describe("questdb MCP HTTP server", () => {
       name: "get_tables",
       conversationId: "conversation-1",
     })
+  })
+
+  it("returns a chart's picture to the agent and logs its size, not its base64", async () => {
+    // Given a paired console that answers get_cell_image with a PNG
+    const content: ToolContent[] = [
+      { type: "text", text: "Chart image" },
+      { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+    ]
+    const session = new BridgeSession({
+      token: "browser-token",
+      getPort: () => 1,
+      consoleOrigin: "http://127.0.0.1:9000",
+      getDeadlineMs: () => 5_000,
+    })
+    const sent: AnyMessage[] = []
+    session.attachBrowser({
+      send: (msg) => {
+        sent.push(msg)
+        if (msg.type === "tool_call") {
+          setImmediate(() =>
+            session.handleMessage({
+              v: MCP_BRIDGE_VERSION,
+              type: "tool_result",
+              requestId: msg.requestId,
+              content,
+            }),
+          )
+        }
+        return true
+      },
+      close: () => undefined,
+      terminate: () => undefined,
+    })
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "hello",
+      token: "browser-token",
+      userAgent: "test",
+      expectedBridgeVersion: MCP_BRIDGE_VERSION,
+      consoleOrigin: "http://127.0.0.1:9000",
+      tools: [
+        {
+          name: "get_cell_image",
+          description: "x",
+          inputSchema: { type: "object" },
+        },
+      ],
+      permissions: { grantSchemaAccess: true, read: true, write: true },
+    })
+    const lines: string[] = []
+    const server = await startServer(session, (level, ...args) => {
+      lines.push(`${level} ${args.join(" ")}`)
+    })
+
+    // When the agent asks for the picture on the conversation's route
+    const response = await callTool(server.urlFor(ROUTE), "get_cell_image")
+
+    // Then the agent gets the picture, and the log only its size
+    expect(await response.json()).toMatchObject({
+      result: { content, isError: false },
+    })
+    expect(sent.find((msg) => msg.type === "tool_call")).toMatchObject({
+      name: "get_cell_image",
+      conversationId: "conversation-1",
+    })
+    expect(lines).toContain(
+      `DEBUG   content: ${JSON.stringify([content[0], { type: "image", mimeType: "image/png", base64Chars: 12 }])}`,
+    )
+    expect(lines.join("\n")).not.toContain("iVBORw0KGgo=")
   })
 
   it("tells an agent to wait for the console, not to pair, while the console is away", async () => {

@@ -20,28 +20,10 @@ import { openInBrowser } from "./openBrowser.js"
 import type { BridgeSession } from "./bridgeSession.js"
 import { toolResultSummary } from "./toolLog.js"
 import type { Log, ToolResultPayload } from "./types.js"
-import { scopedToolContent, withoutQueryRows } from "./toolResults.js"
+import { scopedToolContent, toolResultLogContent } from "./toolResults.js"
 
 const SERVER_NAME = "mcp-server-questdb"
 const SERVER_VERSION = MCP_BRIDGE_VERSION
-
-export const safePairingCredentialsSummary = (
-  content: ToolResultPayload["content"],
-): string | null => {
-  try {
-    const text = content[0]?.text
-    if (typeof text !== "string") return null
-    const parsed = JSON.parse(text) as Record<string, unknown>
-    return JSON.stringify({
-      paired: parsed.paired,
-      consoleOrigin: parsed.consoleOrigin,
-      permissions: parsed.permissions,
-      browserOpened: parsed.browserOpened,
-    })
-  } catch {
-    return null
-  }
-}
 
 const SERVER_INSTRUCTIONS = [
   "QuestDB Web Console MCP — author interactive SQL notebooks and dashboards in the user's running QuestDB Web Console.",
@@ -207,14 +189,9 @@ export const dispatchToolCall = async (
       isError ? "WARN" : "INFO",
       toolResultSummary(name, result, Date.now() - startedAt),
     )
-    if (ctx.debugEnabled && name === "get_pairing_credentials") {
-      const summary = safePairingCredentialsSummary(result.content)
-      if (summary !== null) log?.("DEBUG", `  content: ${summary}`)
-    } else if (ctx.debugEnabled) {
-      const content = name === "run_query"
-        ? result.content.map(withoutQueryRows)
-        : result.content
-      log?.("DEBUG", `  content: ${JSON.stringify(content)}`)
+    if (ctx.debugEnabled) {
+      const content = toolResultLogContent(name, result.content)
+      if (content !== null) log?.("DEBUG", `  content: ${content}`)
     }
     return { content: result.content, isError }
   } catch (err) {
