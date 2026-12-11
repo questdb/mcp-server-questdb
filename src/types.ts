@@ -1,3 +1,9 @@
+import type {
+  AgentInboundMessage,
+  AgentInfo,
+  AgentOutboundMessage,
+} from "./agentProtocol.js"
+
 export type LogLevel = "ERROR" | "WARN" | "INFO" | "DEBUG"
 
 export type Log = (level: LogLevel, ...args: unknown[]) => void
@@ -58,6 +64,11 @@ export type HelloAckMessage = {
   sessionId: string
   heartbeatIntervalMs: number
   seenToolCount: number
+  // Chat mode: the agent the console chats with.
+  agent?: AgentInfo
+  // MCP mode: the coding agent that started this server (its MCP clientInfo
+  // name). Never sent together with `agent`.
+  mcpClient?: { name: string }
 }
 
 export type ToolCallMessage = {
@@ -67,6 +78,8 @@ export type ToolCallMessage = {
   name: string
   arguments: Record<string, unknown>
   deadlineMs: number | null
+  // Present when a local agent conversation made the call (agent mode).
+  conversationId?: string
 }
 
 export type ToolResultMessage = {
@@ -112,3 +125,5 @@ export type AnyMessage =
   | PingMessage
   | PongMessage
   | CancelMessage
+  | AgentInboundMessage
+  | AgentOutboundMessage

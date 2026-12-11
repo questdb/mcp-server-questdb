@@ -1,4 +1,6 @@
-import { access } from "node:fs/promises"
+import { access, mkdir } from "node:fs/promises"
+import { dirname } from "node:path"
+import { findAgentCli } from "../agent/agentPresets.js"
 import type { AgentConfig, AgentId, BridgeEnv } from "./agents.js"
 import { SERVER_NAME } from "./agents.js"
 import {
@@ -34,6 +36,10 @@ export const detectInstalledAgents = async (
 ): Promise<Set<AgentId>> => {
   const detected = new Set<AgentId>()
   for (const agent of Object.values(agents)) {
+    if (findAgentCli(agent.id)) {
+      detected.add(agent.id)
+      continue
+    }
     for (const p of agent.detectPaths) {
       if (await pathExists(p)) {
         detected.add(agent.id)
@@ -61,6 +67,9 @@ export const applyAgentConfig = async (
   const path = await resolveConfigPath(agent.configPaths)
   try {
     if (agent.format === "codex-cli") {
+      // Codex requires an explicitly configured CODEX_HOME to exist.
+      if (process.env.CODEX_HOME)
+        await mkdir(dirname(path), { recursive: true, mode: 0o700 })
       const existing = await getCodexServer(SERVER_NAME, codexExec)
       await putCodexServer(SERVER_NAME, entry, codexExec)
       return {

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import { findAgentCli } from "../agent/agentPresets.js"
 
 // Codex owns ~/.codex/config.toml — its schema, its formatting, its TOML
 // quirks. Instead of parsing and rewriting that file ourselves, we delegate to
@@ -52,10 +53,16 @@ export const isWindowsCommandNotFound = (
 
 export const execCodex: ExecFn = (args) =>
   new Promise((resolve, reject) => {
+    const cli = findAgentCli("codex")
+    if (!cli) {
+      reject(codexNotFoundError())
+      return
+    }
+    const shell = WINDOWS && /\.(cmd|bat)$/i.test(cli)
     execFile(
-      "codex",
-      WINDOWS ? args.map(winQuote) : args,
-      { shell: WINDOWS, timeout: 30_000, windowsHide: true },
+      shell ? winQuote(cli) : cli,
+      shell ? args.map(winQuote) : args,
+      { shell, timeout: 30_000, windowsHide: true },
       (err, stdout, stderr) => {
         const e = err as (Error & { code?: number | string }) | null
         if (e && e.code === "ENOENT") {
