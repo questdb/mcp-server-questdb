@@ -1,5 +1,9 @@
 import { createRequire } from "node:module"
-import type { AnnotatedToolSchema, ToolAnnotations } from "./types.js"
+import type {
+  AnnotatedToolSchema,
+  ToolAnnotations,
+  ToolSchema,
+} from "./types.js"
 
 // The standalone build replaces this identifier with the parsed JSON object,
 // letting esbuild inline it. The npm build keeps createRequire, avoiding
@@ -68,6 +72,7 @@ const annotationsByName: Readonly<Partial<Record<string, ToolAnnotations>>> = {
   get_table_schema: read,
   get_table_details: read,
   validate_query: read,
+  suggest_query: write,
   get_questdb_toc: read,
   get_questdb_documentation: read,
   create_notebook: write,
@@ -111,14 +116,34 @@ const annotationsByName: Readonly<Partial<Record<string, ToolAnnotations>>> = {
   get_recent_user_actions: read,
 }
 
-export const BUNDLED_FUNCTIONAL_TOOLS: AnnotatedToolSchema[] = sharedDefinitions
+const annotationsFor = (name: string) =>
+  Object.hasOwn(annotationsByName, name) ? annotationsByName[name] : undefined
+
+const bundledTool = ({
+  name,
+  description,
+  inputSchema,
+}: SharedDefinition): AnnotatedToolSchema => {
+  const annotations = annotationsFor(name)
+  if (!annotations) throw new Error(`Missing MCP tool annotations for ${name}`)
+  return { name, description, inputSchema, annotations }
+}
+
+export const BUNDLED_FUNCTIONAL_TOOLS = sharedDefinitions
   .filter(isMcpSurfaced)
-  .map(({ name, description, inputSchema }) => {
-    const annotations = annotationsByName[name]
-    if (!annotations)
-      throw new Error(`Missing MCP tool annotations for ${name}`)
-    return { name, description, inputSchema, annotations }
-  })
+  .map(bundledTool)
+
+// A warm chat session discovers tools before hello. Match the console's
+// bridgeTools, not the terminal catalog, even for that first discovery.
+export const BUNDLED_CHAT_TOOLS = sharedDefinitions
+  .filter((def) => isMcpSurfaced(def) || def.surfaces?.includes("ai"))
+  .map(bundledTool)
+
+// A newer console can advertise a tool this server has not classified.
+export const withChatAnnotations = (tool: ToolSchema): AnnotatedToolSchema => ({
+  ...tool,
+  annotations: annotationsFor(tool.name) ?? overwrite,
+})
 
 export const BUNDLED_TOOL_NAMES = new Set(
   BUNDLED_FUNCTIONAL_TOOLS.map((t) => t.name),

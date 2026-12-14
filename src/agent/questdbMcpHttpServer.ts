@@ -14,7 +14,7 @@ import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { tokensMatch } from "../sessionStore.js"
 import { toolResultSummary } from "../toolLog.js"
 import { toolResultLogContent } from "../toolResults.js"
-import type { Log, ToolResultPayload, ToolSchema } from "../types.js"
+import type { Log, ToolResultPayload } from "../types.js"
 
 const MCP_PATH_PREFIX = "/mcp/"
 
@@ -97,7 +97,7 @@ const createQuestdbMcpServer = (
     },
   )
   server.setRequestHandler(ListToolsRequestSchema, () => {
-    const tools = session.getAdvertisedTools().map(withAnnotations)
+    const tools = session.getChatTools()
     route.toolsListed = tools.length > 0
     return { tools }
   })
@@ -132,47 +132,6 @@ const createQuestdbMcpServer = (
   })
   return server
 }
-
-// Agents decide from these hints whether a call needs review. Reads never
-// change anything; notebook edits change only the console's own state. The
-// calls that can delete or write data stay marked as destructive.
-const READ_ONLY_TOOLS = new Set([
-  "get_tables",
-  "get_table_schema",
-  "get_table_details",
-  "validate_query",
-  "get_questdb_toc",
-  "get_questdb_documentation",
-  "list_cells",
-  "get_cell",
-  "get_cell_image",
-  "get_notebook_state",
-  "get_workspace_state",
-  "get_recent_user_actions",
-])
-const DESTRUCTIVE_TOOLS = new Set([
-  "run_query",
-  "run_cell",
-  "delete_tab",
-  "delete_cell",
-])
-
-const withAnnotations = (
-  tool: ToolSchema,
-): ToolSchema & {
-  annotations: {
-    readOnlyHint: boolean
-    destructiveHint: boolean
-    openWorldHint: boolean
-  }
-} => ({
-  ...tool,
-  annotations: {
-    readOnlyHint: READ_ONLY_TOOLS.has(tool.name),
-    destructiveHint: DESTRUCTIVE_TOOLS.has(tool.name),
-    openWorldHint: false,
-  },
-})
 
 const hasValidBearer = (req: IncomingMessage, token: string): boolean => {
   const header = req.headers.authorization ?? ""

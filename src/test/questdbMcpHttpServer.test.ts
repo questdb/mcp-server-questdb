@@ -1,5 +1,6 @@
 import { request } from "node:http"
 import { afterEach, describe, expect, it } from "vitest"
+import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
 import { BridgeSession } from "../bridgeSession.js"
 import {
   AGENT_MODE_NOT_PAIRED_RECOVERY,
@@ -79,7 +80,34 @@ const statusWithHost = (url: string, host: string) =>
 describe("questdb MCP HTTP server", () => {
   it("lists the console tools with review hints for the conversation's route", async () => {
     // Given
-    const server = await startServer()
+    const session = new BridgeSession({
+      token: "browser-token",
+      getPort: () => 1,
+      consoleOrigin: "http://127.0.0.1:9000",
+      getDeadlineMs: () => 1_000,
+    })
+    session.attachBrowser({
+      send: () => true,
+      close: () => undefined,
+      terminate: () => undefined,
+    })
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "hello",
+      token: "browser-token",
+      userAgent: "test",
+      expectedBridgeVersion: MCP_BRIDGE_VERSION,
+      consoleOrigin: "http://127.0.0.1:9000",
+      tools: BUNDLED_FUNCTIONAL_TOOLS.map(
+        ({ name, description, inputSchema }) => ({
+          name,
+          description,
+          inputSchema,
+        }),
+      ),
+      permissions: { grantSchemaAccess: true, read: true, write: false },
+    })
+    const server = await startServer(session)
 
     // When
     const response = await listTools(server.urlFor(ROUTE))
@@ -94,6 +122,7 @@ describe("questdb MCP HTTP server", () => {
     const byName = new Map(
       result.tools.map((tool) => [tool.name, tool.annotations]),
     )
+    expect(byName.size).toBe(BUNDLED_FUNCTIONAL_TOOLS.length)
     expect(byName.get("get_tables")).toEqual({
       readOnlyHint: true,
       destructiveHint: false,
@@ -105,8 +134,11 @@ describe("questdb MCP HTTP server", () => {
     })
     expect(byName.get("apply_notebook_state")).toMatchObject({
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
     })
+    for (const tool of BUNDLED_FUNCTIONAL_TOOLS) {
+      expect(byName.get(tool.name), tool.name).toEqual(tool.annotations)
+    }
     expect(byName.get("get_cell_image")).toMatchObject({
       readOnlyHint: true,
       destructiveHint: false,
@@ -128,8 +160,20 @@ describe("questdb MCP HTTP server", () => {
     // When
     const response = await listTools(server.urlFor(UNCLAIMED_ROUTE))
 
-    // Then
+    // Then discovery includes the chat-only tool the first Fix query needs.
     expect(response.status).toBe(200)
+    const { result } = (await response.json()) as {
+      result: { tools: { name: string }[] }
+    }
+    expect(result.tools.map(({ name }) => name).sort()).toEqual(
+      [
+        ...BUNDLED_FUNCTIONAL_TOOLS.map(({ name }) => name),
+        "suggest_query",
+      ].sort(),
+    )
+    expect(
+      BUNDLED_FUNCTIONAL_TOOLS.some((t) => t.name === "suggest_query"),
+    ).toBe(false)
   })
 
   it("refuses an unknown route, a wrong token, a foreign host name and an oversized body", async () => {

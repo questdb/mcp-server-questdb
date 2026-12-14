@@ -30,6 +30,7 @@ import {
   type InboundRejection,
 } from "./agent/inboundMessages.js"
 import type {
+  AnnotatedToolSchema,
   AnyMessage,
   CancelMessage,
   HelloAckMessage,
@@ -46,7 +47,7 @@ import type {
 } from "./types.js"
 import { WS_CLOSE_CODES } from "./types.js"
 import type { PairingSnapshot, VersionMismatch } from "./pairingTools.js"
-import { BUNDLED_FUNCTIONAL_TOOLS } from "./bundledTools.js"
+import { BUNDLED_CHAT_TOOLS, withChatAnnotations } from "./bundledTools.js"
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv"
 import { chartArgsForConsole } from "./chartToolCompatibility.js"
 
@@ -274,10 +275,10 @@ export class BridgeSession {
     return this.browser.send(msg)
   }
 
-  getAdvertisedTools(): ToolSchema[] {
+  getChatTools(): AnnotatedToolSchema[] {
     return this.browserTools.length > 0
-      ? this.browserTools
-      : BUNDLED_FUNCTIONAL_TOOLS
+      ? this.browserTools.map(withChatAnnotations)
+      : BUNDLED_CHAT_TOOLS
   }
 
   getState(): SessionState {
