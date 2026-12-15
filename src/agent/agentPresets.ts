@@ -103,13 +103,10 @@ export type AgentChoice =
   | { kind: "preset"; id: AgentPresetId }
   | { kind: "custom"; launch: AgentLaunch }
 
-export const customAgentLaunch = (
-  commandLine: string,
-  label: string,
-): AgentLaunch => {
-  const [command, ...args] = commandLine.trim().split(/\s+/)
-  return { id: "custom", label, command, args, env: {} }
-}
+const customExecutablePaths = (path: string) =>
+  isWindows && !/\.(exe|cmd|bat)$/i.test(path)
+    ? [path + ".exe", path + ".cmd", path + ".bat"]
+    : [path]
 
 const executable = (path: string): boolean => {
   if (!isAbsolute(path)) return false
@@ -119,6 +116,31 @@ const executable = (path: string): boolean => {
   } catch {
     return false
   }
+}
+
+// Group a quoted word or a quoted value after `=`. Other words, including
+// Windows paths with backslashes, pass through literally.
+const commandWords = (line: string) =>
+  Array.from(
+    line.matchAll(/([^\s=]+=)?(?:"([^"]*)"|'([^']*)')(?=\s|$)|(\S+)/g),
+    ([, prefix = "", double, single, bare]) =>
+      bare ?? prefix + (double ?? single),
+  )
+
+export const customAgentLaunch = (
+  commandLine: string,
+  label: string,
+  workspace = process.cwd(),
+): AgentLaunch => {
+  const line = commandLine.trim()
+  // The shell already removed the outer quotes around --agent-command.
+  // Prefer an existing explicit path before splitting it into words.
+  const wholePath =
+    /[\\/]/.test(line) &&
+    /\s/.test(line) &&
+    customExecutablePaths(resolve(workspace, line)).some(executable)
+  const [command = "", ...args] = wholePath ? [line] : commandWords(line)
+  return { id: "custom", label, command, args, env: {} }
 }
 
 // Both the picker and connect must resolve the same runnable file. A settings
@@ -254,13 +276,7 @@ export const resolveAgentLaunch = async (
           .split(delimiter)
           .filter(isAbsolute)
           .map((dir) => join(dir, command))
-    const found = paths
-      .flatMap((path) =>
-        isWindows && !/\.(exe|cmd|bat)$/i.test(path)
-          ? [path + ".exe", path + ".cmd", path + ".bat"]
-          : [path],
-      )
-      .find(executable)
+    const found = paths.flatMap(customExecutablePaths).find(executable)
     if (!found)
       throw new Error(
         `Could not find the custom agent command '${command}'. Check the executable path and run connect again.`,

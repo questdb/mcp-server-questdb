@@ -137,6 +137,48 @@ describe("parseConnectOptions", () => {
     expect(options.workspace).toBe("/home/me/work")
   })
 
+  it("keeps spaced custom executable paths and quoted arguments intact", async () => {
+    // Given an executable under the workspace, also available by name on PATH
+    const workspace = mkdtempSync(join(tmpdir(), "agent-workspace-"))
+    const bin = join(workspace, "Agent Tools")
+    const name = process.platform === "win32" ? "demo-acp.exe" : "demo-acp"
+    const command = join(bin, name)
+    try {
+      mkdirSync(bin)
+      writeFileSync(command, "", { mode: 0o755 })
+      vi.stubEnv("PATH", bin)
+
+      // When the shell has removed the outer quotes around --agent-command
+      for (const [value, args] of [
+        [command, []],
+        [join("Agent Tools", name), []],
+        [`"${command}" --profile 'Main agent'`, ["--profile", "Main agent"]],
+        [`'${command}' --name="Other agent" ""`, ["--name=Other agent", ""]],
+        [`${name} --flag`, ["--flag"]],
+      ] as const) {
+        const options = connectOptionsOf([
+          "--workspace",
+          workspace,
+          "--agent-command",
+          value,
+        ])
+        if (options.agent?.kind !== "custom")
+          throw new Error("Expected a custom agent")
+        const launch = await resolveAgentLaunch(options.agent, {
+          workspace: options.workspace,
+          log: vi.fn(),
+          notify: vi.fn(),
+        })
+
+        // Then a whole path, a quoted path with arguments, and PATH agree
+        expect(launch).toMatchObject({ command, args })
+      }
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(workspace, { recursive: true, force: true })
+    }
+  })
+
   it("asks for help with --help or -h, and rejects the options it does not know", () => {
     // When
     const help = parseConnectOptions(["https://a.example", "--help"], {}, "/")

@@ -119,11 +119,12 @@ const resolveAgentChoice = (
   agent: string | undefined,
   agentCommand: string | undefined,
   agentName: string,
+  workspace: string,
 ): AgentChoice | null | string => {
   if (agentCommand) {
     return {
       kind: "custom",
-      launch: customAgentLaunch(agentCommand, agentName),
+      launch: customAgentLaunch(agentCommand, agentName, workspace),
     }
   }
   if (agent === undefined) return null
@@ -176,10 +177,14 @@ export const parseConnectOptions = (
         : { origin: DEFAULT_CONSOLE_ORIGIN, url: DEFAULT_CONSOLE_ORIGIN }
   if ("error" in consoleUrl) return { kind: "error", error: consoleUrl.error }
 
+  const workspace = values.workspace
+    ? resolve(cwd, values.workspace)
+    : defaultAgentWorkspace()
   const agent = resolveAgentChoice(
     values.agent,
     values["agent-command"],
     values["agent-name"],
+    workspace,
   )
   if (typeof agent === "string") return { kind: "error", error: agent }
 
@@ -193,9 +198,7 @@ export const parseConnectOptions = (
     kind: "options",
     options: {
       agent,
-      workspace: values.workspace
-        ? resolve(cwd, values.workspace)
-        : defaultAgentWorkspace(),
+      workspace,
       consoleOrigin: consoleUrl.origin,
       consoleUrl: consoleUrl.url,
       pinnedPort:
