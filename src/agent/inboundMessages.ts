@@ -28,6 +28,7 @@ const inboundMessage = z.discriminatedUnion("type", [
     type: z.literal("agent_prompt"),
     conversationId: id,
     turnId: id,
+    continuesSession: z.literal(true).optional(),
     prompt: z
       .array(
         z.discriminatedUnion("type", [

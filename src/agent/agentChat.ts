@@ -656,7 +656,6 @@ export class AgentChat implements AgentChannel {
         .forConversation(conversationId)
         .connection()
       const session = await this.sessionFor(turn.connection, conversationId)
-      turn.sessionId = session.sessionId
       await this.applySettings(turn.connection, session)
       if (this.status.state !== "ready") {
         this.setStatus({ state: "ready", config: session.config, error: null })
@@ -666,6 +665,19 @@ export class AgentChat implements AgentChannel {
           outcome: "completed",
           stopReason: "cancelled",
           usage: null,
+          dispatched: false,
+        })
+        return
+      }
+      // A new session has not received its first ordinary prompt. If the
+      // console skipped previously delivered history, request it before
+      // running anything. A resumed session keeps its delivery state.
+      if (msg.continuesSession && session.instructionsPending) {
+        this.endTurn(conversationId, {
+          outcome: "failed",
+          needsHistory: true,
+          error:
+            "The agent started a new session. Retry with the earlier conversation.",
         })
         return
       }
@@ -692,6 +704,7 @@ export class AgentChat implements AgentChannel {
         })
       }
       this.config.log("INFO", "sending prompt to agent")
+      turn.sessionId = session.sessionId
       const response = await turn.connection.agent.request("session/prompt", {
         sessionId: session.sessionId,
         prompt,
@@ -701,8 +714,13 @@ export class AgentChat implements AgentChannel {
         await this.config.store.set(conversationId, session.sessionId)
       }
       this.config.log("INFO", `agent turn finished: ${response.stopReason}`)
+      const model = session.config.model
       this.endTurn(conversationId, {
         outcome: "completed",
+        modelName:
+          model?.choices.find(({ value }) => value === model.current)?.name ??
+          model?.current ??
+          null,
         stopReason: response.stopReason,
         usage: toTokenUsage(response),
       })
@@ -806,7 +824,8 @@ export class AgentChat implements AgentChannel {
       session.reopened = false
     }
     const turn = this.activeTurns.get(conversationId)
-    if (!turn) return
+    // Session setup notifications aren't evidence of prompt delivery.
+    if (turn?.sessionId !== notification.sessionId) return
     const gemini = this.config.launch.id === "gemini"
     const parsed = toAgentUpdate(notification.update, this.config.launch.id)
     if (!parsed) return

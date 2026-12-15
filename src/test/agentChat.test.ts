@@ -223,7 +223,12 @@ describe("AgentChat", () => {
   it("answers a prompt in its conversation and applies the chosen effort first", async () => {
     // Given
     const { chat, outbox } = await startChat()
-    setEffort(chat, "low")
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_settings",
+      model: "deep",
+      effort: "low",
+    })
 
     // When
     prompt(chat, "c1", "hello")
@@ -234,6 +239,8 @@ describe("AgentChat", () => {
       outcome: "completed",
       stopReason: "end_turn",
       usage: { inputTokens: 3, outputTokens: 5 },
+      // The fixture keeps Fast even after a request for Deep.
+      modelName: "Fast",
     })
     expect(replyText(outbox, "c1")).toBe("echo:hello")
     const lastStatus = outbox
@@ -583,6 +590,24 @@ describe("AgentChat", () => {
     })
   })
 
+  it("distinguishes Stop during session setup from an agent cancelling a delivered prompt", async () => {
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+    prompt(chat, "c1", "not sent")
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel",
+      conversationId: "c1",
+    })
+
+    expect((await waitFor(outbox, turnEnd("c1"))).result).toMatchObject({
+      outcome: "completed",
+      stopReason: "cancelled",
+      dispatched: false,
+    })
+    expect(replyText(outbox, "c1")).toBe("")
+  })
+
   it("cancels a running turn on request", async () => {
     // Given
     const { chat, outbox } = await startChat()
@@ -754,7 +779,14 @@ describe("AgentChat", () => {
     const second = await startChat({ storePath: first.storePath })
 
     setEffort(second.chat)
-    prompt(second.chat, "c1", "again")
+    second.chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_prompt",
+      conversationId: "c1",
+      turnId: "again",
+      prompt: [{ type: "text", text: "again" }],
+      continuesSession: true,
+    })
     await waitFor(second.outbox, turnEnd("c1"))
 
     // Then the reopened session answers, without what the agent said while
@@ -763,6 +795,42 @@ describe("AgentChat", () => {
     expect(second.store.get("c1")).toBe(sessionId)
     expect(replyText(second.outbox, "c1")).toBe("echo:again")
     expect(noticesOf(second.outbox, "c1")).toEqual([])
+  })
+
+  it("requests missing history before dispatching to a replacement session", async () => {
+    const first = await startChat()
+    setEffort(first.chat)
+    prompt(first.chat, "c1", "Cobalt-917")
+    await waitFor(first.outbox, turnEnd("c1"))
+    await first.chat.stop()
+
+    const { chat, outbox } = await startChat({
+      storePath: first.storePath,
+      launch: { env: { FAKE_AGENT_REJECT_RESUME: "1" } },
+    })
+    setEffort(chat)
+    const followUp = parseInboundAgentMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_prompt",
+      conversationId: "c1",
+      turnId: "follow",
+      prompt: [{ type: "text", text: "which title?" }],
+      continuesSession: true,
+    })
+    if (followUp?.type !== "agent_prompt") throw new Error("Expected prompt")
+    chat.handleBrowserMessage(followUp)
+    expect((await waitFor(outbox, turnEnd("c1"))).result).toMatchObject({
+      outcome: "failed",
+      needsHistory: true,
+    })
+    expect(replyText(outbox, "c1")).toBe("")
+
+    prompt(chat, "c1", "Cobalt-917: which title?")
+    await vi.waitFor(() => expect(outbox.filter(turnEnd("c1"))).toHaveLength(2))
+    expect(replyText(outbox, "c1")).toBe("echo:Cobalt-917: which title?")
+    chat.handleBrowserMessage({ ...followUp, turnId: "more" })
+    await vi.waitFor(() => expect(outbox.filter(turnEnd("c1"))).toHaveLength(3))
+    expect(replyText(outbox, "c1")).toContain("echo:which title?")
   })
 
   it("blocks a Gemini prompt when the session never lists the QuestDB tools and recovers after retry", async () => {

@@ -199,6 +199,8 @@ const app = acp
     return { sessionId, ...sessionSettings() }
   })
   .onRequest("session/resume", ({ params, client }) => {
+    if (process.env.FAKE_AGENT_REJECT_RESUME === "1")
+      throw acp.RequestError.invalidParams()
     registerMcpServers(params.sessionId, params.mcpServers)
     // Like Codex, warn about the reopened session, as a notice when the
     // client takes notices and as reply text otherwise.
