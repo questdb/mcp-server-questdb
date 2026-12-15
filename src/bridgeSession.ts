@@ -74,6 +74,11 @@ const DISCONNECT_UNVERIFIED_TEXT =
   "first (e.g. get_notebook_state or a read query); do NOT retry a " +
   "data-modifying call unless verification shows it did not apply."
 
+const INTERRUPTED_TURN_TEXT =
+  "CANCELLED: the turn was interrupted while the tool call was in progress. " +
+  "The call may have completed in the console. Verify current state first; " +
+  "do NOT retry a data-modifying call unless verification shows it did not apply."
+
 // A deadline timeout means the result was lost, not that the work was rolled
 // back — the console may have committed it (e.g. a long INSERT that finished
 // just as the deadline fired). Carry the same do-not-blindly-retry guidance as
@@ -149,6 +154,7 @@ export type BrowserConn = {
 
 export type AgentChannel = {
   info: AgentInfo
+  turnSignalFor: (conversationId: string) => AbortSignal | undefined
   handleBrowserMessage: (msg: AgentInboundMessage) => void
   // A frame that failed validation, which the console waits on an answer to.
   handleRejectedMessage: (rejection: InboundRejection) => void
@@ -535,7 +541,7 @@ export class BridgeSession {
   callBrowserTool(
     toolName: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal,
+    callerSignal?: AbortSignal,
     conversationId?: string,
   ): Promise<ToolResultPayload> {
     if (this.state !== "S1" || !this.browser) {
@@ -552,12 +558,24 @@ export class BridgeSession {
         isError: true,
       })
     }
+    // An agent can keep its HTTP request open after Stop, waiting for the
+    // result. Capture this turn, not a later one in the same conversation.
+    const turnSignal =
+      conversationId === undefined
+        ? undefined
+        : this.agentChannel?.turnSignalFor(conversationId)
+    const signal =
+      turnSignal && callerSignal
+        ? AbortSignal.any([turnSignal, callerSignal])
+        : (turnSignal ?? callerSignal)
     if (signal?.aborted) {
       return Promise.resolve({
         content: [
           {
             type: "text",
-            text: "cancelled: tool call cancelled before dispatch",
+            text: turnSignal?.aborted
+              ? "CANCELLED: the user stopped this turn, so the call did not run."
+              : "cancelled: tool call cancelled before dispatch",
           },
         ],
         isError: true,
@@ -667,7 +685,12 @@ export class BridgeSession {
           } satisfies CancelMessage)
           resolve({
             content: [
-              { type: "text", text: "cancelled: caller cancelled tool call" },
+              {
+                type: "text",
+                text: turnSignal?.aborted
+                  ? INTERRUPTED_TURN_TEXT
+                  : "cancelled: caller cancelled tool call",
+              },
             ],
             isError: true,
           })
@@ -907,6 +930,9 @@ export class BridgeSession {
     this.stopHeartbeat()
     this.browser = null
     this.connClosing = false
+    // A retry that closed before hello never paired. Keep the last paired
+    // session ID and the original disconnect grace for the next attempt.
+    if (this.sessionId === null) return
     this.transitionToS0()
     this.agentChannel?.onBrowserDetached()
   }

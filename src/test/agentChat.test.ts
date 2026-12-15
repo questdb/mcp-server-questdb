@@ -19,7 +19,9 @@ import type {
 import { AgentChat, DETACHED_GRACE_MS } from "../agent/agentChat.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import type { AgentLaunch } from "../agent/agentPresets.js"
-import type { Log } from "../types.js"
+import type { AnyMessage, Log } from "../types.js"
+import { BridgeSession } from "../bridgeSession.js"
+import { startQuestdbMcpHttpServer } from "../agent/questdbMcpHttpServer.js"
 import { MAX_CONVERSATION_PROCESSES } from "../agent/agentProcesses.js"
 import { AgentSessionStore } from "../agent/agentSessionStore.js"
 import { parseInboundAgentMessage } from "../agent/inboundMessages.js"
@@ -48,7 +50,7 @@ type ChatOptions = {
   log?: Log
   storePath?: string
   launch?: Partial<AgentLaunch>
-  mcpUrl?: string
+  mcpUrl?: string | ((route: string) => string)
   onMcpServerOffered?: (chat: AgentChat, route: string) => void
   // Whether the console's socket takes a frame right now.
   writable?: () => boolean
@@ -84,7 +86,7 @@ const startChat = async ({
       return {
         type: "http",
         name: "questdb_console",
-        url: `${mcpUrl}/${route}`,
+        url: typeof mcpUrl === "string" ? `${mcpUrl}/${route}` : mcpUrl(route),
         headers: [{ name: "Authorization", value: "Bearer test" }],
       }
     },
@@ -100,6 +102,43 @@ const startChat = async ({
   chat.onBrowserAttached(false)
   chat.start()
   return { chat, outbox, store, storePath: path }
+}
+
+const createBridge = () => {
+  const session = new BridgeSession({
+    token: "test",
+    getPort: () => 1,
+    getDeadlineMs: () => 300_000,
+  })
+  const sent: AnyMessage[] = []
+  const attach = (lastSessionId?: string) => {
+    const conn = {
+      send: (message: AnyMessage) => {
+        sent.push(message)
+        return true
+      },
+      close: () => undefined,
+      terminate: () => undefined,
+    }
+    session.attachBrowser(conn, lastSessionId)
+    return () => session.handleSocketClose(conn)
+  }
+  const hello = () => {
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "hello",
+      token: "test",
+      userAgent: "test",
+      expectedBridgeVersion: MCP_BRIDGE_VERSION,
+      consoleOrigin: "http://127.0.0.1:9000",
+      tools: [],
+      permissions: { grantSchemaAccess: true, read: true, write: false },
+    })
+    const pairing = session.getPairingSnapshot()
+    if (!pairing.paired) throw new Error("expected paired")
+    return pairing.sessionId
+  }
+  return { session, sent, attach, hello }
 }
 
 const setEffort = (chat: AgentChat, effort: string | null = null) =>
@@ -463,6 +502,49 @@ describe("AgentChat", () => {
     ).toBe(true)
   })
 
+  it.each([
+    ["question", 'answer:{"action":"cancel"}'],
+    ["link", "link:cancel"],
+  ])(
+    "cancels a %s arriving after Stop without waiting for an answer",
+    async (request, reply) => {
+      // Given a Stop queued immediately after the prompt goes to the agent
+      let stop = true
+      const { chat, outbox } = await startChat({
+        log: (_, message) => {
+          if (message !== "sending prompt to agent" || !stop) return
+          stop = false
+          queueMicrotask(() =>
+            chat.handleBrowserMessage({
+              v: MCP_BRIDGE_VERSION,
+              type: "agent_cancel",
+              conversationId: "c1",
+            }),
+          )
+        },
+      })
+
+      // When the agent asks anyway
+      prompt(chat, "c1", request)
+      const first = await waitFor(
+        outbox,
+        (msg): msg is AgentQuestionMessage | AgentTurnEndMessage =>
+          msg.type === "agent_question" || msg.type === "agent_turn_end",
+      )
+
+      // Then no question blocks the turn and the next message gets an answer
+      expect(first.type).toBe("agent_turn_end")
+      expect(replyText(outbox, "c1")).toBe(reply)
+      prompt(chat, "c1", "hello")
+      await waitFor(
+        outbox,
+        (msg): msg is AgentTurnEndMessage =>
+          msg.type === "agent_turn_end" && msg.turnId === "c1-hello",
+      )
+      expect(replyText(outbox, "c1")).toBe(`${reply}echo:hello`)
+    },
+  )
+
   it("tells an agent that keeps working while it asks that the user skipped, as an answer", async () => {
     // Given a question asked the way Codex asks while it keeps working
     const { chat, outbox } = await startChat()
@@ -516,6 +598,96 @@ describe("AgentChat", () => {
       outcome: "completed",
       stopReason: "cancelled",
     })
+  })
+
+  it("settles only the stopped turn's tools once while its agent waits on HTTP", async () => {
+    // Given two conversations waiting for the console, one with a second call
+    const { session, sent, attach, hello } = createBridge()
+    const http = await startQuestdbMcpHttpServer({
+      session,
+      token: "test",
+      routeOf: (route) => chat.routeOf(route),
+      log: () => undefined,
+    })
+    const { chat, outbox } = await startChat({ mcpUrl: http.urlFor })
+    session.attachAgentChannel(chat)
+    const disconnect = attach()
+    try {
+      hello()
+      await waitFor(outbox, isReady)
+      prompt(chat, "c1", "tool")
+      prompt(chat, "c2", "tool")
+      const calls = () => sent.filter((msg) => msg.type === "tool_call")
+      await vi.waitFor(() => expect(calls()).toHaveLength(2))
+      const query = (signal?: AbortSignal) =>
+        session.callBrowserTool("run_query", { sql: "select 1" }, signal, "c1")
+      const caller = new AbortController()
+      const running = query(caller.signal)
+      const interrupted = calls()
+        .filter((msg) => msg.conversationId === "c1")
+        .map(({ requestId }) => requestId)
+      const stop = () =>
+        session.handleMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_cancel",
+          conversationId: "c1",
+        })
+
+      // When Stop is replayed while the original requests are still open
+      stop()
+      stop()
+      const cancelled = () => sent.filter((msg) => msg.type === "cancel")
+      expect(cancelled()).toEqual(
+        interrupted.map((requestId) => ({
+          v: MCP_BRIDGE_VERSION,
+          type: "cancel",
+          requestId,
+        })),
+      )
+      const result = await running
+      expect(result.isError).toBe(true)
+      expect(result.content[0].text).toBe(
+        "CANCELLED: the turn was interrupted while the tool call was in progress. The call may have completed in the console. Verify current state first; do NOT retry a data-modifying call unless verification shows it did not apply.",
+      )
+      const late = await query()
+      expect(late.isError).toBe(true)
+      expect(late.content[0].text).toBe(
+        "CANCELLED: the user stopped this turn, so the call did not run.",
+      )
+      await waitFor(outbox, turnEnd("c1"))
+      expect(replyText(outbox, "c1")).toBe(`tables:${result.content[0].text}`)
+
+      // Then a new turn runs; even late results of the old calls cannot answer it
+      stop()
+      prompt(chat, "c1", "tool again")
+      await vi.waitFor(() => expect(calls()).toHaveLength(4))
+      caller.abort()
+      for (const { requestId, conversationId } of calls()) {
+        const text = interrupted.includes(requestId)
+          ? "late"
+          : String(conversationId)
+        session.handleMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "tool_result",
+          requestId,
+          content: [{ type: "text", text }],
+        })
+      }
+      await waitFor(outbox, turnEnd("c2"))
+      await waitFor(
+        outbox,
+        (msg): msg is AgentTurnEndMessage =>
+          msg.type === "agent_turn_end" && msg.turnId === "c1-tool again",
+      )
+      expect(replyText(outbox, "c2")).toBe("tables:c2")
+      expect(replyText(outbox, "c1")).toBe(
+        `tables:${result.content[0].text}tables:c1`,
+      )
+      expect(cancelled()).toHaveLength(2)
+    } finally {
+      disconnect()
+      await http.stop()
+    }
   })
 
   it("turns a sign-in failure into instructions instead of a protocol error", async () => {
@@ -1064,6 +1236,44 @@ describe("AgentChat while the console is away", () => {
     })
     return harness
   }
+
+  it("replays an offline reply exactly once after a reconnect closes before hello", async () => {
+    // Given a reply that finishes after the paired socket closes
+    const log = vi.fn()
+    const { chat, outbox } = await startChat({ log })
+    const { session, attach, hello } = createBridge()
+    session.attachAgentChannel(chat)
+    const disconnect = attach()
+    const issued = hello()
+    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "hello")
+    disconnect()
+    await vi.waitFor(() =>
+      expect(log).toHaveBeenCalledWith("INFO", "agent turn finished: end_turn"),
+    )
+
+    // When one retry closes before hello and the next pairs with the original ID
+    const failedRetry = attach(issued)
+    failedRetry()
+    expect(outbox.filter(turnEnd("c1"))).toHaveLength(0)
+    const close = attach(issued)
+    const resumed = hello()
+
+    // Then the same conversation gets its reply, even across another reconnect
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+    expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
+    close()
+    const finish = attach(resumed)
+    hello()
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+    expect(outbox.filter(turnEnd("c1"))).toMatchObject([
+      {
+        turnId: "c1-hello",
+        result: { outcome: "completed", stopReason: "end_turn" },
+      },
+    ])
+    finish()
+  })
 
   it("reports an expired offline reply to the returning console exactly once", async () => {
     // Given a prompt whose reply finishes while the console is away

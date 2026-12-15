@@ -1295,6 +1295,7 @@ describe("BridgeSession — MCP client name", () => {
     session.setMcpClient("claude-code")
     session.attachAgentChannel({
       info: { id: "claude", label: "Claude Code", cwd: "/work" },
+      turnSignalFor: vi.fn(),
       handleBrowserMessage: vi.fn(),
       handleRejectedMessage: vi.fn(),
       onBrowserAttached: vi.fn(),
@@ -1802,6 +1803,7 @@ describe("BridgeSession — agent channel", () => {
 
   const makeAgentChannel = () => ({
     info: agentInfo,
+    turnSignalFor: vi.fn(),
     handleBrowserMessage: vi.fn(),
     handleRejectedMessage: vi.fn(),
     onBrowserAttached: vi.fn(),

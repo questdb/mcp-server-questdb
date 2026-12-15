@@ -81,7 +81,7 @@ type ActiveTurn = {
   turnId: string
   connection: AcpAgentConnection | null
   sessionId: string | null
-  cancelled: boolean
+  cancellation: AbortController
   // Gemini starts a new message when it retries an interrupted stream.
   geminiAttempt?: number
   // The reply, with the images it shows from disk written in.
@@ -232,6 +232,10 @@ export class AgentChat implements AgentChannel {
 
   routeOf(route: string): QuestdbMcpRoute | null {
     return this.routes.get(route) ?? null
+  }
+
+  turnSignalFor(conversationId: string): AbortSignal | undefined {
+    return this.activeTurns.get(conversationId)?.cancellation.signal
   }
 
   handleBrowserMessage(msg: AgentInboundMessage): void {
@@ -631,7 +635,7 @@ export class AgentChat implements AgentChannel {
       turnId,
       connection: null,
       sessionId: null,
-      cancelled: false,
+      cancellation: new AbortController(),
     }
     this.activeTurns.set(conversationId, turn)
     try {
@@ -657,7 +661,7 @@ export class AgentChat implements AgentChannel {
       if (this.status.state !== "ready") {
         this.setStatus({ state: "ready", config: session.config, error: null })
       }
-      if (turn.cancelled) {
+      if (turn.cancellation.signal.aborted) {
         this.endTurn(conversationId, {
           outcome: "completed",
           stopReason: "cancelled",
@@ -715,8 +719,8 @@ export class AgentChat implements AgentChannel {
 
   private cancelTurn(conversationId: string): void {
     const turn = this.activeTurns.get(conversationId)
-    if (!turn) return
-    turn.cancelled = true
+    if (!turn || turn.cancellation.signal.aborted) return
+    turn.cancellation.abort()
     this.cancelQuestionsOf(conversationId)
     if (turn.connection && turn.sessionId) {
       void turn.connection.agent
@@ -891,6 +895,10 @@ export class AgentChat implements AgentChannel {
         ? this.conversationBySession.get(sessionKey({ generation, sessionId }))
         : undefined
     if (!conversationId) return CANCELLED_ELICITATION
+    // Stop closes existing questions. A later form or link would wait forever:
+    // the console no longer shows questions from the stopped turn.
+    const signal = this.turnSignalFor(conversationId)
+    if (!signal || signal.aborted) return CANCELLED_ELICITATION
     if (request.mode === "url" && "url" in request) {
       return this.askToOpenLink(
         conversationId,
