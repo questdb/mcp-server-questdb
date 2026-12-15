@@ -114,7 +114,8 @@ export const runConnect = async (
 
   const store = new AgentSessionStore(
     sessionStorePath(),
-    `${launch.id}:${options.workspace}`,
+    launch,
+    options.workspace,
     log,
   )
   await store.load()

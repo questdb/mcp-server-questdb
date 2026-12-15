@@ -15,6 +15,7 @@ import type {
   AgentState,
   AgentTurnResult,
 } from "../agentProtocol.js"
+import { questionAnswerError } from "../agentProtocol.js"
 import type { Log } from "../types.js"
 import type { AcpAgentConnection } from "./acpAgentProcess.js"
 import type { InboundRejection } from "./inboundMessages.js"
@@ -1026,6 +1027,15 @@ export class AgentChat implements AgentChannel {
   ): void {
     const pending = this.pendingQuestions.get(requestId)
     if (!pending) return
+    if (answers) {
+      for (const field of pending.message.fields) {
+        const error = questionAnswerError(field, answers)
+        if (error) {
+          this.askAgain(requestId, error)
+          return
+        }
+      }
+    }
     this.pendingQuestions.delete(requestId)
     pending.resolve(
       answers ? { kind: "answered", answers } : { kind: "skipped" },

@@ -828,6 +828,41 @@ describe("the Cursor preset", () => {
 })
 
 describe("agent questions", () => {
+  it.each([
+    ["table_alias", false],
+    ["table_alias", true],
+    ["table_custom", true],
+    ["table_note", true],
+  ] as const)(
+    "keeps %s independent of table (required: %s)",
+    (name, required) => {
+      // Given a choice and a separate text field with a shared prefix
+      const schema = {
+        type: "object" as const,
+        properties: {
+          table: { type: "string" as const, enum: ["trades", "quotes"] },
+          [name]: { type: "string" as const },
+        },
+        required: required ? ["table", name] : ["table"],
+      }
+
+      // When the console asks for both values
+      const fields = questionFieldsOf(schema)
+
+      // Then the user can supply both
+      expect(fields).toMatchObject([
+        { id: "table", kind: "choice", required: true, otherFieldId: null },
+        { id: name, kind: "text", required },
+      ])
+      expect(
+        elicitationContentOf(schema, { table: "trades", [name]: "t" }),
+      ).toEqual({
+        table: "trades",
+        [name]: "t",
+      })
+    },
+  )
+
   it("turns Claude Code's per-question Other box into the question's own answer", () => {
     // Given a question the way Claude Code asks it
     const schema = {

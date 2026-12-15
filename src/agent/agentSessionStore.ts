@@ -1,8 +1,9 @@
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
 import lockfile from "proper-lockfile"
 import type { Log } from "../types.js"
+import type { AgentLaunch } from "./agentPresets.js"
 
 const MAX_SESSIONS_PER_AGENT = 200
 
@@ -11,18 +12,29 @@ const MAX_SESSIONS_PER_AGENT = 200
 type StoredSession = string | { sessionId: string; instructionsPending: true }
 type StoreFile = Record<string, Record<string, StoredSession>>
 
-// Remembers which agent session belongs to which console conversation, so a
-// conversation picks up its agent context again after the bridge restarts.
-// Keyed by agent id and working folder, since a session only resumes there.
+// Presets have stable IDs. Custom agents share one ID, so distinguish
+// their resolved launchers without writing command arguments to disk.
+const sessionKeyOf = (launch: AgentLaunch, workspace: string): string => {
+  if (launch.id !== "custom") return `${launch.id}:${workspace}`
+  const launcher = createHash("sha256")
+    .update(JSON.stringify([launch.command, ...launch.args]))
+    .digest("hex")
+  return `custom:${launcher}:${workspace}`
+}
+
 export class AgentSessionStore {
+  private readonly agentKey: string
   private sessions = new Map<string, StoredSession>()
   private saving: Promise<void> = Promise.resolve()
 
   constructor(
     private readonly path: string,
-    private readonly agentKey: string,
+    launch: AgentLaunch,
+    workspace: string,
     private readonly log: Log,
-  ) {}
+  ) {
+    this.agentKey = sessionKeyOf(launch, workspace)
+  }
 
   async load(): Promise<void> {
     const file = await this.readFile()

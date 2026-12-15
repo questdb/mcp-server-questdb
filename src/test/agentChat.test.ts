@@ -65,19 +65,20 @@ const startChat = async ({
   const folder = mkdtempSync(join(tmpdir(), "agent-chat-test-"))
   folders.push(folder)
   const path = storePath ?? join(folder, "sessions.json")
-  const store = new AgentSessionStore(path, "fake:/tmp", () => undefined)
+  const agent = {
+    id: "fake",
+    label: "Fake Agent",
+    command: process.execPath,
+    args: [FAKE_AGENT],
+    env: {},
+    ...launch,
+  }
+  const store = new AgentSessionStore(path, agent, "/tmp", log)
   await store.load()
   const outbox: AgentOutboundMessage[] = []
   const chat = new AgentChat({
     info: { id: "fake", label: "Fake Agent", cwd: folder },
-    launch: {
-      id: "fake",
-      label: "Fake Agent",
-      command: process.execPath,
-      args: [FAKE_AGENT],
-      env: {},
-      ...launch,
-    },
+    launch: agent,
     questdbMcpServerFor: (route) => {
       onMcpServerOffered?.(chat, route)
       return {
@@ -366,6 +367,7 @@ describe("AgentChat", () => {
       {
         id: "replicas",
         kind: "text",
+        numericType: "integer",
         title: "Replicas",
         prompt: null,
         required: false,
@@ -379,6 +381,43 @@ describe("AgentChat", () => {
         sure: true,
         replicas: 3,
       },
+    })
+  })
+
+  it("keeps the question open instead of sending a missing or rounded answer", async () => {
+    // Given a required choice and an optional integer
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+    prompt(chat, "c1", "question")
+    const { requestId } = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+    const answer = (answers: Record<string, string>) =>
+      chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_question_answer",
+        requestId,
+        answers,
+      })
+
+    // When the console sends incomplete or invalid answers, then corrects them
+    answer({ replicas: "3" })
+    for (const replicas of ["three", "1.5", "9007199254740993"]) {
+      answer({ database: "questdb", replicas })
+    }
+    answer({ database: "questdb", replicas: "9007199254740991" })
+
+    // Then each invalid submission reopens the same question and only the last reaches the agent
+    await waitFor(outbox, turnEnd("c1"))
+    expect(
+      outbox.filter(
+        (msg) => msg.type === "agent_question" && msg.requestId === requestId,
+      ),
+    ).toHaveLength(5)
+    expect(JSON.parse(replyText(outbox, "c1").replace("answer:", ""))).toEqual({
+      action: "accept",
+      content: { database: "questdb", replicas: Number.MAX_SAFE_INTEGER },
     })
   })
 
@@ -1047,12 +1086,12 @@ describe("AgentChat while the console is away", () => {
 
     // Then it can settle the original turn without showing a partial success
     expect(replyText(outbox, "c1")).toBe("")
-    expect(outbox.filter(turnEnd("c1"))).toMatchObject([
-      {
-        turnId: "c1-hello",
-        result: { outcome: "failed", error: expect.stringMatching(/retry/i) },
-      },
-    ])
+    const ends = outbox.filter(turnEnd("c1"))
+    expect(ends).toHaveLength(1)
+    expect(ends[0].turnId).toBe("c1-hello")
+    const { result } = ends[0]
+    expect(result.outcome).toBe("failed")
+    if (result.outcome === "failed") expect(result.error).toMatch(/retry/i)
   })
 
   it("stops a running turn when the console stays away past the grace period", async () => {

@@ -1,7 +1,9 @@
 import type * as acp from "@agentclientprotocol/sdk"
-import type {
-  AgentQuestionField,
-  AgentQuestionOption,
+import {
+  answerValues,
+  numericAnswer,
+  type AgentQuestionField,
+  type AgentQuestionOption,
 } from "../agentProtocol.js"
 
 // Agents ask the user questions through ACP form elicitation: a message and a
@@ -10,7 +12,7 @@ import type {
 // answers are turned back into the types the schema asked for.
 //
 // Agents also offer the user's own answer to a choice as a text field right
-// after it, whose id starts with the choice's: Claude Code's
+// after it, using specific optional fields: Claude Code's
 // `question_0_custom`, Codex's `question_0_note`. The console shows it as the
 // choice's "Type your own answer" row. Codex also adds a "None of the above"
 // option that only says the note is the answer; that row replaces it, and the
@@ -78,11 +80,14 @@ const pairingOf = (schema: acp.ElicitationSchema): Pairing => {
   properties.forEach(([id, property], index) => {
     const next = properties[index + 1]
     if (!next || !isChoice(property) || !isPlainText(next[1])) return
-    if (!next[0].startsWith(`${id}_`)) return
-    pairing.otherOf.set(id, next[0])
+    const [otherId] = next
+    if (schema.required?.includes(otherId)) return
     const none = property.oneOf?.find(
       (option) => option.const === NONE_OF_THE_ABOVE,
     )
+    if (otherId !== `${id}_custom` && !(otherId === `${id}_note` && none))
+      return
+    pairing.otherOf.set(id, otherId)
     if (none) pairing.noneOf.set(id, none.const)
   })
   return pairing
@@ -130,7 +135,14 @@ const fieldOf = (
       )
     case "number":
     case "integer":
-      return { id, kind: "text", title, prompt, required }
+      return {
+        id,
+        kind: "text",
+        numericType: property.type,
+        title,
+        prompt,
+        required,
+      }
     default:
       return null
   }
@@ -161,27 +173,24 @@ export const elicitationContentOf = (
 ): Record<string, acp.ElicitationContentValue> => {
   const content: Record<string, acp.ElicitationContentValue> = {}
   for (const [id, property] of propertiesOf(schema)) {
-    const answer = answers[id]
-    if (answer === undefined) continue
-    const values = (Array.isArray(answer) ? answer : [answer]).filter(
-      (value) => value.trim() !== "",
-    )
-    const text = values[0]?.trim() ?? ""
+    const values = answerValues(answers, id)
+    if (!values.length) continue
+    const text = values[0].trim()
     switch (property.type) {
       case "array":
-        if (values.length > 0) content[id] = values
+        content[id] = values
         break
       case "boolean":
         if (text === YES || text === NO) content[id] = text === YES
         break
       case "number":
       case "integer": {
-        const number = Number(text)
-        if (text !== "" && Number.isFinite(number)) content[id] = number
+        const number = numericAnswer(property.type, text)
+        if (number !== null) content[id] = number
         break
       }
       default:
-        if (text !== "") content[id] = text
+        content[id] = text
     }
   }
   // An own answer to a choice whose agent marks it with an option of its own.

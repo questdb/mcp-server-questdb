@@ -3,6 +3,40 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { expect, it } from "vitest"
 import { AgentSessionStore } from "../agent/agentSessionStore.js"
+import { customAgentLaunch } from "../agent/agentPresets.js"
+
+it("resumes each custom launcher separately in the same workspace and conversation", async () => {
+  // Given two profiles of the same executable and a second executable
+  const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
+  const open = async (command: string, workspace = folder) => {
+    const store = new AgentSessionStore(
+      join(folder, "sessions.json"),
+      customAgentLaunch(command, "Agent"),
+      workspace,
+      () => undefined,
+    )
+    await store.load()
+    return store
+  }
+  try {
+    // When the user switches agents in the same conversation
+    await (await open("/bin/a --one")).set("chat", "first", true)
+    await (await open("/bin/a --two")).set("chat", "second")
+    await (await open("/bin/b --one")).set("chat", "third")
+
+    // Then the original session and its pending instructions survive
+    const first = await open("/bin/a --one")
+    expect(first.get("chat")).toBe("first")
+    expect(first.instructionsPending("chat")).toBe(true)
+    expect((await open("/bin/a --two")).get("chat")).toBe("second")
+    expect((await open("/bin/b --one")).get("chat")).toBe("third")
+    expect(
+      (await open("/bin/a --one", "elsewhere")).get("chat"),
+    ).toBeUndefined()
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
 
 it("keeps concurrent bridges' conversations without reviving deleted sessions", async () => {
   // Given two bridges sharing the same agent and workspace
@@ -10,7 +44,8 @@ it("keeps concurrent bridges' conversations without reviving deleted sessions", 
   const open = async () => {
     const store = new AgentSessionStore(
       join(folder, "sessions.json"),
-      "fake:/tmp",
+      { id: "fake", label: "Fake Agent", command: "fake", args: [], env: {} },
+      "/tmp",
       () => undefined,
     )
     await store.load()
