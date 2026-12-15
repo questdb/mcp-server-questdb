@@ -883,6 +883,29 @@ describe("AgentChat instructions", () => {
 })
 
 describe("AgentChat commands", () => {
+  it("delivers deferred instructions once across restarts after a command", async () => {
+    // Given a session whose only prompt was a command
+    const first = await startChat()
+    setEffort(first.chat)
+    prompt(first.chat, "c1", "/blocks")
+    await waitFor(first.outbox, turnEnd("c1"))
+    await first.chat.stop()
+
+    // When the next two ordinary messages each resume the same session
+    const resume = async () => {
+      const { chat, outbox } = await startChat({ storePath: first.storePath })
+      setEffort(chat)
+      prompt(chat, "c1", "blocks")
+      await waitFor(outbox, turnEnd("c1"))
+      await chat.stop()
+      return replyText(outbox, "c1")
+    }
+
+    // Then only the first ordinary message includes the instructions
+    expect(await resume()).toBe("blocks:2:<questdb_console_instructions>")
+    expect(await resume()).toBe("blocks:1:blocks")
+  })
+
   it("sends a command first, and the instructions with the next message", async () => {
     // Given
     const { chat, outbox } = await startChat()
@@ -1002,6 +1025,35 @@ describe("AgentChat while the console is away", () => {
     })
     return harness
   }
+
+  it("reports an expired offline reply to the returning console exactly once", async () => {
+    // Given a prompt whose reply finishes while the console is away
+    const log = vi.fn()
+    const { chat, outbox } = await startChat({ log })
+    setEffort(chat)
+    await waitFor(outbox, isReady)
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    prompt(chat, "c1", "hello")
+    chat.onBrowserDetached()
+    await vi.waitFor(() =>
+      expect(log).toHaveBeenCalledWith("INFO", "agent turn finished: end_turn"),
+    )
+
+    // When the same console returns after replay has expired
+    vi.advanceTimersByTime(DETACHED_GRACE_MS + 1)
+    chat.onBrowserAttached(true)
+    chat.onBrowserDetached()
+    chat.onBrowserAttached(true)
+
+    // Then it can settle the original turn without showing a partial success
+    expect(replyText(outbox, "c1")).toBe("")
+    expect(outbox.filter(turnEnd("c1"))).toMatchObject([
+      {
+        turnId: "c1-hello",
+        result: { outcome: "failed", error: expect.stringMatching(/retry/i) },
+      },
+    ])
+  })
 
   it("stops a running turn when the console stays away past the grace period", async () => {
     // Given a turn that streams until it is stopped

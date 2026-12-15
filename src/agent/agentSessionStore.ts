@@ -5,13 +5,16 @@ import type { Log } from "../types.js"
 
 const MAX_SESSIONS_PER_AGENT = 200
 
-type StoreFile = Record<string, Record<string, string>>
+// Existing entries are plain session IDs. Only a session that still needs
+// the Console instructions carries extra state.
+type StoredSession = string | { sessionId: string; instructionsPending: true }
+type StoreFile = Record<string, Record<string, StoredSession>>
 
 // Remembers which agent session belongs to which console conversation, so a
 // conversation picks up its agent context again after the bridge restarts.
 // Keyed by agent id and working folder, since a session only resumes there.
 export class AgentSessionStore {
-  private sessions = new Map<string, string>()
+  private sessions = new Map<string, StoredSession>()
   private saving: Promise<void> = Promise.resolve()
 
   constructor(
@@ -26,12 +29,25 @@ export class AgentSessionStore {
   }
 
   get(conversationId: string): string | undefined {
-    return this.sessions.get(conversationId)
+    const saved = this.sessions.get(conversationId)
+    return typeof saved === "string" ? saved : saved?.sessionId
   }
 
-  async set(conversationId: string, sessionId: string): Promise<void> {
+  instructionsPending(conversationId: string): boolean {
+    const saved = this.sessions.get(conversationId)
+    return typeof saved === "object" && saved?.instructionsPending === true
+  }
+
+  async set(
+    conversationId: string,
+    sessionId: string,
+    instructionsPending = false,
+  ): Promise<void> {
     this.sessions.delete(conversationId)
-    this.sessions.set(conversationId, sessionId)
+    this.sessions.set(
+      conversationId,
+      instructionsPending ? { sessionId, instructionsPending } : sessionId,
+    )
     while (this.sessions.size > MAX_SESSIONS_PER_AGENT) {
       const oldest = this.sessions.keys().next().value
       if (oldest === undefined) break

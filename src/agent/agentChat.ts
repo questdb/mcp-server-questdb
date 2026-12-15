@@ -63,10 +63,9 @@ type LiveSession = {
   generation: number
   sessionId: string
   config: AgentConfig
-  // Opened for this conversation and not prompted yet. Its first prompt
-  // carries the console's instructions, for agents that do not read the
-  // MCP server's own instructions. A reopened session has them already.
-  isNew?: boolean
+  // The first non-command prompt carries the Console instructions for
+  // agents that do not read the MCP server's own instructions.
+  instructionsPending: boolean
   // Reopened, and the agent has not started to reply yet. Its notices until
   // then are about the reopening, like Codex's warning that the session was
   // recorded with another model before the console's model applies.
@@ -301,7 +300,25 @@ export class AgentChat implements AgentChannel {
     if (this.graceTimer) clearTimeout(this.graceTimer)
     this.graceTimer = setTimeout(() => {
       this.graceTimer = null
-      this.outbox = []
+      // Completed turns are no longer in activeTurns. Expire their content,
+      // but keep an end for the returning console so it can offer Retry.
+      this.outbox = this.outbox
+        .filter((msg) => msg.type === "agent_turn_end")
+        .map((msg) => {
+          if (
+            msg.result.outcome === "failed" ||
+            msg.result.stopReason === "cancelled"
+          )
+            return msg
+          return {
+            ...msg,
+            result: {
+              outcome: "failed",
+              error:
+                "The reply expired while the Console was disconnected. Please retry.",
+            },
+          }
+        })
       for (const conversationId of this.activeTurns.keys()) {
         this.cancelTurn(conversationId)
       }
@@ -437,7 +454,7 @@ export class AgentChat implements AgentChannel {
       generation: connection.generation,
       sessionId: response.sessionId,
       config: toAgentConfig(response),
-      isNew: true,
+      instructionsPending: true,
     }
   }
 
@@ -460,6 +477,7 @@ export class AgentChat implements AgentChannel {
     connection: AcpAgentConnection,
     sessionId: string,
     route: string,
+    instructionsPending: boolean,
   ): Promise<LiveSession | null> {
     const params = {
       sessionId,
@@ -484,6 +502,7 @@ export class AgentChat implements AgentChannel {
         generation: connection.generation,
         sessionId,
         config: toAgentConfig(response),
+        instructionsPending,
         reopened: true,
       }
     } catch (err) {
@@ -524,13 +543,18 @@ export class AgentChat implements AgentChannel {
             connection,
             storedId,
             this.routeFor(conversationId),
+            this.config.store.instructionsPending(conversationId),
           )
         : await this.claimWarmSession(connection, conversationId)) ??
       (await this.newSession(connection, this.routeFor(conversationId)))
 
     this.sessions.set(conversationId, session)
     this.conversationBySession.set(sessionKey(session), conversationId)
-    await this.config.store.set(conversationId, session.sessionId)
+    await this.config.store.set(
+      conversationId,
+      session.sessionId,
+      session.instructionsPending,
+    )
     return session
   }
 
@@ -655,8 +679,8 @@ export class AgentChat implements AgentChannel {
       // the instructions wait for the next one.
       const isCommand =
         msg.prompt[0]?.type === "text" && msg.prompt[0].text.startsWith("/")
-      if (session.isNew && !isCommand) {
-        session.isNew = false
+      const sendingInstructions = session.instructionsPending && !isCommand
+      if (sendingInstructions) {
         prompt.unshift({
           type: "text",
           text: `<questdb_console_instructions>\n${AGENT_MODE_INSTRUCTIONS}\n</questdb_console_instructions>`,
@@ -667,6 +691,10 @@ export class AgentChat implements AgentChannel {
         sessionId: session.sessionId,
         prompt,
       })
+      if (sendingInstructions) {
+        session.instructionsPending = false
+        await this.config.store.set(conversationId, session.sessionId)
+      }
       this.config.log("INFO", `agent turn finished: ${response.stopReason}`)
       this.endTurn(conversationId, {
         outcome: "completed",
