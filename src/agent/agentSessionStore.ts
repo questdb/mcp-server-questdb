@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto"
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
+import lockfile from "proper-lockfile"
 import type { Log } from "../types.js"
 
 const MAX_SESSIONS_PER_AGENT = 200
@@ -25,7 +26,7 @@ export class AgentSessionStore {
 
   async load(): Promise<void> {
     const file = await this.readFile()
-    this.sessions = new Map(Object.entries(file[this.agentKey] ?? {}))
+    this.sessions = new Map(Object.entries(file?.[this.agentKey] ?? {}))
   }
 
   get(conversationId: string): string | undefined {
@@ -38,51 +39,81 @@ export class AgentSessionStore {
     return typeof saved === "object" && saved?.instructionsPending === true
   }
 
-  async set(
+  set(
     conversationId: string,
     sessionId: string,
     instructionsPending = false,
   ): Promise<void> {
-    this.sessions.delete(conversationId)
-    this.sessions.set(
+    return this.save(
       conversationId,
       instructionsPending ? { sessionId, instructionsPending } : sessionId,
     )
-    while (this.sessions.size > MAX_SESSIONS_PER_AGENT) {
-      const oldest = this.sessions.keys().next().value
-      if (oldest === undefined) break
-      this.sessions.delete(oldest)
-    }
-    await this.save()
   }
 
-  async delete(conversationId: string): Promise<void> {
-    if (this.sessions.delete(conversationId)) await this.save()
+  delete(conversationId: string): Promise<void> {
+    return this.save(conversationId, undefined)
   }
 
-  private async readFile(): Promise<StoreFile> {
+  private async readFile(): Promise<StoreFile | null> {
     try {
       return JSON.parse(await readFile(this.path, "utf8")) as StoreFile
-    } catch {
-      return {}
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return {}
+      // Never replace other bridges' mappings when the read failed.
+      this.log(
+        "WARN",
+        `could not read agent sessions: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return null
     }
   }
 
-  // Saves run one after another, each re-reading the file, so concurrent
-  // sessions never interleave writes and other agents' entries survive.
-  private save(): Promise<void> {
-    this.saving = this.saving.then(() => this.writeStore())
+  private save(conversationId: string, session: StoredSession | undefined) {
+    const apply = (sessions: Map<string, StoredSession>) => {
+      sessions.delete(conversationId)
+      if (session === undefined) return
+      sessions.set(conversationId, session)
+      while (sessions.size > MAX_SESSIONS_PER_AGENT) {
+        const oldest = sessions.keys().next().value
+        if (oldest === undefined) break
+        sessions.delete(oldest)
+      }
+    }
+
+    // Keep local reads immediate, but queue only this conversation's change.
+    apply(this.sessions)
+    this.saving = this.saving.then(() => this.writeStore(apply))
     return this.saving
   }
 
-  private async writeStore(): Promise<void> {
+  private async writeStore(
+    apply: (sessions: Map<string, StoredSession>) => void,
+  ): Promise<void> {
     try {
-      const file = await this.readFile()
-      file[this.agentKey] = Object.fromEntries(this.sessions)
       await mkdir(dirname(this.path), { recursive: true })
-      const staging = `${this.path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
-      await writeFile(staging, JSON.stringify(file))
-      await rename(staging, this.path)
+      // Other connect processes can share both the file and the agent key.
+      // Lock the whole read-modify-rename, including the first creation.
+      const release = await lockfile.lock(this.path, {
+        realpath: false,
+        retries: {
+          retries: 8,
+          minTimeout: 50,
+          maxTimeout: 300,
+          randomize: true,
+        },
+      })
+      try {
+        const file = await this.readFile()
+        if (!file) return
+        const sessions = new Map(Object.entries(file[this.agentKey] ?? {}))
+        apply(sessions)
+        file[this.agentKey] = Object.fromEntries(sessions)
+        const staging = `${this.path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+        await writeFile(staging, JSON.stringify(file))
+        await rename(staging, this.path)
+      } finally {
+        await release()
+      }
     } catch (err) {
       this.log(
         "WARN",
