@@ -85,6 +85,9 @@ const pairingOf = (schema: acp.ElicitationSchema): Pairing => {
     const none = property.oneOf?.find(
       (option) => option.const === NONE_OF_THE_ABOVE,
     )
+    // Pairing lets the user send only the text. A required choice still
+    // needs an option the bridge can supply for that answer.
+    if (schema.required?.includes(id) && !none) return
     if (otherId !== `${id}_custom` && !(otherId === `${id}_note` && none))
       return
     pairing.otherOf.set(id, otherId)

@@ -375,7 +375,14 @@ describe("AgentChat", () => {
         ],
         multiple: false,
         required: true,
-        otherFieldId: "database_custom",
+        otherFieldId: null,
+      },
+      {
+        id: "database_custom",
+        kind: "text",
+        title: "Other",
+        prompt: null,
+        required: false,
       },
       {
         id: "features",
@@ -442,6 +449,7 @@ describe("AgentChat", () => {
 
     // When the console sends incomplete or invalid answers, then corrects them
     answer({ replicas: "3" })
+    answer({ database_custom: "SQLite" })
     for (const replicas of ["three", "1.5", "9007199254740993"]) {
       answer({ database: "questdb", replicas })
     }
@@ -453,7 +461,7 @@ describe("AgentChat", () => {
       outbox.filter(
         (msg) => msg.type === "agent_question" && msg.requestId === requestId,
       ),
-    ).toHaveLength(5)
+    ).toHaveLength(6)
     expect(JSON.parse(replyText(outbox, "c1").replace("answer:", ""))).toEqual({
       action: "accept",
       content: { database: "questdb", replicas: Number.MAX_SAFE_INTEGER },

@@ -831,6 +831,7 @@ describe("agent questions", () => {
   it.each([
     ["table_alias", false],
     ["table_alias", true],
+    ["table_custom", false],
     ["table_custom", true],
     ["table_note", true],
   ] as const)(
