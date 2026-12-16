@@ -80,9 +80,6 @@ if (cli.kind === "upgrade") {
   process.exit(code)
 }
 
-const logger = new Logger()
-const { log, fatal } = logger
-
 if (cli.kind === "connect") {
   const parsed = parseConnectOptions(cli.args, process.env, process.cwd())
   if (parsed.kind === "help") {
@@ -115,16 +112,18 @@ if (cli.kind === "connect") {
   const remember = async () => {
     if (agent.kind === "preset") await chooser.writeLastAgent(agent.id)
   }
+  const logger = new Logger()
   await runConnect({ ...options, agent }, logger, remember).catch(
     (err: unknown) => {
-      fatal(
+      logger.fatal(
         `connect failed: ${err instanceof Error ? err.message : String(err)}`,
       )
     },
   )
 }
 
-const main = async () => {
+const main = async (logger: Logger) => {
+  const { log, fatal } = logger
   const portChoice = parsePort(process.env.MCP_BRIDGE_PORT)
   if ("error" in portChoice) {
     fatal(portChoice.error, 2)
@@ -209,9 +208,12 @@ const main = async () => {
   process.stdin.on("close", () => void shutdown("stdin closed"))
 }
 
-if (cli.kind === "start")
-  main().catch((err: unknown) => {
-    if (err instanceof InvalidConsoleOriginError) fatal(`CONSOLE_ORIGIN: ${err.message}`, 2)
+if (cli.kind === "start") {
+  const logger = new Logger()
+  main(logger).catch((err: unknown) => {
+    if (err instanceof InvalidConsoleOriginError)
+      logger.fatal(`CONSOLE_ORIGIN: ${err.message}`, 2)
     const text = err instanceof Error ? (err.stack ?? err.message) : String(err)
-    fatal(`startup error: ${text}`, 1)
+    logger.fatal(`startup error: ${text}`, 1)
   })
+}

@@ -1,5 +1,14 @@
-import { describe, expect, it } from "vitest"
+import { appendFileSync, readdirSync, writeSync } from "node:fs"
+import { describe, expect, it, vi } from "vitest"
 import { parseCli, parsePort } from "../cli.js"
+
+vi.mock("node:fs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:fs")>()),
+  mkdirSync: vi.fn(),
+  appendFileSync: vi.fn(),
+  readdirSync: vi.fn(() => []),
+  writeSync: vi.fn(),
+}))
 
 const HELP = () => "HELP TEXT BODY"
 
@@ -72,6 +81,35 @@ describe("parseCli", () => {
     )
     expect(out.stderr).not.toContain("npx")
   })
+})
+
+it.each([
+  { arg: "--help", code: 0, fd: process.stdout.fd },
+  { arg: "--unknown", code: 2, fd: process.stderr.fd },
+])("connect $arg prints usage without logging", async ({ arg, code, fd }) => {
+  // Given
+  vi.resetModules()
+  vi.clearAllMocks()
+  const argv = process.argv
+  process.argv = [...argv.slice(0, 2), "connect", arg]
+  const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
+    throw new Error(`exit ${status}`)
+  })
+  try {
+    // When
+    await expect(import("../index.js")).rejects.toThrow(`exit ${code}`)
+
+    // Then
+    expect(writeSync).toHaveBeenCalledWith(
+      fd,
+      expect.stringContaining("connect [console-url] [options]"),
+    )
+    expect(appendFileSync).not.toHaveBeenCalled()
+    expect(readdirSync).not.toHaveBeenCalled()
+  } finally {
+    exit.mockRestore()
+    process.argv = argv
+  }
 })
 
 describe("parsePort", () => {
