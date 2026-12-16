@@ -10,6 +10,7 @@ import {
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js"
 import type { BridgeSession } from "../bridgeSession.js"
+import { CHAT_TOOL_RETRY } from "../bundledTools.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { tokensMatch } from "../sessionStore.js"
 import { toolResultSummary } from "../toolLog.js"
@@ -67,9 +68,7 @@ export const AGENT_MODE_INSTRUCTIONS = [
 export const AGENT_MODE_NOT_PAIRED_RECOVERY =
   `Recovery: the Web Console lost its connection to you, for ` +
   `example because its page reloaded. It usually reconnects within a few ` +
-  `seconds. ` +
-  `Retry this tool once after a short wait; if it fails again, stop and tell ` +
-  `the user that the Web Console is disconnected.`
+  `seconds. ${CHAT_TOOL_RETRY}`
 
 export type QuestdbMcpRoute = {
   conversationId: string | null

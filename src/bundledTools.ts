@@ -133,17 +133,46 @@ export const BUNDLED_FUNCTIONAL_TOOLS = sharedDefinitions
   .filter(isMcpSurfaced)
   .map(bundledTool)
 
+export const CHAT_TOOL_RETRY =
+  "Retry this tool once after a short wait; if it fails again, stop and tell " +
+  "the user that the Web Console is disconnected."
+
+const CHAT_NOTEBOOK_GUIDANCE =
+  `On BRIDGE_NOT_PAIRED: ${CHAT_TOOL_RETRY} ` +
+  "Call get_workspace_state at the start of every notebook turn; " +
+  "the digest of edits since your last fetch is in get_recent_user_actions."
+
+// The shared notebook tools put terminal recovery in a separate first
+// paragraph. Keep the rest of the description from the advertising console.
+const withChatRecovery = (tool: AnnotatedToolSchema): AnnotatedToolSchema => {
+  const { description } = tool
+  if (typeof description !== "string") return tool
+  const [intro] = description.split("\n\n", 1)
+  if (
+    !intro.includes("BRIDGE_NOT_PAIRED") ||
+    !intro.includes("get_pairing_credentials")
+  ) {
+    return tool
+  }
+  return {
+    ...tool,
+    description: CHAT_NOTEBOOK_GUIDANCE + description.slice(intro.length),
+  }
+}
+
 // A warm chat session discovers tools before hello. Match the console's
 // bridgeTools, not the terminal catalog, even for that first discovery.
 export const BUNDLED_CHAT_TOOLS = sharedDefinitions
   .filter((def) => isMcpSurfaced(def) || def.surfaces?.includes("ai"))
   .map(bundledTool)
+  .map(withChatRecovery)
 
 // A newer console can advertise a tool this server has not classified.
-export const withChatAnnotations = (tool: ToolSchema): AnnotatedToolSchema => ({
-  ...tool,
-  annotations: annotationsFor(tool.name) ?? overwrite,
-})
+export const consoleChatTool = (tool: ToolSchema): AnnotatedToolSchema =>
+  withChatRecovery({
+    ...tool,
+    annotations: annotationsFor(tool.name) ?? overwrite,
+  })
 
 export const BUNDLED_TOOL_NAMES = new Set(
   BUNDLED_FUNCTIONAL_TOOLS.map((t) => t.name),

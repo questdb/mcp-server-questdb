@@ -2033,6 +2033,32 @@ describe("BridgeSession — agent channel", () => {
     expect(socket.send).not.toHaveBeenCalled()
   })
 
+  it.each(
+    BUNDLED_FUNCTIONAL_TOOLS.filter(({ description }) =>
+      description.includes("get_pairing_credentials"),
+    ),
+  )("gives $name chat recovery before and after hello", (tool) => {
+    // Given a console with newer tool details but the same terminal guidance
+    const { session } = makeSession()
+    const live = { ...tool, description: `${tool.description} Console detail.` }
+
+    // When chat discovers the tool before and after the console connects
+    const warm = session.getChatTools().find((t) => t.name === tool.name)
+    session.attachBrowser(makeFakeBrowser().conn)
+    sendHello(session, "the-token", [live])
+    const [connected] = session.getChatTools()
+
+    // Then only the recovery paragraph changes, not the console's details
+    expect(warm?.description).not.toMatch(
+      /get_pairing_credentials|wait_for_pairing/,
+    )
+    expect(warm?.description).toMatch(
+      /BRIDGE_NOT_PAIRED.*retry .*once after a short wait/i,
+    )
+    expect(warm?.description).toContain(tool.description.split("\n\n")[1])
+    expect(connected.description).toBe(`${warm?.description} Console detail.`)
+  })
+
   it("tells the caller of a tool the recovery it was configured with while no console is paired", async () => {
     // Given an agent mode session with no console
     const { session } = makeSession({

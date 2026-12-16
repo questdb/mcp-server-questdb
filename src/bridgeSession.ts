@@ -47,7 +47,7 @@ import type {
 } from "./types.js"
 import { WS_CLOSE_CODES } from "./types.js"
 import type { PairingSnapshot, VersionMismatch } from "./pairingTools.js"
-import { BUNDLED_CHAT_TOOLS, withChatAnnotations } from "./bundledTools.js"
+import { BUNDLED_CHAT_TOOLS, consoleChatTool } from "./bundledTools.js"
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv"
 import { chartArgsForConsole } from "./chartToolCompatibility.js"
 
@@ -283,7 +283,7 @@ export class BridgeSession {
 
   getChatTools(): AnnotatedToolSchema[] {
     return this.browserTools.length > 0
-      ? this.browserTools.map(withChatAnnotations)
+      ? this.browserTools.map(consoleChatTool)
       : BUNDLED_CHAT_TOOLS
   }
 
