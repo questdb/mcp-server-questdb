@@ -118,7 +118,6 @@ export const runConnect = async (
     options.workspace,
     log,
   )
-  await store.load()
 
   const mcpToken = generateToken()
   const authorization = mcpAuthorizationFor(launch, mcpToken)

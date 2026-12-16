@@ -5,6 +5,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
+import { mkdtemp } from "node:fs/promises"
 import { createServer, type Server } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -66,7 +67,7 @@ const startChat = async ({
   onMcpServerOffered,
   writable = () => true,
 }: ChatOptions = {}): Promise<Harness> => {
-  const folder = mkdtempSync(join(tmpdir(), "agent-chat-test-"))
+  const folder = await mkdtemp(join(tmpdir(), "agent-chat-test-"))
   folders.push(folder)
   const path = storePath ?? join(folder, "sessions.json")
   const agent = {
@@ -78,7 +79,6 @@ const startChat = async ({
     ...launch,
   }
   const store = new AgentSessionStore(path, agent, "/tmp", log)
-  await store.load()
   const outbox: AgentOutboundMessage[] = []
   const chat = new AgentChat({
     info: { id: "fake", label: "Fake Agent", cwd: folder },
@@ -973,7 +973,7 @@ describe("AgentChat", () => {
     setEffort(first.chat)
     prompt(first.chat, "c1", "hello")
     await waitFor(first.outbox, turnEnd("c1"))
-    const sessionId = first.store.get("c1")
+    const sessionId = (await first.store.get("c1"))?.sessionId
     await first.chat.stop()
 
     // When
@@ -993,9 +993,75 @@ describe("AgentChat", () => {
     // Then the reopened session answers, without what the agent said while
     // it was being reopened
     expect(sessionId).toMatch(/^fake-/)
-    expect(second.store.get("c1")).toBe(sessionId)
+    expect((await second.store.get("c1"))?.sessionId).toBe(sessionId)
     expect(replyText(second.outbox, "c1")).toBe("echo:again")
     expect(noticesOf(second.outbox, "c1")).toEqual([])
+  })
+
+  it("resumes the winning session on a prestarted bridge and after a restart", async () => {
+    // Given two bridges with distinct warm sessions and one shared store
+    const resumed: string[] = []
+    const prompted: [sessionId: string, blocks: number][] = []
+    let created = 0
+    const send = async ({ chat, outbox }: Harness, conversationId: string) => {
+      prompt(chat, conversationId, "hello")
+      const end = await waitFor(outbox, turnEnd(conversationId))
+      expect(end.result.outcome).toBe("completed")
+    }
+    const app = acp
+      .agent()
+      .onRequest("session/new", async () => {
+        const sessionId = `s${++created}`
+        // While the first bridge is opening s3, the other claims the chat.
+        if (sessionId === "s3") await send(second, "race")
+        return { sessionId }
+      })
+      .onRequest("session/resume", ({ params }) => {
+        resumed.push(params.sessionId)
+        return {}
+      })
+      .onRequest("session/prompt", ({ params }) => {
+        prompted.push([params.sessionId, params.prompt.length])
+        return { stopReason: "end_turn" }
+      })
+    const client = acp.client().connect(app)
+    const connection = vi
+      .spyOn(AcpAgentProcess.prototype, "connection")
+      .mockResolvedValue({
+        generation: 1,
+        agent: client.agent,
+        capabilities: { sessionCapabilities: { resume: {} } },
+      })
+    onTestFinished(() => {
+      connection.mockRestore()
+      client.close()
+    })
+    const first = await startChat()
+    await waitFor(first.outbox, isReady)
+    const second = await startChat({ storePath: first.storePath })
+    await waitFor(second.outbox, isReady)
+
+    // When the waiting bridge continues a saved chat, then wins a new one
+    await send(first, "saved")
+    await send(second, "saved")
+    await send(first, "race")
+    await first.chat.stop()
+    await second.chat.stop()
+    const third = await startChat({ storePath: first.storePath })
+    await send(third, "saved")
+    await send(third, "race")
+
+    // Then no prompt goes to s3. Only the first prompt of each winning
+    // session carries the extra instructions, even after both bridges stop.
+    expect(resumed).toEqual(["s1", "s2", "s1", "s2"])
+    expect(prompted).toEqual([
+      ["s1", 2],
+      ["s1", 1],
+      ["s2", 2],
+      ["s2", 1],
+      ["s1", 1],
+      ["s2", 1],
+    ])
   })
 
   it("requests missing history before dispatching to a replacement session", async () => {
@@ -1936,7 +2002,8 @@ describe("AgentChat with a process per conversation", () => {
       prompt(chat, conversationId, "hello")
       await waitFor(outbox, turnEnd(conversationId))
     }
-    const firstSession = store.get("c1")
+    const firstSession = await store.get("c1")
+    expect(firstSession?.sessionId).toMatch(/^fake-/)
     expect(log).toHaveBeenCalledWith(
       "INFO",
       "stopped the idle agent process of conversation c1",
@@ -1958,7 +2025,7 @@ describe("AgentChat with a process per conversation", () => {
         msg.type === "agent_turn_end" && msg.turnId === "c1-again",
     )
     expect(replyText(outbox, "c1")).toBe("echo:helloecho:again")
-    expect(store.get("c1")).toBe(firstSession)
+    expect(await store.get("c1")).toEqual(firstSession)
   })
 })
 

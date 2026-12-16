@@ -12,6 +12,16 @@ const MAX_SESSIONS_PER_AGENT = 200
 type StoredSession = string | { sessionId: string; instructionsPending: true }
 type StoreFile = Record<string, Record<string, StoredSession>>
 
+export type SessionMapping = { sessionId: string; instructionsPending: boolean }
+type SessionConflict = { current: SessionMapping | undefined }
+
+const mappingOf = (
+  saved: StoredSession | undefined,
+): SessionMapping | undefined =>
+  typeof saved === "string"
+    ? { sessionId: saved, instructionsPending: false }
+    : saved
+
 // Presets have stable IDs. Custom agents share one ID, so distinguish
 // their resolved launchers without writing command arguments to disk.
 const sessionKeyOf = (launch: AgentLaunch, workspace: string): string => {
@@ -24,8 +34,8 @@ const sessionKeyOf = (launch: AgentLaunch, workspace: string): string => {
 
 export class AgentSessionStore {
   private readonly agentKey: string
-  private sessions = new Map<string, StoredSession>()
-  private saving: Promise<void> = Promise.resolve()
+  private saving: Promise<SessionConflict | undefined> =
+    Promise.resolve(undefined)
 
   constructor(
     private readonly path: string,
@@ -36,34 +46,13 @@ export class AgentSessionStore {
     this.agentKey = sessionKeyOf(launch, workspace)
   }
 
-  async load(): Promise<void> {
+  async get(conversationId: string): Promise<SessionMapping | undefined> {
+    await this.saving
     const file = await this.readFile()
-    this.sessions = new Map(Object.entries(file?.[this.agentKey] ?? {}))
-  }
-
-  get(conversationId: string): string | undefined {
-    const saved = this.sessions.get(conversationId)
-    return typeof saved === "string" ? saved : saved?.sessionId
-  }
-
-  instructionsPending(conversationId: string): boolean {
-    const saved = this.sessions.get(conversationId)
-    return typeof saved === "object" && saved?.instructionsPending === true
-  }
-
-  set(
-    conversationId: string,
-    sessionId: string,
-    instructionsPending = false,
-  ): Promise<void> {
-    return this.save(
-      conversationId,
-      instructionsPending ? { sessionId, instructionsPending } : sessionId,
-    )
-  }
-
-  delete(conversationId: string): Promise<void> {
-    return this.save(conversationId, undefined)
+    const sessions = file?.[this.agentKey]
+    return sessions && Object.hasOwn(sessions, conversationId)
+      ? mappingOf(sessions[conversationId])
+      : undefined
   }
 
   private async readFile(): Promise<StoreFile | null> {
@@ -80,11 +69,28 @@ export class AgentSessionStore {
     }
   }
 
-  private save(conversationId: string, session: StoredSession | undefined) {
+  // The agent may take time to open a session. Compare both fields under
+  // the lock so neither a competing claim nor delivered instructions are lost.
+  compareAndSet(
+    conversationId: string,
+    expected: SessionMapping | undefined,
+    next: SessionMapping | undefined,
+  ): Promise<SessionConflict | undefined> {
     const apply = (sessions: Map<string, StoredSession>) => {
+      const current = mappingOf(sessions.get(conversationId))
+      if (
+        current?.sessionId !== expected?.sessionId ||
+        current?.instructionsPending !== expected?.instructionsPending
+      )
+        return { current }
+
       sessions.delete(conversationId)
-      if (session === undefined) return
-      sessions.set(conversationId, session)
+      if (!next) return
+      const { sessionId, instructionsPending } = next
+      sessions.set(
+        conversationId,
+        instructionsPending ? { sessionId, instructionsPending } : sessionId,
+      )
       while (sessions.size > MAX_SESSIONS_PER_AGENT) {
         const oldest = sessions.keys().next().value
         if (oldest === undefined) break
@@ -92,15 +98,15 @@ export class AgentSessionStore {
       }
     }
 
-    // Keep local reads immediate, but queue only this conversation's change.
-    apply(this.sessions)
     this.saving = this.saving.then(() => this.writeStore(apply))
     return this.saving
   }
 
   private async writeStore(
-    apply: (sessions: Map<string, StoredSession>) => void,
-  ): Promise<void> {
+    apply: (
+      sessions: Map<string, StoredSession>,
+    ) => SessionConflict | undefined,
+  ): Promise<SessionConflict | undefined> {
     try {
       await mkdir(dirname(this.path), { recursive: true })
       // Other connect processes can share both the file and the agent key.
@@ -118,7 +124,8 @@ export class AgentSessionStore {
         const file = await this.readFile()
         if (!file) return
         const sessions = new Map(Object.entries(file[this.agentKey] ?? {}))
-        apply(sessions)
+        const conflict = apply(sessions)
+        if (conflict) return conflict
         file[this.agentKey] = Object.fromEntries(sessions)
         const staging = `${this.path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
         await writeFile(staging, JSON.stringify(file))

@@ -8,31 +8,27 @@ import { customAgentLaunch } from "../agent/agentPresets.js"
 it("resumes each custom launcher separately in the same workspace and conversation", async () => {
   // Given two profiles of the same executable and a second executable
   const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
-  const open = async (command: string, workspace = folder) => {
-    const store = new AgentSessionStore(
+  const open = (command: string, workspace = folder) =>
+    new AgentSessionStore(
       join(folder, "sessions.json"),
       customAgentLaunch(command, "Agent"),
       workspace,
       () => undefined,
     )
-    await store.load()
-    return store
-  }
   try {
     // When the user switches agents in the same conversation
-    await (await open("/bin/a --one")).set("chat", "first", true)
-    await (await open("/bin/a --two")).set("chat", "second")
-    await (await open("/bin/b --one")).set("chat", "third")
+    const first = { sessionId: "first", instructionsPending: true }
+    const second = { sessionId: "second", instructionsPending: false }
+    const third = { sessionId: "third", instructionsPending: false }
+    await open("/bin/a --one").compareAndSet("chat", undefined, first)
+    await open("/bin/a --two").compareAndSet("chat", undefined, second)
+    await open("/bin/b --one").compareAndSet("chat", undefined, third)
 
     // Then the original session and its pending instructions survive
-    const first = await open("/bin/a --one")
-    expect(first.get("chat")).toBe("first")
-    expect(first.instructionsPending("chat")).toBe(true)
-    expect((await open("/bin/a --two")).get("chat")).toBe("second")
-    expect((await open("/bin/b --one")).get("chat")).toBe("third")
-    expect(
-      (await open("/bin/a --one", "elsewhere")).get("chat"),
-    ).toBeUndefined()
+    expect(await open("/bin/a --one").get("chat")).toEqual(first)
+    expect(await open("/bin/a --two").get("chat")).toEqual(second)
+    expect(await open("/bin/b --one").get("chat")).toEqual(third)
+    expect(await open("/bin/a --one", "elsewhere").get("chat")).toBeUndefined()
   } finally {
     await rm(folder, { recursive: true, force: true })
   }
@@ -41,32 +37,34 @@ it("resumes each custom launcher separately in the same workspace and conversati
 it("keeps concurrent bridges' conversations without reviving deleted sessions", async () => {
   // Given two bridges sharing the same agent and workspace
   const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
-  const open = async () => {
-    const store = new AgentSessionStore(
+  const open = () =>
+    new AgentSessionStore(
       join(folder, "sessions.json"),
       { id: "fake", label: "Fake Agent", command: "fake", args: [], env: {} },
       "/tmp",
       () => undefined,
     )
-    await store.load()
-    return store
-  }
   try {
-    const first = await open()
-    await first.set("old", "retired")
-    const second = await open()
+    const first = open()
+    const old = { sessionId: "retired", instructionsPending: false }
+    await first.compareAndSet("old", undefined, old)
+    const second = open()
+    expect(await second.get("old")).toEqual(old)
 
-    // When one removes a session and both save from different snapshots
-    await first.delete("old")
-    await Promise.all([first.set("a", "one", true), second.set("b", "two")])
+    // When one removes a session and both save other conversations
+    const one = { sessionId: "one", instructionsPending: true }
+    const two = { sessionId: "two", instructionsPending: false }
+    await first.compareAndSet("old", old, undefined)
+    await Promise.all([
+      first.compareAndSet("a", undefined, one),
+      second.compareAndSet("b", undefined, two),
+    ])
 
     // Then a restart recovers both mappings and only the pending instructions
-    const restarted = await open()
-    expect(restarted.get("a")).toBe("one")
-    expect(restarted.instructionsPending("a")).toBe(true)
-    expect(restarted.get("b")).toBe("two")
-    expect(restarted.instructionsPending("b")).toBe(false)
-    expect(restarted.get("old")).toBeUndefined()
+    const restarted = open()
+    expect(await restarted.get("a")).toEqual(one)
+    expect(await restarted.get("b")).toEqual(two)
+    expect(await restarted.get("old")).toBeUndefined()
   } finally {
     await rm(folder, { recursive: true, force: true })
   }

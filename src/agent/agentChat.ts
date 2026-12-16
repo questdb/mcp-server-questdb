@@ -34,7 +34,7 @@ import {
 } from "./questdbMcpHttpServer.js"
 import { describeAgentError, isAuthError } from "./agentErrors.js"
 import type { AgentLaunch } from "./agentPresets.js"
-import type { AgentSessionStore } from "./agentSessionStore.js"
+import type { AgentSessionStore, SessionMapping } from "./agentSessionStore.js"
 import { autoApprovalOf } from "./agentPermissions.js"
 import {
   elicitationContentOf,
@@ -484,10 +484,10 @@ export class AgentChat implements AgentChannel {
   // because the session is not mapped to its conversation yet.
   private async reopenSession(
     connection: AcpAgentConnection,
-    sessionId: string,
-    route: string,
-    instructionsPending: boolean,
+    conversationId: string,
+    { sessionId, instructionsPending }: SessionMapping,
   ): Promise<LiveSession | null> {
+    const route = this.routeFor(conversationId)
     const params = {
       sessionId,
       cwd: this.info.cwd,
@@ -542,28 +542,43 @@ export class AgentChat implements AgentChannel {
     connection: AcpAgentConnection,
     conversationId: string,
   ): Promise<LiveSession> {
+    const { store } = this.config
+    const saved = await store.get(conversationId)
     const live = this.sessions.get(conversationId)
-    if (live?.generation === connection.generation) return live
+    if (
+      live?.generation === connection.generation &&
+      (!saved || saved.sessionId === live.sessionId)
+    ) {
+      if (saved && !saved.instructionsPending) live.instructionsPending = false
+      return live
+    }
+    if (live) this.forgetSessionOf(conversationId)
 
-    const storedId = this.config.store.get(conversationId)
-    const session =
-      (storedId
-        ? await this.reopenSession(
-            connection,
-            storedId,
-            this.routeFor(conversationId),
-            this.config.store.instructionsPending(conversationId),
-          )
+    let session =
+      (saved
+        ? await this.reopenSession(connection, conversationId, saved)
         : await this.claimWarmSession(connection, conversationId)) ??
       (await this.newSession(connection, this.routeFor(conversationId)))
 
+    const conflict = await store.compareAndSet(conversationId, saved, session)
+    if (conflict) {
+      const { current } = conflict
+      if (session.reopened && current?.sessionId === session.sessionId) {
+        session.instructionsPending = current.instructionsPending
+      } else {
+        // Another bridge won while we were opening. Never prompt the loser
+        // or replace the winner if it can't be reopened here.
+        const winner =
+          current &&
+          (await this.reopenSession(connection, conversationId, current))
+        if (!winner)
+          throw new Error("The saved agent session changed. Please retry.")
+        session = winner
+      }
+    }
+
     this.sessions.set(conversationId, session)
     this.conversationBySession.set(sessionKey(session), conversationId)
-    await this.config.store.set(
-      conversationId,
-      session.sessionId,
-      session.instructionsPending,
-    )
     return session
   }
 
@@ -715,7 +730,11 @@ export class AgentChat implements AgentChannel {
       })
       if (sendingInstructions) {
         session.instructionsPending = false
-        await this.config.store.set(conversationId, session.sessionId)
+        await this.config.store.compareAndSet(
+          conversationId,
+          { sessionId: session.sessionId, instructionsPending: true },
+          session,
+        )
       }
       this.config.log("INFO", `agent turn finished: ${response.stopReason}`)
       this.endTurn(conversationId, {
