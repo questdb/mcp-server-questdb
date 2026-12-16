@@ -181,6 +181,9 @@ export class AgentChat implements AgentChannel {
     acceptsImages: false,
   }
   private settings: AgentSettingsMessage | null = null
+  // The console has one picker. It follows the latest prompt even if an
+  // earlier conversation is still opening or answering.
+  private configConversationId: string | null = null
   private warm: Promise<WarmSession | null> | null = null
   private sessions = new Map<string, LiveSession>()
   // Keyed by sessionKey(): session ids are only unique within one process.
@@ -587,7 +590,6 @@ export class AgentChat implements AgentChannel {
         `agent setting: ${change.configId} = ${change.value}`,
       )
     }
-    this.setStatus({ config: session.config })
   }
 
   private async applyChange(
@@ -639,6 +641,7 @@ export class AgentChat implements AgentChannel {
       cancellation: new AbortController(),
     }
     this.activeTurns.set(conversationId, turn)
+    this.configConversationId = conversationId
     try {
       // Only when no other conversation is answering: the restart would
       // stop its turn too.
@@ -658,7 +661,7 @@ export class AgentChat implements AgentChannel {
         .connection()
       const session = await this.sessionFor(turn.connection, conversationId)
       await this.applySettings(turn.connection, session)
-      if (this.status.state !== "ready") {
+      if (this.configConversationId === conversationId) {
         this.setStatus({ state: "ready", config: session.config, error: null })
       }
       if (turn.cancellation.signal.aborted) {
@@ -806,6 +809,9 @@ export class AgentChat implements AgentChannel {
           toAgentConfig({ configOptions: notification.update.configOptions }),
           session.config,
         )
+        if (this.configConversationId === conversationId) {
+          this.setStatus({ config: session.config })
+        }
       }
       return
     }

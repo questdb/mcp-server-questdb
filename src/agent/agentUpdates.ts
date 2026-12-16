@@ -82,8 +82,9 @@ export const toAgentUpdate = (
     // Dropped on purpose:
     // - user_message_chunk: the user's own message, replayed when a session
     //   is reopened;
-    // - config_option_update, current_mode_update: the console picks the
-    //   model and effort, and the bridge keeps the agent's choices itself;
+    // - config_option_update: AgentChat publishes the current session's
+    //   choices as status, not as part of the reply;
+    // - current_mode_update: the console does not select modes;
     // - available_commands_update: AgentChat keeps the commands for the
     //   console, for every session;
     // - session_info_update: not shown;

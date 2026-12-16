@@ -253,6 +253,44 @@ describe("AgentChat", () => {
     ).toBe("low")
   })
 
+  it("publishes model and effort changes for the displayed session before the next prompt", async () => {
+    // Given an earlier conversation with its own model and effort
+    const { chat, outbox } = await startChat()
+    prompt(chat, "earlier", "hello")
+    await waitFor(outbox, turnEnd("earlier"))
+
+    // When the agent updates both sessions during the current reply
+    prompt(chat, "current", "refresh options")
+    const end = await waitFor(outbox, turnEnd("current"))
+
+    // Then the picker already has the new choices and the current selection
+    expect(end.result).toMatchObject({
+      outcome: "completed",
+      modelName: "Deep",
+    })
+    const config = outbox.filter(isReady).at(-1)?.config
+    expect(config?.model?.current).toBe("deep")
+    expect(config?.model?.choices.map(({ value }) => value)).toEqual([
+      "fast",
+      "deep",
+      "pro",
+    ])
+    expect(config?.effort?.current).toBe("low")
+    expect(config?.effort?.choices.map(({ value }) => value)).toEqual([
+      "low",
+      "high",
+      "max",
+    ])
+
+    // The background session's choices are kept until it is used again
+    outbox.length = 0
+    prompt(chat, "earlier", "again")
+    await waitFor(outbox, turnEnd("earlier"))
+    const earlier = outbox.filter(isReady).at(-1)?.config
+    expect(earlier?.model?.current).toBe("fast")
+    expect(earlier?.model?.choices).toEqual(config?.model?.choices)
+  })
+
   it.each([
     [["Recommended", "Models"], "Auto (Recommended)", "Auto (Models)"],
     [["Models", " models "], "Auto (auto)", "Auto (agent-auto)"],

@@ -744,6 +744,26 @@ const app = acp
       )
       return { stopReason: "end_turn" }
     }
+    if (prompt === "refresh options") {
+      // Offer new choices to all sessions, notifying the background ones last.
+      for (const id of new Set([sessionId, ...sessions.keys()])) {
+        const [model, effort] = CONFIG()
+        model.options.push({ value: "pro", name: "Pro" })
+        effort.options.push({ value: "max", name: "Max" })
+        if (id === sessionId) {
+          model.currentValue = "deep"
+          effort.currentValue = "low"
+        }
+        await client.notify("session/update", {
+          sessionId: id,
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [model, effort],
+          },
+        })
+      }
+      return { stopReason: "end_turn" }
+    }
     if (prompt.includes("model")) {
       await client.notify(
         "session/update",
