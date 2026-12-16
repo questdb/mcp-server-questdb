@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import { delimiter, resolve } from "node:path"
 import { findAgentCli } from "../agent/agentPresets.js"
 
 // Codex owns ~/.codex/config.toml — its schema, its formatting, its TOML
@@ -51,11 +52,28 @@ export const isWindowsCommandNotFound = (
   platform === "win32" &&
   (code === 9009 || stderr.toLowerCase().includes("is not recognized"))
 
+// Setup and upgrade run in the caller's directory, not an agent workspace.
+// Preserve POSIX PATH order, including relative directories, for these commands.
+const findSetupCodex = (): string | undefined => {
+  if (WINDOWS || process.env.CODEX_PATH) return findAgentCli("codex")
+  const path = process.env.PATH?.split(delimiter)
+    .map((dir) => resolve(dir))
+    .join(delimiter)
+  return findAgentCli("codex", undefined, { PATH: path })
+}
+
+// Upgrade treats a missing installation as absent. A CLI we found or the
+// user explicitly selected but couldn't run must instead fail the upgrade.
+const codexPathError = (): Error =>
+  new Error(
+    "Could not run Codex — set CODEX_PATH to the absolute path of a working Codex executable and re-run",
+  )
+
 export const execCodex: ExecFn = (args) =>
   new Promise((resolve, reject) => {
-    const cli = findAgentCli("codex")
+    const cli = findSetupCodex()
     if (!cli) {
-      reject(codexNotFoundError())
+      reject(process.env.CODEX_PATH ? codexPathError() : codexNotFoundError())
       return
     }
     const shell = WINDOWS && /\.(cmd|bat)$/i.test(cli)
@@ -66,7 +84,7 @@ export const execCodex: ExecFn = (args) =>
       (err, stdout, stderr) => {
         const e = err as (Error & { code?: number | string }) | null
         if (e && e.code === "ENOENT") {
-          reject(codexNotFoundError())
+          reject(codexPathError())
           return
         }
         if (e && typeof e.code !== "number") {
@@ -76,7 +94,7 @@ export const execCodex: ExecFn = (args) =>
         }
         const code = e === null ? 0 : typeof e.code === "number" ? e.code : 1
         if (isWindowsCommandNotFound(code, stderr)) {
-          reject(codexNotFoundError())
+          reject(codexPathError())
           return
         }
         resolve({ code, stdout, stderr })
