@@ -178,22 +178,23 @@ export const elicitationContentOf = (
   for (const [id, property] of propertiesOf(schema)) {
     const values = answerValues(answers, id)
     if (!values.length) continue
-    const text = values[0].trim()
     switch (property.type) {
       case "array":
         content[id] = values
         break
-      case "boolean":
+      case "boolean": {
+        const text = values[0].trim()
         if (text === YES || text === NO) content[id] = text === YES
         break
+      }
       case "number":
       case "integer": {
-        const number = numericAnswer(property.type, text)
+        const number = numericAnswer(property.type, values[0])
         if (number !== null) content[id] = number
         break
       }
       default:
-        content[id] = text
+        content[id] = values[0]
     }
   }
   // An own answer to a choice whose agent marks it with an option of its own.

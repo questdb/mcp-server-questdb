@@ -556,6 +556,88 @@ describe("AgentChat", () => {
     })
   })
 
+  it.each([",", ", "])(
+    "returns the exact separator %j and literal text to the agent",
+    async (separator) => {
+      // Given an ACP form whose two choices differ only by a space
+      const separators = [
+        { const: ",", title: "Comma" },
+        { const: ", ", title: "Comma plus space" },
+      ]
+      let result: acp.CreateElicitationResponse | undefined
+      const app = acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+        }))
+        .onRequest("session/new", () => ({ sessionId: "s" }))
+        .onRequest("session/prompt", async ({ client, params }) => {
+          result = await client.request("elicitation/create", {
+            sessionId: params.sessionId,
+            mode: "form",
+            message: "Format",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                separator: { type: "string", oneOf: separators },
+                alternatives: { type: "array", items: { anyOf: separators } },
+                prefix: { type: "string" },
+                suffix: { type: "string" },
+                quote: { type: "boolean" },
+                scale: { type: "number" },
+              },
+              required: ["separator"],
+            },
+          })
+          return { stopReason: "end_turn" }
+        })
+      const connect = acp.ClientApp.prototype.connect
+      const transport = vi
+        .spyOn(acp.ClientApp.prototype, "connect")
+        .mockImplementation(function (this: acp.ClientApp) {
+          return connect.call(this, app)
+        })
+      onTestFinished(() => transport.mockRestore())
+      const { chat, outbox } = await startChat()
+      setEffort(chat)
+      prompt(chat, "c1", "Format")
+      const { requestId } = await waitFor(
+        outbox,
+        (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+      )
+
+      // When the user selects the separator and leaves the suffix blank
+      const answer = parseInboundAgentMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_question_answer",
+        requestId,
+        answers: {
+          separator,
+          alternatives: [", ", ","],
+          prefix: "  Item: ",
+          suffix: " \t",
+          quote: " false ",
+          scale: " 1.5 ",
+        },
+      })
+      if (!answer) throw new Error("the answer was rejected")
+      chat.handleBrowserMessage(answer)
+
+      // Then whitespace matters for strings, not for blanks or typed values
+      await waitFor(outbox, turnEnd("c1"))
+      expect(result).toEqual({
+        action: "accept",
+        content: {
+          separator,
+          alternatives: [", ", ","],
+          prefix: "  Item: ",
+          quote: false,
+          scale: 1.5,
+        },
+      })
+    },
+  )
+
   it("keeps the question open instead of sending a missing or rounded answer", async () => {
     // Given a required choice and an optional integer
     const { chat, outbox } = await startChat()
