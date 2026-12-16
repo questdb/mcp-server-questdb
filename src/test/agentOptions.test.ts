@@ -19,6 +19,7 @@ import {
   skippedContentOf,
   SKIPPED_ANSWER,
 } from "../agent/agentQuestions.js"
+import { questionAnswerError } from "../agentProtocol.js"
 import { describeAgentError } from "../agent/agentErrors.js"
 import { resolveAgentLaunch } from "../agent/agentPresets.js"
 import { autoApprovalOf, isQuestdbToolCall } from "../agent/agentPermissions.js"
@@ -870,6 +871,41 @@ describe("the Cursor preset", () => {
 })
 
 describe("agent questions", () => {
+  it.each([
+    ["9007199254740991", "9007199254740991"],
+    ["9007199254740992", "9007199254740992"],
+    ["9007199254740993", undefined],
+    ["-9.007199254740993e15", undefined],
+    ["1000000000000000128", undefined],
+    ["10e20", "1e+21"],
+    ["+001.2300E-2", "0.0123"],
+    [".100000000000000000", "0.1"],
+    [".100000000000000001", undefined],
+    ["-0.0e+42", "0"],
+    ["1e-324", undefined],
+  ] as const)(
+    "accepts %s only if the agent receives the same decimal value",
+    (text, expected) => {
+      // Given a required number, not an integer
+      const schema = {
+        type: "object" as const,
+        properties: { amount: { type: "number" as const } },
+        required: ["amount"],
+      }
+      const [field] = questionFieldsOf(schema) ?? []
+      const answers = { amount: text }
+
+      // When the bridge validates the answer and converts it to ACP content
+      const error = questionAnswerError(field, answers)
+      const content = elicitationContentOf(schema, answers)
+
+      // Then a lossy answer is refused, not just dropped from the form
+      expect(JSON.stringify(content.amount)).toBe(expected)
+      if (expected === undefined) expect(error).toMatch(/round/)
+      else expect(error).toBeNull()
+    },
+  )
+
   it.each([
     ["table_alias", false],
     ["table_alias", true],
