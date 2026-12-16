@@ -119,6 +119,28 @@ export const toAgentConfig = ({
   }
 }
 
+// Replies keep the picker's caption, even after the agent's choices change.
+// A group qualifies a shared name only if it distinguishes every match.
+export const confirmedModelName = (
+  model: AgentConfigSetting | null,
+): string | null => {
+  if (!model) return null
+  const current = model.choices.find(({ value }) => value === model.current)
+  if (!current) return model.current
+
+  const name = current.name.trim().toLowerCase()
+  const groups = model.choices
+    .filter((choice) => choice.name.trim().toLowerCase() === name)
+    .map(({ group }) => group?.trim().toLowerCase())
+  if (groups.length === 1) return current.name
+
+  const useGroups =
+    groups.every(Boolean) && new Set(groups).size === groups.length
+  const qualifier =
+    useGroups && current.group ? current.group.trim() : current.value
+  return `${current.name} (${qualifier})`
+}
+
 export type DesiredAgentConfig = {
   model: string | null
   effort: string | null

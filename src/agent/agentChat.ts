@@ -21,6 +21,7 @@ import type { AcpAgentConnection } from "./acpAgentProcess.js"
 import type { InboundRejection } from "./inboundMessages.js"
 import {
   configChanges,
+  confirmedModelName,
   SESSION_MODEL_ID,
   toAgentConfig,
   type DesiredAgentConfig,
@@ -714,13 +715,9 @@ export class AgentChat implements AgentChannel {
         await this.config.store.set(conversationId, session.sessionId)
       }
       this.config.log("INFO", `agent turn finished: ${response.stopReason}`)
-      const model = session.config.model
       this.endTurn(conversationId, {
         outcome: "completed",
-        modelName:
-          model?.choices.find(({ value }) => value === model.current)?.name ??
-          model?.current ??
-          null,
+        modelName: confirmedModelName(session.config.model),
         stopReason: response.stopReason,
         usage: toTokenUsage(response),
       })

@@ -9,13 +9,15 @@ import { createServer, type Server } from "node:http"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import * as acp from "@agentclientprotocol/sdk"
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import type {
   AgentOutboundMessage,
   AgentQuestionMessage,
   AgentStatusMessage,
   AgentTurnEndMessage,
 } from "../agentProtocol.js"
+import { AcpAgentProcess } from "../agent/acpAgentProcess.js"
 import { AgentChat, DETACHED_GRACE_MS } from "../agent/agentChat.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import type { AgentLaunch } from "../agent/agentPresets.js"
@@ -250,6 +252,85 @@ describe("AgentChat", () => {
       lastStatus?.type === "agent_status" && lastStatus.config?.effort?.current,
     ).toBe("low")
   })
+
+  it.each([
+    [["Recommended", "Models"], "Auto (Recommended)", "Auto (Models)"],
+    [["Models", " models "], "Auto (auto)", "Auto (agent-auto)"],
+    [null, "Auto (auto)", "Auto (agent-auto)"],
+  ] as const)(
+    "distinguishes replies from two Auto models with groups %j",
+    async (groups, first, second) => {
+      // Given an ACP agent that switches between two models named Auto
+      const choices = ["auto", "agent-auto"].map((value) => ({
+        value,
+        name: "Auto",
+      }))
+      const configOptions = (
+        currentValue: string,
+      ): acp.SessionConfigOption[] => [
+        {
+          id: "model",
+          name: "Model",
+          type: "select",
+          currentValue,
+          options: groups
+            ? choices.map((choice, i) => ({
+                group: choice.value,
+                name: groups[i],
+                options: [choice],
+              }))
+            : choices,
+        },
+      ]
+      const app = acp
+        .agent()
+        .onRequest("session/new", () => ({
+          sessionId: "s",
+          configOptions: configOptions("auto"),
+        }))
+        .onRequest("session/set_config_option", ({ params }) => ({
+          configOptions: configOptions(String(params.value)),
+        }))
+        .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
+      const client = acp.client().connect(app)
+      const connection = vi
+        .spyOn(AcpAgentProcess.prototype, "connection")
+        .mockResolvedValue({
+          generation: 1,
+          agent: client.agent,
+          capabilities: {},
+        })
+      onTestFinished(() => {
+        connection.mockRestore()
+        client.close()
+      })
+      const { chat, outbox } = await startChat()
+
+      // When the user switches to the other model and back
+      for (const [model, modelName] of [
+        ["agent-auto", second],
+        ["auto", first],
+      ]) {
+        outbox.length = 0
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_settings",
+          model,
+          effort: null,
+        })
+        prompt(chat, "c1", model)
+
+        // Then each completed reply carries the same caption as the picker
+        const end = await waitFor(outbox, turnEnd("c1"))
+        expect(end.result).toEqual({
+          outcome: "completed",
+          modelName,
+          stopReason: "end_turn",
+          usage: null,
+        })
+      }
+    },
+  )
 
   it("approves the agent's own tools one call at a time, without asking the console", async () => {
     // Given
