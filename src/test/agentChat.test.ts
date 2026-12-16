@@ -1723,6 +1723,45 @@ describe("AgentChat failures the console waits on", () => {
 })
 
 describe("AgentChat with a process per conversation", () => {
+  it("returns to the process limit after Stop during setup without interrupting busy agents", async () => {
+    // Given every process is waiting for the user to answer
+    const { chat, outbox } = await startChat({
+      launch: {
+        processPerConversation: true,
+        env: { FAKE_AGENT_PID_FILE: "pids" },
+      },
+    })
+    for (let i = 0; i < MAX_CONVERSATION_PROCESSES; i++) {
+      prompt(chat, `busy-${i}`, "question")
+    }
+    const questions = () =>
+      outbox.filter((msg) => msg.type === "agent_question")
+    await vi.waitFor(
+      () => expect(questions()).toHaveLength(MAX_CONVERSATION_PROCESSES),
+      { timeout: 10_000 },
+    )
+    const pidFile = join(chat.info.cwd, "pids")
+    const busy = pidsIn(pidFile)
+
+    // When another conversation stops before its prompt is sent
+    prompt(chat, "extra", "hello")
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel",
+      conversationId: "extra",
+    })
+    const end = await waitFor(outbox, turnEnd("extra"))
+
+    // Then only the original processes remain, without another allocation
+    expect(end.result).toMatchObject({
+      stopReason: "cancelled",
+      dispatched: false,
+    })
+    const pids = pidsIn(pidFile)
+    expect(pids).toHaveLength(MAX_CONVERSATION_PROCESSES + 1)
+    await vi.waitFor(() => expect(pids.filter(isRunning)).toEqual(busy))
+  })
+
   it("stops the least recently used idle process past the limit and picks its session back up on the next message", async () => {
     // Given one more conversation than processes are kept
     const log = vi.fn()

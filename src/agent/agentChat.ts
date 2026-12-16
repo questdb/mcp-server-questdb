@@ -749,6 +749,8 @@ export class AgentChat implements AgentChannel {
     if (turn) this.flushReply(conversationId, turn)
     this.activeTurns.delete(conversationId)
     this.cancelQuestionsOf(conversationId)
+    // All processes may have been busy when the last one was added.
+    this.processes.retireExtra()
     if (turn) this.sendTurnEnd(conversationId, turn.turnId, result)
   }
 

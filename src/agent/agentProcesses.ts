@@ -75,7 +75,7 @@ export class AgentProcesses {
     return new AcpAgentProcess({ launch, cwd, handlers, log })
   }
 
-  private retireExtra(): void {
+  retireExtra(): void {
     for (const [conversationId, agentProcess] of this.byConversation) {
       if (this.byConversation.size <= MAX_CONVERSATION_PROCESSES) return
       if (this.config.isBusy(conversationId)) continue
