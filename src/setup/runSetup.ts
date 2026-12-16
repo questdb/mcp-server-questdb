@@ -2,6 +2,7 @@
 // the current field and, when already empty, steps back to the previous prompt.
 import { checkbox } from "@inquirer/prompts"
 import { agentFlag, installedFirst } from "../agent/agentPresets.js"
+import { DEFAULT_CONSOLE_ORIGIN } from "../agent/connectOptions.js"
 import { BRIDGE_PACKAGE } from "../bridgePackage.js"
 import {
   commandArg,
@@ -56,7 +57,8 @@ const runEnvAndConfirm = async (
       const r = await text({
         message: "CONSOLE_ORIGIN",
         default: values.consoleOrigin,
-        description: "QuestDB Web Console URL (leave blank to choose when pairing)",
+        description:
+          "QuestDB Web Console URL (leave blank to choose during terminal pairing)",
         validate: validateConsoleOrigin,
         theme: brandTheme,
       })
@@ -234,6 +236,12 @@ export const runSetup = async (): Promise<number> => {
       out(
         `  To let your coding agent work in the Web Console's AI Assistant instead, run ${gray(`${pinnedLaunch()} connect${consoleArg}${agentFlagOf(selectedIds)}`)}.\n\n`,
       )
+      if (!consoleUrl) {
+        out(
+          "  For a remote Web Console, insert its URL right after `connect`.\n" +
+            `  Otherwise, \`connect\` uses CONSOLE_ORIGIN or the local default (${DEFAULT_CONSOLE_ORIGIN}) without prompting.\n\n`,
+        )
+      }
       if (DISTRIBUTION_CHANNEL === "standalone") {
         out(
           `  Keep the bundle at ${selfPath()}; agent configs launch that exact path. ` +
