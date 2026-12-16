@@ -545,6 +545,34 @@ const app = acp
       )
       return { stopReason: "end_turn" }
     }
+    if (prompt === "two links") {
+      for (const report of ["first", "second"]) {
+        const pending = client.request("elicitation/create", {
+          mode: "url",
+          sessionId,
+          elicitationId: report,
+          url: `https://example.test/${report}`,
+          message: `Review ${report} report`,
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "notice",
+            severity: "info",
+            title: `Waiting for ${report} report`,
+          },
+        })
+        if (report === "first") {
+          await client.notify("elicitation/complete", { elicitationId: report })
+        }
+        const answer = await pending
+        await client.notify(
+          "session/update",
+          text(sessionId, `${report}:${answer.action}`),
+        )
+      }
+      return { stopReason: "end_turn" }
+    }
     if (prompt.includes("link")) {
       if (!canOpenLinks) {
         await client.notify("session/update", text(sessionId, "cannot link"))

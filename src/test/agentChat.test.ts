@@ -1714,6 +1714,44 @@ describe("AgentChat failures the console waits on", () => {
     expect(replyText(outbox, "c1")).toContain(longAnswer)
   })
 
+  it("replays a link closure before the next question in the same turn", async () => {
+    // Given the console disconnects after receiving the first request
+    const log = vi.fn<Log>((_, message) => {
+      if (message === "agent notice: Waiting for first report") {
+        chat.onBrowserDetached()
+      }
+    })
+    const { chat, outbox } = await startChat({ log })
+    prompt(chat, "c1", "two links")
+    const first = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+
+    // When the agent completes it offline and waits on another link
+    await vi.waitFor(() =>
+      expect(log).toHaveBeenCalledWith(
+        "INFO",
+        "agent notice: Waiting for second report",
+      ),
+    )
+    const questions = () =>
+      outbox.filter(
+        (msg) =>
+          msg.type === "agent_question" || msg.type === "agent_question_closed",
+      )
+    expect(questions()).toEqual([first])
+    chat.onBrowserAttached(true)
+
+    // Then the same console can show the new link without dismissing the old one
+    expect(replyText(outbox, "c1")).toBe("first:accept")
+    expect(questions()).toMatchObject([
+      { type: "agent_question", url: "https://example.test/first" },
+      { type: "agent_question_closed", requestId: first.requestId },
+      { type: "agent_question", url: "https://example.test/second" },
+    ])
+  })
+
   it("shows a pending question again when the console comes back", async () => {
     // Given a question the agent waits on
     const { chat, outbox } = await startChat()

@@ -1089,14 +1089,12 @@ export class AgentChat implements AgentChannel {
 
   // ---- Delivery -------------------------------------------------------------
 
-  // Turn traffic waits in the outbox while the console is away; status is
-  // resent in full on reconnect, and permission requests are replayed from
-  // the pending list, so neither is buffered.
+  // Only status and pending questions can be rebuilt on reconnect. Replay
+  // closures from the outbox before showing the remaining questions.
   private deliver(msg: AgentOutboundMessage): void {
     if (this.browserAttached && this.config.send(msg)) return
-    const isTurnTraffic =
-      msg.type === "agent_update" || msg.type === "agent_turn_end"
-    if (!isTurnTraffic || this.outbox.length >= MAX_BUFFERED_MESSAGES) return
+    if (msg.type === "agent_status" || msg.type === "agent_question") return
+    if (this.outbox.length >= MAX_BUFFERED_MESSAGES) return
     this.outbox.push(msg)
   }
 }
