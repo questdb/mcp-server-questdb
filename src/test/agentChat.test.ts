@@ -21,7 +21,11 @@ import type {
 import { AcpAgentProcess } from "../agent/acpAgentProcess.js"
 import { AgentChat, DETACHED_GRACE_MS } from "../agent/agentChat.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
-import type { AgentLaunch } from "../agent/agentPresets.js"
+import {
+  customAgentLaunch,
+  resolveAgentLaunch,
+  type AgentLaunch,
+} from "../agent/agentPresets.js"
 import type { AnyMessage, Log } from "../types.js"
 import { BridgeSession } from "../bridgeSession.js"
 import { startQuestdbMcpHttpServer } from "../agent/questdbMcpHttpServer.js"
@@ -1387,7 +1391,21 @@ describe("AgentChat", () => {
       },
       mcpUrl: mcp.url,
     })
-    for (const { chat, outbox } of [shared, isolated]) {
+    const launch = await resolveAgentLaunch(
+      {
+        kind: "custom",
+        launch: customAgentLaunch(
+          `"${process.execPath}" "${FAKE_AGENT}"`,
+          "Custom",
+        ),
+      },
+      { log: vi.fn(), notify: vi.fn() },
+    )
+    const custom = await startChat({
+      launch: { ...launch, env: { FAKE_AGENT_SHARED_MCP: "1" } },
+      mcpUrl: mcp.url,
+    })
+    for (const { chat, outbox } of [shared, isolated, custom]) {
       setEffort(chat)
       prompt(chat, "c1", "hello")
       await waitFor(outbox, turnEnd("c1"))
@@ -1396,7 +1414,8 @@ describe("AgentChat", () => {
     }
 
     // When c1 calls a QuestDB tool
-    for (const { chat } of [shared, isolated]) prompt(chat, "c1", "tool")
+    for (const { chat } of [shared, isolated, custom])
+      prompt(chat, "c1", "tool")
 
     // Then only the agent with a process per conversation reaches c1's route
     const routeCalled = async ({ chat, outbox }: Harness) => {
@@ -1409,6 +1428,7 @@ describe("AgentChat", () => {
       return chat.routeOf(route)?.conversationId
     }
     expect(await routeCalled(isolated)).toBe("c1")
+    expect(await routeCalled(custom)).toBe("c1")
     expect(await routeCalled(shared)).toBe("c2")
   })
 })

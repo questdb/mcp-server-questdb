@@ -284,6 +284,9 @@ export const resolveAgentLaunch = async (
     return {
       ...choice.launch,
       command: found,
+      // A custom executable may share MCP registrations across sessions.
+      // Never let a later conversation replace an earlier one's tool route.
+      processPerConversation: true,
       ...(isWindows && /\.(cmd|bat)$/i.test(found) && { shell: true }),
     }
   }

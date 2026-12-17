@@ -77,9 +77,11 @@ Cursor is not installed by the MCP server: install the
 March 2026 or later, which has ACP; `cursor-agent update` updates an older
 one.
 
-OpenCode shares the MCP servers of all its sessions, so the MCP server runs
-one OpenCode process per conversation (at most four at a time; an idle one is
-stopped and its session picked up again on its next message).
+OpenCode shares MCP servers across sessions. To keep tool calls in the right
+conversation, the bridge runs one process per conversation for OpenCode and
+for custom agents launched with `--agent-command`. It keeps up to four
+processes, retiring idle ones first. A retired conversation resumes its
+session on the next message.
 
 | Argument                  | Description                                                                                    |
 | ------------------------- | ---------------------------------------------------------------------------------------------- |
