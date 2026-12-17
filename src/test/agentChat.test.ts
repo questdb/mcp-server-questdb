@@ -591,12 +591,12 @@ describe("AgentChat", () => {
           })
           return { stopReason: "end_turn" }
         })
-      const connect = acp.ClientApp.prototype.connect
-      const transport = vi
-        .spyOn(acp.ClientApp.prototype, "connect")
-        .mockImplementation(function (this: acp.ClientApp) {
-          return connect.call(this, app)
-        })
+      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+      transport.mockImplementation(function (this: acp.ClientApp) {
+        // Use the real client with the in-memory form in place of stdio.
+        transport.mockRestore()
+        return this.connect(app)
+      })
       onTestFinished(() => transport.mockRestore())
       const { chat, outbox } = await startChat()
       setEffort(chat)
@@ -614,7 +614,7 @@ describe("AgentChat", () => {
         answers: {
           separator,
           alternatives: [", ", ","],
-          prefix: "  Item: ",
+          prefix: "  Item:\n  Details: ",
           suffix: " \t",
           quote: " false ",
           scale: " 1.5 ",
@@ -630,7 +630,7 @@ describe("AgentChat", () => {
         content: {
           separator,
           alternatives: [", ", ","],
-          prefix: "  Item: ",
+          prefix: "  Item:\n  Details: ",
           quote: false,
           scale: 1.5,
         },
