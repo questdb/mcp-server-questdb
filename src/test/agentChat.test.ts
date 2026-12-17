@@ -1618,6 +1618,33 @@ describe("AgentChat while the console is away", () => {
     finish()
   })
 
+  it("keeps expiry authoritative while saving the finished session", async () => {
+    // Given an offline reply whose final mapping write crosses the deadline
+    const { chat, outbox, store } = await startChat()
+    await waitFor(outbox, isReady)
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const save = store.compareAndSet.bind(store)
+    vi.spyOn(store, "compareAndSet").mockImplementation((id, before, next) => {
+      const writing = save(id, before, next)
+      if (before?.instructionsPending && !next?.instructionsPending) {
+        vi.advanceTimersByTime(DETACHED_GRACE_MS)
+        chat.onBrowserAttached(true)
+      }
+      return writing
+    })
+
+    // When the console returns before that write finishes
+    prompt(chat, "c1", "hello")
+    chat.onBrowserDetached()
+    const end = await waitFor(outbox, turnEnd("c1"))
+
+    // Then a discarded reply is not reported as complete
+    expect(replyText(outbox, "c1")).toBe("")
+    expect(end.result.outcome).toBe("failed")
+    if (end.result.outcome === "failed")
+      expect(end.result.error).toMatch(/expired/i)
+  })
+
   it("reports an expired offline reply to the returning console exactly once", async () => {
     // Given a prompt whose reply finishes while the console is away
     const log = vi.fn()

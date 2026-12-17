@@ -47,6 +47,8 @@ import { toAgentUpdate, toTokenUsage } from "./agentUpdates.js"
 // updates are buffered and delivered when the console reconnects.
 export const DETACHED_GRACE_MS = 30_000
 const MAX_BUFFERED_MESSAGES = 5_000
+const EXPIRED_REPLY =
+  "The reply expired while the Console was disconnected. Please retry."
 
 const CANCELLED_PERMISSION: acp.RequestPermissionResponse = {
   outcome: { outcome: "cancelled" },
@@ -85,6 +87,7 @@ type ActiveTurn = {
   cancellation: AbortController
   // Gemini starts a new message when it retries an interrupted stream.
   geminiAttempt?: number
+  replayError?: "expired"
   // The reply, with the images it shows from disk written in.
   reply?: { stream: LocalImageStream; messageId: string | null }
   // The text of the message being sent, and of the one before it.
@@ -323,12 +326,13 @@ export class AgentChat implements AgentChannel {
             ...msg,
             result: {
               outcome: "failed",
-              error:
-                "The reply expired while the Console was disconnected. Please retry.",
+              error: EXPIRED_REPLY,
             },
           }
         })
-      for (const conversationId of this.activeTurns.keys()) {
+      for (const [conversationId, turn] of this.activeTurns) {
+        // The prompt may have finished and be awaiting its session save.
+        turn.replayError ??= "expired"
         this.cancelTurn(conversationId)
       }
     }, DETACHED_GRACE_MS)
@@ -773,7 +777,18 @@ export class AgentChat implements AgentChannel {
     this.cancelQuestionsOf(conversationId)
     // All processes may have been busy when the last one was added.
     this.processes.retireExtra()
-    if (turn) this.sendTurnEnd(conversationId, turn.turnId, result)
+    if (!turn) return
+    if (
+      turn.replayError &&
+      result.outcome === "completed" &&
+      result.stopReason !== "cancelled"
+    ) {
+      result = {
+        outcome: "failed",
+        error: EXPIRED_REPLY,
+      }
+    }
+    this.sendTurnEnd(conversationId, turn.turnId, result)
   }
 
   // Sends what of the reply waited for the rest of an image.
