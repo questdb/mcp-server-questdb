@@ -66,6 +66,8 @@ export type HelloAckMessage = {
   seenToolCount: number
   // Chat mode: the agent the console chats with.
   agent?: AgentInfo
+  // Whether this agent pairing retained the previous console's active turns.
+  resumed?: boolean
   // MCP mode: the coding agent that started this server (its MCP clientInfo
   // name). Never sent together with `agent`.
   mcpClient?: { name: string }

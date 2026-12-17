@@ -819,7 +819,9 @@ export class BridgeSession {
       sessionId: this.sessionId,
       heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
       seenToolCount: this.browserTools.length,
-      ...(this.agentChannel ? { agent: this.agentChannel.info } : {}),
+      ...(this.agentChannel
+        ? { agent: this.agentChannel.info, resumed: isSameConsole }
+        : {}),
       ...(mcpClient ? { mcpClient: { name: mcpClient } } : {}),
     }
     this.browser?.send(ack)

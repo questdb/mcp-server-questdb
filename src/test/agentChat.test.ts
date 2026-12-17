@@ -1580,6 +1580,32 @@ describe("AgentChat while the console is away", () => {
     return harness
   }
 
+  it("tells a returning console when another pairing discarded its replay", async () => {
+    // Given a console that leaves and is replaced
+    const { chat } = await startChat()
+    const { session, sent, attach, hello } = createBridge()
+    session.attachAgentChannel(chat)
+    const leave = attach()
+    const id = hello()
+    leave()
+    const other = attach()
+    hello()
+    other()
+
+    // When the original console returns, then reconnects again
+    const close = attach(id)
+    const current = hello()
+    close()
+    const finish = attach(current)
+    hello()
+    finish()
+
+    // Then only the last connection can receive replay
+    expect(
+      sent.filter((msg) => msg.type === "hello_ack").map((msg) => msg.resumed),
+    ).toEqual([false, false, false, true])
+  })
+
   it("replays an offline reply exactly once after a reconnect closes before hello", async () => {
     // Given a reply that finishes after the paired socket closes
     const log = vi.fn()
