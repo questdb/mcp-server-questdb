@@ -1645,6 +1645,40 @@ describe("AgentChat while the console is away", () => {
       expect(end.result.error).toMatch(/expired/i)
   })
 
+  it.each([5000, 5001])(
+    "settles %i buffered updates exactly once",
+    async (count) => {
+      // Given one full replay buffer, with or without a lost update
+      const log = vi.fn()
+      const { chat, outbox } = await startChat({ log })
+      await waitFor(outbox, isReady)
+      prompt(chat, "c1", `burst:${count}`)
+      chat.onBrowserDetached()
+      await vi.waitFor(
+        () =>
+          expect(log).toHaveBeenCalledWith(
+            "INFO",
+            "agent turn finished: end_turn",
+          ),
+        { timeout: 5000 },
+      )
+
+      // When the same console returns twice
+      chat.onBrowserAttached(true)
+      chat.onBrowserDetached()
+      chat.onBrowserAttached(true)
+
+      // Then it has a complete answer or an explicit failure, never a partial success
+      expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
+      const { result } = outbox.filter(turnEnd("c1"))[0]
+      expect(result.outcome).toBe(count === 5000 ? "completed" : "failed")
+      if (result.outcome === "failed") expect(result.error).toMatch(/retry/i)
+      expect(replyText(outbox, "c1")).toBe(
+        count === 5000 ? "x".repeat(count) : "",
+      )
+    },
+  )
+
   it("reports an expired offline reply to the returning console exactly once", async () => {
     // Given a prompt whose reply finishes while the console is away
     const log = vi.fn()

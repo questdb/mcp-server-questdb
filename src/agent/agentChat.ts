@@ -49,6 +49,8 @@ export const DETACHED_GRACE_MS = 30_000
 const MAX_BUFFERED_MESSAGES = 5_000
 const EXPIRED_REPLY =
   "The reply expired while the Console was disconnected. Please retry."
+const INCOMPLETE_REPLY =
+  "The reply was too large to restore after reconnecting. Please retry."
 
 const CANCELLED_PERMISSION: acp.RequestPermissionResponse = {
   outcome: { outcome: "cancelled" },
@@ -87,7 +89,7 @@ type ActiveTurn = {
   cancellation: AbortController
   // Gemini starts a new message when it retries an interrupted stream.
   geminiAttempt?: number
-  replayError?: "expired"
+  replayError?: "expired" | "overflow"
   // The reply, with the images it shows from disk written in.
   reply?: { stream: LocalImageStream; messageId: string | null }
   // The text of the message being sent, and of the one before it.
@@ -781,11 +783,11 @@ export class AgentChat implements AgentChannel {
     if (
       turn.replayError &&
       result.outcome === "completed" &&
-      result.stopReason !== "cancelled"
+      (result.stopReason !== "cancelled" || turn.replayError === "overflow")
     ) {
       result = {
         outcome: "failed",
-        error: EXPIRED_REPLY,
+        error: turn.replayError === "expired" ? EXPIRED_REPLY : INCOMPLETE_REPLY,
       }
     }
     this.sendTurnEnd(conversationId, turn.turnId, result)
@@ -1126,9 +1128,31 @@ export class AgentChat implements AgentChannel {
   // Only status and pending questions can be rebuilt on reconnect. Replay
   // closures from the outbox before showing the remaining questions.
   private deliver(msg: AgentOutboundMessage): void {
+    const turn =
+      msg.type === "agent_update"
+        ? this.activeTurns.get(msg.conversationId)
+        : undefined
+    if (turn?.replayError) return
     if (this.browserAttached && this.config.send(msg)) return
     if (msg.type === "agent_status" || msg.type === "agent_question") return
-    if (this.outbox.length >= MAX_BUFFERED_MESSAGES) return
+    // Never let a full update buffer swallow a turn end or a question closure.
+    // If text was lost, discard just that turn's replay, including its tail.
+    if (
+      msg.type === "agent_update" &&
+      this.outbox.length >= MAX_BUFFERED_MESSAGES
+    ) {
+      if (turn && turn.turnId === msg.turnId) {
+        turn.replayError = "overflow"
+        this.outbox = this.outbox.filter(
+          (entry) =>
+            entry.type !== "agent_update" ||
+            entry.conversationId !== msg.conversationId ||
+            entry.turnId !== msg.turnId,
+        )
+        this.cancelTurn(msg.conversationId)
+      }
+      return
+    }
     this.outbox.push(msg)
   }
 }
