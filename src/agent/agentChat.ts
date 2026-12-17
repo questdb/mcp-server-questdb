@@ -682,8 +682,16 @@ export class AgentChat implements AgentChannel {
         .connection()
       const session = await this.sessionFor(turn.connection, conversationId)
       await this.applySettings(turn.connection, session)
+      const readsImages =
+        turn.connection.capabilities.promptCapabilities?.image === true
       if (this.configConversationId === conversationId) {
-        this.setStatus({ state: "ready", config: session.config, error: null })
+        // A prompt can recover from a failed warm start on a new process.
+        this.setStatus({
+          state: "ready",
+          config: session.config,
+          error: null,
+          acceptsImages: readsImages,
+        })
       }
       if (turn.cancellation.signal.aborted) {
         this.endTurn(conversationId, {
@@ -708,8 +716,6 @@ export class AgentChat implements AgentChannel {
       }
       // An agent that does not read images gets none; the console does
       // not offer to attach them to it.
-      const readsImages =
-        turn.connection.capabilities.promptCapabilities?.image === true
       const prompt = msg.prompt.flatMap((block): acp.ContentBlock[] =>
         block.type === "text"
           ? [{ type: "text", text: block.text }]

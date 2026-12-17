@@ -2034,6 +2034,30 @@ describe("AgentChat failures the console waits on", () => {
 })
 
 describe("AgentChat with a process per conversation", () => {
+  it("advertises image support when a prompt recovers from a failed warm start", async () => {
+    // Given a failed initialization, then an image-capable process
+    const opening = vi
+      .spyOn(AcpAgentProcess.prototype, "connection")
+      .mockRejectedValueOnce(new Error("Initialization timed out"))
+    onTestFinished(() => opening.mockRestore())
+    const { chat, outbox } = await startChat({
+      launch: { processPerConversation: true },
+    })
+    await waitFor(
+      outbox,
+      (message): message is AgentStatusMessage =>
+        message.type === "agent_status" && message.state === "error",
+    )
+
+    // When a prompt succeeds without an explicit restart
+    prompt(chat, "c1", "hello")
+    const end = await waitFor(outbox, turnEnd("c1"))
+
+    // Then the console learns the recovered process's capabilities
+    expect(end.result.outcome).toBe("completed")
+    expect(outbox.filter(isReady).at(-1)?.acceptsImages).toBe(true)
+  })
+
   it("returns to the process limit after Stop during setup without interrupting busy agents", async () => {
     // Given every process is waiting for the user to answer
     const { chat, outbox } = await startChat({
