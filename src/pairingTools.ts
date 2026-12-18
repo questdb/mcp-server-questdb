@@ -392,10 +392,11 @@ export const createPairingToolHandlers = (
         : `To connect to the QuestDB Web Console:\n\n`) +
       `  Option 1 — open this link and accept the connection: ${url}\n\n` +
       `  Option 2 — in the QuestDB Web Console, click the agent status at the\n` +
-      `  bottom of the screen ("Connect agent"), open "Enter details manually",\n` +
-      `  and enter (if an agent is connected there, disconnect it first):\n` +
-      `    Address: ${wsUrl}\n` +
-      `    Key:     ${token}\n`
+      `  bottom of the screen ("Connect agent", or "MCP not connected" in\n` +
+      `  older consoles), open "Enter details manually" if it is there, and\n` +
+      `  enter (if an agent is connected there, disconnect it first):\n` +
+      `    Address (older consoles: WebSocket URL): ${wsUrl}\n` +
+      `    Key (older consoles: Token):             ${token}\n`
     return {
       content: [
         {
