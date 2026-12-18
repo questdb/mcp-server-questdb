@@ -1376,6 +1376,34 @@ describe("AgentChat", () => {
     expect(replyText(outbox, "c1")).toBe("model:pro")
   })
 
+  it("answers a message with the model it was sent with when another tab changes the model before its session is ready", async () => {
+    // Given a message sent with Auto
+    const { chat, outbox } = await startChat({
+      launch: { env: { FAKE_AGENT_SESSION_MODELS: "1" } },
+    })
+    const choose = (model: string) =>
+      chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_settings",
+        model,
+        effort: null,
+      })
+    choose("auto")
+    prompt(chat, "c1", "model")
+
+    // When another tab picks Pro while the session is still opening
+    choose("pro")
+    await waitFor(outbox, turnEnd("c1"))
+    const sentReply = replyText(outbox, "c1")
+    outbox.length = 0
+    prompt(chat, "c1", "model again")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then the sent message keeps Auto, and the next one uses Pro
+    expect(sentReply).toBe("model:auto")
+    expect(replyText(outbox, "c1")).toBe("model:pro")
+  })
+
   it("keeps each conversation's QuestDB tools on its own route when the agent shares MCP servers between sessions", async () => {
     // Given an agent like OpenCode, and conversations c1 and c2 that each
     // registered their route, c2 last

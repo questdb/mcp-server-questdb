@@ -591,11 +591,8 @@ export class AgentChat implements AgentChannel {
   private async applySettings(
     connection: AcpAgentConnection,
     session: LiveSession,
+    desired: DesiredAgentConfig,
   ): Promise<void> {
-    const desired: DesiredAgentConfig = {
-      model: this.settings?.model ?? null,
-      effort: this.settings?.effort ?? null,
-    }
     // One change at a time: a new model can offer other effort levels, so
     // each next change is checked against the config the agent returned.
     const attempted = new Set<string>()
@@ -647,6 +644,12 @@ export class AgentChat implements AgentChannel {
 
   private async runTurn(msg: AgentPromptMessage): Promise<void> {
     const { conversationId, turnId } = msg
+    // The model and effort chosen when the message was sent: a later change,
+    // like one from another tab, applies to the next message.
+    const desired: DesiredAgentConfig = {
+      model: this.settings?.model ?? null,
+      effort: this.settings?.effort ?? null,
+    }
     if (this.activeTurns.has(conversationId)) {
       this.sendTurnEnd(conversationId, turnId, {
         outcome: "failed",
@@ -681,7 +684,7 @@ export class AgentChat implements AgentChannel {
         .forConversation(conversationId)
         .connection()
       const session = await this.sessionFor(turn.connection, conversationId)
-      await this.applySettings(turn.connection, session)
+      await this.applySettings(turn.connection, session, desired)
       const readsImages =
         turn.connection.capabilities.promptCapabilities?.image === true
       if (this.configConversationId === conversationId) {
