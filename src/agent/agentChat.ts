@@ -340,7 +340,7 @@ export class AgentChat implements AgentChannel {
       for (const [conversationId, turn] of this.activeTurns) {
         // The prompt may have finished and be awaiting its session save.
         turn.replayError ??= "expired"
-        this.cancelTurn(conversationId)
+        this.cancelTurn(conversationId, "expired")
       }
     }, DETACHED_GRACE_MS)
     this.graceTimer.unref()
@@ -786,10 +786,12 @@ export class AgentChat implements AgentChannel {
     }
   }
 
-  private cancelTurn(conversationId: string): void {
+  // An expired turn is stopped by the bridge, not the user: it ends as
+  // expired rather than as the user's Stop (see endTurn).
+  private cancelTurn(conversationId: string, reason?: "expired"): void {
     const turn = this.activeTurns.get(conversationId)
     if (!turn || turn.cancellation.signal.aborted) return
-    turn.cancellation.abort()
+    turn.cancellation.abort(reason)
     this.cancelQuestionsOf(conversationId)
     if (turn.connection && turn.sessionId) {
       void turn.connection.agent
@@ -817,14 +819,21 @@ export class AgentChat implements AgentChannel {
     // All processes may have been busy when the last one was added.
     this.processes.retireExtra()
     if (!turn) return
+    // A turn the expiry stopped ends as expired; one the user stopped first
+    // still ends as their Stop. Overflow lost part of the reply, so a turn
+    // with it always ends as failed.
+    const stoppedByBridge =
+      turn.replayError === "overflow" ||
+      turn.cancellation.signal.reason === "expired"
     if (
       turn.replayError &&
       result.outcome === "completed" &&
-      (result.stopReason !== "cancelled" || turn.replayError === "overflow")
+      (result.stopReason !== "cancelled" || stoppedByBridge)
     ) {
       result = {
         outcome: "failed",
-        error: turn.replayError === "expired" ? EXPIRED_REPLY : INCOMPLETE_REPLY,
+        error:
+          turn.replayError === "expired" ? EXPIRED_REPLY : INCOMPLETE_REPLY,
       }
     }
     this.sendTurnEnd(conversationId, turn.turnId, result)

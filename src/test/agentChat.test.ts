@@ -1841,12 +1841,12 @@ describe("AgentChat while the console is away", () => {
     vi.useRealTimers()
     chat.onBrowserAttached(true)
 
-    // Then the agent was told to stop and the turn ends as cancelled
+    // Then the agent was told to stop, and the turn ends as expired, not as
+    // the user's Stop
     const end = await waitFor(outbox, turnEnd("c1"))
-    expect(end.result).toMatchObject({
-      outcome: "completed",
-      stopReason: "cancelled",
-    })
+    expect(end.result.outcome).toBe("failed")
+    if (end.result.outcome === "failed")
+      expect(end.result.error).toMatch(/expired.*retry/i)
   })
 
   it("keeps a running turn when the console comes back within the grace period", async () => {
