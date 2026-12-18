@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
 import {
   accessSync,
   constants,
@@ -149,7 +150,13 @@ export const customAgentLaunch = (
     /\s/.test(line) &&
     customExecutablePaths(resolve(workspace, line)).some(executable)
   const [command = "", ...args] = wholePath ? [line] : commandWords(line)
-  return { id: "custom", label, command, args, env: {} }
+  // The console keeps model and effort per agent id, and the session store
+  // keys on it, so each command gets its own. The hash keeps the command's
+  // arguments out of both.
+  const hash = createHash("sha256")
+    .update(JSON.stringify([command, ...args]))
+    .digest("hex")
+  return { id: `custom-${hash.slice(0, 16)}`, label, command, args, env: {} }
 }
 
 const cliOverride = ({ adapterEnv }: AgentPreset, env: NodeJS.ProcessEnv) => {

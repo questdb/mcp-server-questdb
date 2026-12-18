@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
 import lockfile from "proper-lockfile"
@@ -22,15 +22,10 @@ const mappingOf = (
     ? { sessionId: saved, instructionsPending: false }
     : saved
 
-// Presets have stable IDs. Custom agents share one ID, so distinguish
-// their resolved launchers without writing command arguments to disk.
-const sessionKeyOf = (launch: AgentLaunch, workspace: string): string => {
-  if (launch.id !== "custom") return `${launch.id}:${workspace}`
-  const launcher = createHash("sha256")
-    .update(JSON.stringify([launch.command, ...launch.args]))
-    .digest("hex")
-  return `custom:${launcher}:${workspace}`
-}
+// The agent ID the console sees, so a session is the one the console's
+// history marker names: each preset, and each custom command, has its own.
+const sessionKeyOf = (launch: AgentLaunch, workspace: string): string =>
+  `${launch.id}:${workspace}`
 
 export class AgentSessionStore {
   private readonly agentKey: string

@@ -21,7 +21,11 @@ import {
 } from "../agent/agentQuestions.js"
 import { questionAnswerError } from "../agentProtocol.js"
 import { describeAgentError } from "../agent/agentErrors.js"
-import { resolveAgentLaunch } from "../agent/agentPresets.js"
+import {
+  agentFlag,
+  ALL_AGENT_IDS,
+  resolveAgentLaunch,
+} from "../agent/agentPresets.js"
 import { autoApprovalOf, isQuestdbToolCall } from "../agent/agentPermissions.js"
 import { spawnCommandOf } from "../agent/acpAgentProcess.js"
 import {
@@ -128,7 +132,7 @@ describe("parseConnectOptions", () => {
     expect(options.agent).toEqual({
       kind: "custom",
       launch: {
-        id: "custom",
+        id: expect.stringMatching(/^custom-[0-9a-f]{16}$/) as string,
         label: "My agent",
         command: "node",
         args: ["agent.mjs", "--flag"],
@@ -136,6 +140,40 @@ describe("parseConnectOptions", () => {
       },
     })
     expect(options.workspace).toBe("/home/me/work")
+  })
+
+  it("gives each custom command its own stable id, and each preset its own id", () => {
+    // Given
+    const customIdOf = (command: string, name = "Agent") => {
+      const { agent } = connectOptionsOf([
+        "--agent-command",
+        command,
+        "--agent-name",
+        name,
+      ])
+      if (agent?.kind !== "custom") throw new Error("Expected a custom agent")
+      return agent.launch.id
+    }
+
+    // When the same agent runs with another model, or another agent runs
+    const modelX = customIdOf("node agent.mjs --model x")
+    const ids = [
+      modelX,
+      customIdOf("node agent.mjs --model y"),
+      customIdOf("node other.mjs --model x"),
+    ]
+
+    // Then each command keeps one id across runs and names, and no command
+    // shares an id with another one or with a preset
+    expect(customIdOf("node  agent.mjs  --model x", "Renamed")).toBe(modelX)
+    expect(new Set([...ids, ...ALL_AGENT_IDS]).size).toBe(
+      ids.length + ALL_AGENT_IDS.length,
+    )
+    for (const id of ALL_AGENT_IDS)
+      expect(connectOptionsOf(["--agent", agentFlag(id)]).agent).toEqual({
+        kind: "preset",
+        id,
+      })
   })
 
   it("keeps spaced custom executable paths and quoted arguments intact", async () => {
