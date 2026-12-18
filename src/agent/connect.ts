@@ -1,0 +1,267 @@
+import { writeSync } from "node:fs"
+import { mkdir } from "node:fs/promises"
+import { BridgeSession, type AgentChannel } from "../bridgeSession.js"
+import { bindWithRetry } from "../bindWithRetry.js"
+import { BRIDGE_PACKAGE } from "../bridgePackage.js"
+import type { Logger } from "../logger.js"
+import { openInBrowser } from "../openBrowser.js"
+import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
+import { findFreePort, generateToken } from "../sessionStore.js"
+import { createShutdownController } from "../shutdown.js"
+import { toolDeadlineMs } from "../toolDeadlines.js"
+import { startWsServer } from "../wsServer.js"
+import { confirmGeminiWorkspaceTrust } from "./geminiWorkspaceTrust.js"
+import { AgentChat } from "./agentChat.js"
+import {
+  AgentNotRunnable,
+  resolveAgentLaunch,
+  type AgentLaunch,
+} from "./agentPresets.js"
+import { AgentSessionStore } from "./agentSessionStore.js"
+import { sessionStorePath } from "./bridgeHome.js"
+import {
+  AGENT_MODE_NOT_PAIRED_RECOVERY,
+  QUESTDB_MCP_SERVER_NAME,
+  startQuestdbMcpHttpServer,
+} from "./questdbMcpHttpServer.js"
+import type { ResolvedConnectOptions } from "./connectOptions.js"
+
+export { AgentNotRunnable }
+
+// The user cancelled connect at a question in the terminal.
+export class ConnectionCancelled extends Error {
+  constructor() {
+    super("Connection cancelled.")
+    this.name = "ConnectionCancelled"
+  }
+}
+
+const printLines = (lines: string[]): void => {
+  writeSync(process.stderr.fd, `${lines.join("\n")}\n`)
+}
+
+// External Claude executables receive MCP configuration on the command line.
+// Claude expands the environment reference when it reads the HTTP header.
+export const mcpAuthorizationFor = (
+  launch: AgentLaunch,
+  token: string,
+): string => {
+  if (launch.id !== "claude") return `Bearer ${token}`
+  launch.env.QUESTDB_CONSOLE_AGENT_TOKEN = token
+  return "Bearer ${QUESTDB_CONSOLE_AGENT_TOKEN}"
+}
+
+// How long a console that paired has to send its first agent chat frame. A
+// console with agent chat sends its model and effort (agent_settings) as soon
+// as it pairs; an older one ignores the agent in hello_ack and sends none.
+export const CONSOLE_AGENT_CHAT_WAIT_MS = 5_000
+
+// Passes `channel` on, and reports whether each console that pairs supports
+// agent chat, only when that differs from the last report. A console that
+// reconnects after it did is not asked again.
+export const watchConsoleAgentChat = (
+  channel: AgentChannel,
+  report: (supported: boolean) => void,
+): AgentChannel => {
+  let reported: boolean | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const stopWaiting = () => {
+    if (timer) clearTimeout(timer)
+    timer = null
+  }
+  const update = (supported: boolean) => {
+    stopWaiting()
+    if (reported === supported) return
+    reported = supported
+    report(supported)
+  }
+  return {
+    info: channel.info,
+    turnSignalFor: (conversationId) => channel.turnSignalFor(conversationId),
+    handleBrowserMessage: (msg) => {
+      update(true)
+      channel.handleBrowserMessage(msg)
+    },
+    handleRejectedMessage: (rejection) => {
+      update(true)
+      channel.handleRejectedMessage(rejection)
+    },
+    onBrowserAttached: (sameConsole) => {
+      stopWaiting()
+      if (!(sameConsole && reported === true)) {
+        timer = setTimeout(() => update(false), CONSOLE_AGENT_CHAT_WAIT_MS)
+      }
+      channel.onBrowserAttached(sameConsole)
+    },
+    onBrowserDetached: () => {
+      stopWaiting()
+      channel.onBrowserDetached()
+    },
+  }
+}
+
+export const runConnect = async (
+  options: ResolvedConnectOptions,
+  logger: Logger,
+  // Runs once the agent's program is found, before it starts.
+  onAgentResolved: () => Promise<void> = async () => {},
+): Promise<void> => {
+  const { log } = logger
+
+  const resolveLaunch = async () => {
+    try {
+      const launch = await resolveAgentLaunch(options.agent, {
+        workspace: options.workspace,
+        log,
+        notify: (line) => printLines([line]),
+      })
+      if (options.agent.kind === "preset" && launch.id === "gemini") {
+        // Gemini's /permissions trust command needs an existing directory.
+        await mkdir(options.workspace, { recursive: true })
+        if (!(await confirmGeminiWorkspaceTrust(options.workspace, launch.env)))
+          throw new ConnectionCancelled()
+      }
+      return launch
+    } catch (err) {
+      if (err instanceof ConnectionCancelled || err instanceof AgentNotRunnable)
+        throw err
+      const reason = err instanceof Error ? err.message : String(err)
+      const logFile = logger.getFilePath()
+      throw new Error(logFile ? `${reason}\nDetails: ${logFile}` : reason, {
+        cause: err,
+      })
+    }
+  }
+  const gemini =
+    options.agent.kind === "preset" && options.agent.id === "gemini"
+      ? await resolveLaunch()
+      : null
+
+  const browserToken = generateToken()
+  let port = 0
+
+  const session = new BridgeSession({
+    token: browserToken,
+    getPort: () => port,
+    consoleOrigin: `${options.consoleUrl}/`,
+    getDeadlineMs: toolDeadlineMs,
+    log,
+    notPairedRecovery: AGENT_MODE_NOT_PAIRED_RECOVERY,
+  })
+
+  // The port comes first, so a taken one fails before the agent is installed
+  // or started. No console can pair yet: the token is printed only below,
+  // once the agent is attached.
+  const ws = await bindWithRetry({
+    port: options.pinnedPort?.port ?? (await findFreePort()),
+    isPinned: options.pinnedPort !== null,
+    ...(options.pinnedPort && { pinnedBy: options.pinnedPort.by }),
+    attemptListen: (p) =>
+      startWsServer({
+        port: p,
+        token: browserToken,
+        session,
+        log,
+      }),
+    findFreePort,
+    log,
+  })
+  port = ws.port
+
+  const logFile = logger.getFilePath()
+  const launch =
+    gemini ??
+    (await resolveLaunch().catch(async (err: unknown) => {
+      await ws.stop()
+      throw err
+    }))
+  await onAgentResolved()
+  if (!gemini) await mkdir(options.workspace, { recursive: true })
+
+  const store = new AgentSessionStore(
+    sessionStorePath(),
+    launch,
+    options.workspace,
+    log,
+  )
+
+  const mcpToken = generateToken()
+  const authorization = mcpAuthorizationFor(launch, mcpToken)
+  let chat: AgentChat | null = null
+  const mcpHttp = await startQuestdbMcpHttpServer({
+    session,
+    token: mcpToken,
+    routeOf: (route) => chat?.routeOf(route) ?? null,
+    log,
+  })
+
+  chat = new AgentChat({
+    info: { id: launch.id, label: launch.label, cwd: options.workspace },
+    launch,
+    questdbMcpServerFor: (route) => ({
+      type: "http",
+      name: QUESTDB_MCP_SERVER_NAME,
+      url: mcpHttp.urlFor(route),
+      headers: [{ name: "Authorization", value: authorization }],
+    }),
+    store,
+    send: (msg) => session.sendToBrowser(msg),
+    log,
+  })
+  const label = launch.label
+  session.attachAgentChannel(
+    watchConsoleAgentChat(chat, (supported) =>
+      printLines(
+        supported
+          ? [`Connected: ${label} works in the Web Console's AI Assistant.`]
+          : [
+              `This Web Console does not support agent chat, so ${label} cannot work in its AI Assistant.`,
+              "Update QuestDB to a version whose Web Console supports agent chat, then open the link again.",
+            ],
+      ),
+    ),
+  )
+  chat.start()
+
+  const deepLink = session.buildDeepLink()
+  printLines([
+    "",
+    `Let ${launch.label} work in the QuestDB Web Console's AI Assistant`,
+    `  Workspace: ${options.workspace}`,
+    `  Console:   ${options.consoleUrl}`,
+    `  Version:   ${BRIDGE_PACKAGE} v${MCP_BRIDGE_VERSION}`,
+    `  Log file:  ${logFile ?? "(stderr only)"}`,
+    "",
+    options.openBrowser
+      ? "A Web Console tab should open. If it does not, open this link:"
+      : `Open this link to connect ${launch.label} to the Web Console:`,
+    `  ${deepLink}`,
+    "",
+    "Accept the connection there. This terminal tells you once it works in the AI Assistant.",
+    "Keep this terminal open while it works. Press Ctrl+C to stop.",
+    "",
+  ])
+  if (options.openBrowser) await openInBrowser(deepLink, log)
+
+  const activeChat = chat
+  const { shutdown } = createShutdownController({
+    stopMcp: async () => {
+      await activeChat.stop()
+      await mcpHttp.stop()
+    },
+    settleWs: () => Promise.resolve(),
+    getStopWs: () => ws.stop,
+    exit: (code) => process.exit(code),
+    log,
+    stepBudgetMs: 2_000,
+    hardBudgetMs: 5_000,
+  })
+  process.on("SIGINT", () => void shutdown("received SIGINT"))
+  process.on("SIGTERM", () => void shutdown("received SIGTERM"))
+  // Without this the terminal closing would kill the bridge without stopping
+  // the agent, which runs in its own process group.
+  process.on(
+    "SIGHUP",
+    () => void shutdown("received SIGHUP: the terminal was closed"),
+  )
+}

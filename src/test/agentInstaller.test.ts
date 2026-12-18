@@ -1,0 +1,287 @@
+import { spawnSync } from "node:child_process"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { delimiter, dirname, join } from "node:path"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import {
+  agentInstallOf,
+  ensureAgentInstalled,
+  NPM_MISSING,
+  npmFailureReason,
+} from "../agent/agentInstaller.js"
+import {
+  AGENT_PRESETS,
+  ALL_AGENT_IDS,
+  resolveAgentLaunch,
+} from "../agent/agentPresets.js"
+
+const folders: string[] = []
+
+afterEach(() => {
+  vi.unstubAllEnvs()
+  for (const folder of folders.splice(0)) {
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+const tempFolder = (): string => {
+  const folder = mkdtempSync(join(tmpdir(), "agent-installer-"))
+  folders.push(folder)
+  return folder
+}
+
+// The MCP server's home in a temporary folder, with only `npm` from `bin` on
+// the PATH, beside the system's own tools.
+const isolate = (bin: string): void => {
+  vi.stubEnv("HOME", tempFolder())
+  vi.stubEnv("QUESTDB_MCP_SERVER_HOME", tempFolder())
+  vi.stubEnv("PATH", [bin, "/bin", "/usr/bin"].join(delimiter))
+}
+
+// An `npm` that runs `script` in the folder it installs into, and records
+// each run in the returned file.
+const fakeNpm = (script: string): { calls: () => string[] } => {
+  const bin = tempFolder()
+  const callsFile = join(bin, "calls")
+  writeFileSync(
+    join(bin, "npm"),
+    `#!/bin/sh\necho "$*" >> "${callsFile}"\n${script}\n`,
+  )
+  chmodSync(join(bin, "npm"), 0o755)
+  writeFileSync(join(bin, "claude"), "", { mode: 0o755 })
+  isolate(bin)
+  return {
+    calls: () =>
+      existsSync(callsFile)
+        ? readFileSync(callsFile, "utf8").trim().split("\n")
+        : [],
+  }
+}
+
+const CLAUDE_PACKAGE = "node_modules/@agentclientprotocol/claude-agent-acp"
+
+const INSTALLS_CLAUDE = [
+  `mkdir -p ${CLAUDE_PACKAGE}/dist`,
+  `printf '{"bin":{"claude-agent-acp":"dist/index.js"}}' > ${CLAUDE_PACKAGE}/package.json`,
+  `printf '' > ${CLAUDE_PACKAGE}/dist/index.js`,
+].join("\n")
+
+const resolveClaude = (notify = vi.fn()) =>
+  resolveAgentLaunch(
+    { kind: "preset", id: "claude" },
+    { log: () => undefined, notify },
+  )
+
+describe("npmFailureReason", () => {
+  it("keeps npm's own reason, without its codes and log notice", () => {
+    // Given
+    const output = [
+      "npm error code ENOTFOUND",
+      "npm error syscall getaddrinfo",
+      "npm error errno ENOTFOUND",
+      "npm error network request to https://registry.npmjs.org/x failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org",
+      "npm error network This is a problem related to network connectivity.",
+      "npm error A complete log of this run can be found in: /tmp/npm.log",
+    ].join("\n")
+
+    // When
+    const reason = npmFailureReason(output)
+
+    // Then
+    expect(reason).toBe(
+      "network request to https://registry.npmjs.org/x failed, reason: getaddrinfo ENOTFOUND registry.npmjs.org network This is a problem related to network connectivity.",
+    )
+  })
+
+  it("falls back to the last line of output", () => {
+    expect(npmFailureReason("something\nwent wrong\n")).toBe("went wrong")
+  })
+})
+
+it.each(
+  ALL_AGENT_IDS.flatMap((id) => {
+    const preset = AGENT_PRESETS[id]
+    if (!("adapterEnv" in preset) || id === "pi") return []
+    return [{ id, ...preset }]
+  }),
+)("diagnoses a stale $adapterEnv", async ({ id, label, adapterEnv }) => {
+  // Given a CLI that moved after its path was set
+  const bin = tempFolder()
+  isolate(bin)
+  vi.stubEnv(adapterEnv, join(bin, "missing"))
+
+  // When
+  const resolving = resolveAgentLaunch(
+    { kind: "preset", id },
+    { log: vi.fn(), notify: vi.fn() },
+  )
+
+  // Then
+  await expect(resolving).rejects.toThrow(
+    `${adapterEnv} does not point to a runnable ${label} CLI. Set it to the absolute path of the executable or unset it to use PATH, then run connect again.`,
+  )
+})
+
+describe.skipIf(process.platform === "win32")("agent installs", () => {
+  it("says that npm is missing, and where to get it", async () => {
+    // Given a PATH without npm
+    isolate(tempFolder())
+
+    // When
+    const installing = ensureAgentInstalled(
+      "claude",
+      agentInstallOf("claude"),
+      () => undefined,
+    )
+
+    // Then
+    await expect(installing).rejects.toThrow(NPM_MISSING)
+  })
+
+  it("says why npm could not install the agent", async () => {
+    // Given an npm that cannot reach the registry
+    fakeNpm(
+      [
+        `echo "npm error code E404" >&2`,
+        `echo "npm error 404 Not Found - GET https://registry.npmjs.org/x - Not found" >&2`,
+        "exit 1",
+      ].join("\n"),
+    )
+
+    // When
+    const installing = ensureAgentInstalled(
+      "claude",
+      agentInstallOf("claude"),
+      () => undefined,
+    )
+
+    // Then
+    await expect(installing).rejects.toThrow(
+      "npm could not install the ACP adapter: 404 Not Found - GET https://registry.npmjs.org/x - Not found",
+    )
+  })
+
+  it("installs an agent once, and tells the user while it does", async () => {
+    // Given
+    const npm = fakeNpm(INSTALLS_CLAUDE)
+    const firstNotify = vi.fn()
+    const secondNotify = vi.fn()
+
+    // When the agent is started twice
+    const first = await resolveClaude(firstNotify)
+    const second = await resolveClaude(secondNotify)
+
+    // Then
+    expect(npm.calls()).toHaveLength(1)
+    expect(firstNotify).toHaveBeenCalledWith(
+      `Installing the Claude Code ACP adapter (@agentclientprotocol/claude-agent-acp@${agentInstallOf("claude").version}).`,
+    )
+    expect(secondNotify).not.toHaveBeenCalled()
+    expect(first.env.CLAUDE_CODE_EXECUTABLE).toEqual(
+      join(process.env.PATH!.split(delimiter)[0], "claude"),
+    )
+    expect(second).toEqual(first)
+  })
+
+  it("removes the staging folder an interrupted install left, and keeps one still installing", async () => {
+    // Given the staging folders of an MCP server that was stopped while it
+    // installed, and of one that is still installing
+    fakeNpm(INSTALLS_CLAUDE)
+    const agents = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+    const version = agentInstallOf("claude").version
+    const stoppedPid = spawnSync(process.execPath, ["-e", ""]).pid
+    const abandoned = join(
+      agents,
+      `claude-${version}.staging-${stoppedPid}-1`,
+      "package.json",
+    )
+    const installing = join(
+      agents,
+      `claude-${version}.staging-${process.pid}-1`,
+      "package.json",
+    )
+    for (const file of [abandoned, installing]) {
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, "{}")
+    }
+
+    // When connect starts the agent
+    await resolveClaude()
+
+    // Then
+    expect(existsSync(dirname(abandoned))).toBe(false)
+    expect(existsSync(installing)).toBe(true)
+  })
+
+  it("removes the agent's other versions after installing, except those a running connect uses", async () => {
+    // Given the agent's old versions, one used by a running connect and one
+    // by a connect that stopped, another agent's install, and saved state
+    fakeNpm(INSTALLS_CLAUDE)
+    const home = process.env.QUESTDB_MCP_SERVER_HOME!
+    const agents = join(home, "agents")
+    const stoppedPid = spawnSync(process.execPath, ["-e", ""]).pid
+    const unused = join(agents, "claude-0.1.0", ".installed")
+    const stopped = join(agents, "claude-0.2.0", `.in-use-${stoppedPid}`)
+    const running = join(agents, "claude-0.3.0", `.in-use-${process.pid}`)
+    const otherAgent = join(agents, "codex-0.1.0", ".installed")
+    const saved = ["sessions.json", "last-agent", "workspace/notes.md"].map(
+      (path) => join(home, path),
+    )
+    for (const file of [unused, stopped, running, otherAgent, ...saved]) {
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, "")
+    }
+
+    // When connect installs the pinned version
+    const launch = await resolveClaude()
+
+    // Then
+    expect(existsSync(dirname(unused))).toBe(false)
+    expect(existsSync(dirname(stopped))).toBe(false)
+    expect(existsSync(running)).toBe(true)
+    expect(existsSync(launch.args[0])).toBe(true)
+    for (const file of [otherAgent, ...saved])
+      expect(existsSync(file)).toBe(true)
+  })
+
+  it("installs an agent again when its files are missing", async () => {
+    // Given an install whose entry script was deleted
+    const npm = fakeNpm(INSTALLS_CLAUDE)
+    const installed = await resolveClaude()
+    const entry = installed.args[0]
+    rmSync(entry)
+    const notify = vi.fn()
+
+    // When
+    const resolved = await resolveClaude(notify)
+
+    // Then
+    expect(notify).toHaveBeenCalledWith(
+      "Reinstalling the Claude Code ACP adapter because its executable is missing.",
+    )
+    expect(npm.calls()).toHaveLength(2)
+    expect(resolved.args[0]).toBe(entry)
+    expect(existsSync(entry)).toBe(true)
+  })
+
+  it("fails clearly when a fresh install still lacks the agent's program", async () => {
+    // Given an npm that installs nothing
+    fakeNpm("mkdir -p node_modules")
+
+    // When
+    const resolving = resolveClaude()
+
+    // Then
+    await expect(resolving).rejects.toThrow(
+      "The Claude Code ACP adapter is missing its executable after installation.",
+    )
+  })
+})

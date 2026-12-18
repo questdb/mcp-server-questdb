@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from "vitest"
 import { dispatchToolCall } from "../mcpServer.js"
-import { scopedToolContent, withoutQueryRows } from "../toolResults.js"
-import type { ToolResultPayload } from "../types.js"
+import {
+  safePairingCredentialsSummary,
+  scopedToolContent,
+  withoutQueryRows,
+} from "../toolResults.js"
+import type { Log, ToolResultPayload } from "../types.js"
 
 const okText = (text: string): ToolResultPayload => ({
   content: [{ type: "text", text }],
@@ -13,6 +17,46 @@ const pairingThatReturns = (
 ) => ({
   handleConnectWebConsole: () => Promise.resolve(credentials),
   handleWaitForPairing: () => Promise.resolve(waitResult),
+})
+
+describe("safePairingCredentialsSummary — token/credential redaction", () => {
+  it("keeps paired/consoleOrigin/permissions but drops token, wsUrl and deepLink", () => {
+    const token = "SUPER_SECRET_TOKEN_abc123"
+    const wsUrl = "ws://127.0.0.1:57123"
+    const content = [
+      {
+        type: "text" as const,
+        text: JSON.stringify({
+          paired: false,
+          deepLink: `http://127.0.0.1:9000/?mcp-token=${token}`,
+          wsUrl,
+          token,
+          consoleOrigin: "http://127.0.0.1:9000",
+          permissions: { grantSchemaAccess: true, read: true, write: true },
+          nextStep: "wait_for_pairing",
+        }),
+      },
+    ]
+
+    const summary = safePairingCredentialsSummary(content)
+
+    expect(summary).not.toBeNull()
+    // The whole point: secrets must never appear in the loggable summary.
+    expect(summary).not.toContain(token)
+    expect(summary).not.toContain(wsUrl)
+    expect(summary).not.toContain("deepLink")
+    const parsed = JSON.parse(summary as string) as Record<string, unknown>
+    expect(parsed).toHaveProperty("paired", false)
+    expect(parsed).toHaveProperty("consoleOrigin", "http://127.0.0.1:9000")
+    expect(parsed).toHaveProperty("permissions")
+  })
+
+  it("returns null for non-JSON or empty content so the caller logs nothing", () => {
+    expect(
+      safePairingCredentialsSummary([{ type: "text", text: "not json" }]),
+    ).toBeNull()
+    expect(safePairingCredentialsSummary([])).toBeNull()
+  })
 })
 
 describe("dispatchToolCall — request handler", () => {
@@ -103,6 +147,78 @@ describe("dispatchToolCall — request handler", () => {
     expect(creds.content[0].text).toBe("CREDS")
     expect(wait.content[0].text).toBe("WAIT")
     expect(session.callBrowserTool).not.toHaveBeenCalled()
+  })
+
+  it("redacts realistic pairing credentials from the DEBUG log but logs functional content verbatim", async () => {
+    // Given a log spy and a real-shaped credentials payload with secrets in
+    // multiple fields, including the pre-rendered message shown to the user.
+    const lines: string[] = []
+    const log: Log = (_level, ...args) => {
+      lines.push(args.join(" "))
+    }
+    const token = "SUPER_SECRET_TOKEN_xyz"
+    const wsUrl = "ws://127.0.0.1:57123"
+    const deepLink = `http://127.0.0.1:9000/?mcp-pair=1&mcp-token=${token}`
+    const userMessage =
+      `To connect to the QuestDB Web Console:\n\n` +
+      `  Option 1 — open this link and accept the connection: ${deepLink}\n\n` +
+      `  Option 2 — enter these manually:\n` +
+      `    Address: ${wsUrl}\n` +
+      `    Key:     ${token}\n`
+    const credentials = okText(
+      JSON.stringify({
+        paired: false,
+        deepLink,
+        wsUrl,
+        token,
+        browserOpened:
+          "Browser automatically opened with the pairing deep link — the user may already see the pairing dialog.",
+        consoleOrigin: "http://127.0.0.1:9000",
+        permissions: { grantSchemaAccess: true, read: true, write: false },
+        nextStep: "wait_for_pairing",
+        userMessage,
+        assistantNextActions: [
+          "Write a message to the user containing the `userMessage` text above.",
+          "Then, in the SAME turn, call wait_for_pairing.",
+        ],
+      }),
+    )
+
+    // When get_pairing_credentials is dispatched (with debug logging)
+    await dispatchToolCall(
+      {
+        session: { callBrowserTool: () => Promise.resolve(okText("x")) },
+        pairing: pairingThatReturns(credentials),
+        debugEnabled: true,
+        log,
+      },
+      "get_pairing_credentials",
+      {},
+    )
+
+    const pairingLog = lines.join("\n")
+    expect(pairingLog).not.toContain(token)
+    expect(pairingLog).not.toContain(wsUrl)
+    expect(pairingLog).not.toContain(deepLink)
+    expect(pairingLog).not.toContain(userMessage)
+    expect(pairingLog).not.toContain("assistantNextActions")
+    expect(pairingLog).toContain("browserOpened")
+
+    // And a functional tool's content is logged verbatim
+    lines.length = 0
+    await dispatchToolCall(
+      {
+        session: {
+          callBrowserTool: () => Promise.resolve(okText("VISIBLE_CONTENT")),
+        },
+        pairing: pairingThatReturns(credentials),
+        debugEnabled: true,
+        log,
+      },
+      "list_cells",
+      {},
+    )
+    expect(lines.some((l) => l.includes("VISIBLE_CONTENT"))).toBe(true)
   })
 
   it.each([false, true])(

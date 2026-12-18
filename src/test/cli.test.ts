@@ -1,5 +1,27 @@
-import { describe, expect, it } from "vitest"
+import {
+  appendFileSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { describe, expect, it, vi } from "vitest"
+import {
+  AGENT_PRESETS,
+  agentFlag,
+  ALL_AGENT_IDS,
+} from "../agent/agentPresets.js"
 import { parseCli, parsePort } from "../cli.js"
+
+vi.mock("node:fs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:fs")>()),
+  mkdirSync: vi.fn(),
+  appendFileSync: vi.fn(),
+  readdirSync: vi.fn(() => []),
+  writeSync: vi.fn(),
+}))
 
 const HELP = () => "HELP TEXT BODY"
 
@@ -7,6 +29,23 @@ describe("parseCli", () => {
   it("starts on no command and on the explicit `start`", () => {
     expect(parseCli([], "1.2.3", HELP)).toEqual({ kind: "start" })
     expect(parseCli(["start"], "1.2.3", HELP)).toEqual({ kind: "start" })
+  })
+
+  it("passes everything after `connect` on to it, and knows no `serve`", () => {
+    expect(
+      parseCli(
+        ["connect", "https://a.example", "--agent", "codex"],
+        "1.2.3",
+        HELP,
+      ),
+    ).toEqual({
+      kind: "connect",
+      args: ["https://a.example", "--agent", "codex"],
+    })
+    expect(parseCli(["serve"], "1.2.3", HELP)).toMatchObject({
+      kind: "exit",
+      code: 2,
+    })
   })
 
   it("prints the version and exits 0 for --version and -v", () => {
@@ -57,6 +96,81 @@ describe("parseCli", () => {
   })
 })
 
+it.each([
+  { arg: "--help", code: 0, fd: process.stdout.fd },
+  { arg: "--unknown", code: 2, fd: process.stderr.fd },
+])("connect $arg prints usage without logging", async ({ arg, code, fd }) => {
+  // Given
+  vi.resetModules()
+  vi.clearAllMocks()
+  const argv = process.argv
+  process.argv = [...argv.slice(0, 2), "connect", arg]
+  const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
+    throw new Error(`exit ${status}`)
+  })
+  try {
+    // When
+    await expect(import("../index.js")).rejects.toThrow(`exit ${code}`)
+
+    // Then
+    expect(writeSync).toHaveBeenCalledWith(
+      fd,
+      expect.stringContaining("connect [console-url] [options]"),
+    )
+    expect(appendFileSync).not.toHaveBeenCalled()
+    expect(readdirSync).not.toHaveBeenCalled()
+  } finally {
+    exit.mockRestore()
+    process.argv = argv
+  }
+})
+
+it.each(ALL_AGENT_IDS)(
+  "connect --agent %s without its CLI says how to install it and exits 1",
+  async (id) => {
+    // Given no agent CLI on PATH or in the home folder
+    vi.resetModules()
+    vi.clearAllMocks()
+    const home = mkdtempSync(join(tmpdir(), "connect-home-"))
+    vi.stubEnv("HOME", home)
+    vi.stubEnv("USERPROFILE", home)
+    vi.stubEnv("PATH", "")
+    vi.stubEnv("APPDATA", "")
+    vi.stubEnv("MCP_BRIDGE_PORT", "")
+    for (const name of ["CLAUDE_CODE_EXECUTABLE", "CODEX_PATH"])
+      vi.stubEnv(name, "")
+    const argv = process.argv
+    process.argv = [
+      ...argv.slice(0, 2),
+      "connect",
+      "--agent",
+      agentFlag(id),
+      "--no-open",
+    ]
+    const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
+      throw new Error(`exit ${status}`)
+    })
+    try {
+      // When
+      await expect(import("../index.js")).rejects.toThrow("exit 1")
+
+      // Then the advice is the only output, not a FATAL line or a log file
+      const { label, cli } = AGENT_PRESETS[id]
+      expect(vi.mocked(writeSync).mock.calls).toEqual([
+        [
+          process.stderr.fd,
+          `Could not find ${label} (${cli}). Make sure its CLI is installed and available on PATH, then run connect again.\n`,
+        ],
+      ])
+    } finally {
+      exit.mockRestore()
+      process.argv = argv
+      vi.unstubAllEnvs()
+      rmSync(home, { recursive: true, force: true })
+    }
+  },
+)
+
 describe("parsePort", () => {
   it("auto-allocates when unset or empty", () => {
     expect(parsePort(undefined)).toEqual({ auto: true })
@@ -78,5 +192,17 @@ describe("parsePort", () => {
   it("errors on out-of-range ports", () => {
     expect("error" in parsePort("0")).toBe(true)
     expect("error" in parsePort("70000")).toBe(true)
+  })
+
+  it("names the setting the value came from", () => {
+    expect(parsePort("abc")).toEqual({
+      error: "MCP_BRIDGE_PORT=abc must be an integer",
+    })
+    expect(parsePort("abc", "--port")).toEqual({
+      error: "--port abc must be an integer",
+    })
+    expect(parsePort("70000", "--port")).toEqual({
+      error: "--port 70000 is out of range",
+    })
   })
 })

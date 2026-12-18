@@ -12,33 +12,12 @@ import { createWsListener } from "./wsListener.js"
 import { createShutdownController } from "./shutdown.js"
 import { parseCli, parsePort } from "./cli.js"
 import { Logger } from "./logger.js"
-import { readFileSync, writeSync } from "node:fs"
-import { fileURLToPath } from "node:url"
-
-const PER_TOOL_TIMEOUT_MS: Record<string, number> = {
-  run_cell: 300_000,
-  run_query: 300_000,
-  apply_notebook_state: 300_000,
-  create_notebook: 15_000,
-  add_cell: 15_000,
-  update_cell: 15_000,
-  delete_cell: 15_000,
-  duplicate_cell: 15_000,
-  move_cell_up: 15_000,
-  move_cell_down: 15_000,
-  set_layout_mode: 15_000,
-  set_cell_layout: 15_000,
-  set_cell_mode: 15_000,
-  set_cell_chart_config: 15_000,
-  set_cell_autorefresh: 15_000,
-  set_cell_view_maximized: 15_000,
-  set_cell_maximized: 15_000,
-  list_cells: 15_000,
-  get_cell: 15_000,
-  get_notebook_state: 15_000,
-  get_workspace_state: 15_000,
-  get_recent_user_actions: 15_000,
-}
+import { writeSync } from "node:fs"
+import { toolDeadlineMs } from "./toolDeadlines.js"
+import {
+  connectUsage,
+  parseConnectOptions,
+} from "./agent/connectOptions.js"
 
 // How the user invokes us, rendered per distribution channel: the npm install
 // goes through npx; the standalone bundle is a file run with node.
@@ -47,14 +26,21 @@ const LAUNCH =
     ? `node ${commandArg(selfPath())}`
     : `npx ${BRIDGE_PACKAGE}`
 
-const USAGE = `${BRIDGE_PACKAGE} — connect coding agents to a running QuestDB Web Console.
+const USAGE = `Connect your coding agent to the QuestDB Web Console.
 
-Usage:
-  ${LAUNCH} [start]    Start the MCP server (default when no command is given)
-  ${LAUNCH} setup      Configure the MCP server for your coding agents (interactive)
-  ${LAUNCH} upgrade    Re-pin existing coding-agent configs to this version
-  ${LAUNCH} --version  Print the version and exit
-  ${LAUNCH} --help     Print this help and exit
+${connectUsage(LAUNCH)}
+Or let your coding agent work from your terminal:
+  ${LAUNCH} setup
+      Set up your coding agents, then ask them to connect to the
+      QuestDB Web Console
+  ${LAUNCH} upgrade
+      Update the version your coding agents use
+
+Other:
+  ${LAUNCH} --version, -v
+      Print the version and exit
+  ${LAUNCH} --help, -h
+      Print this help and exit
 `
 
 // Synchronous, best-effort writes to a standard fd.
@@ -66,18 +52,7 @@ const writeFd = (fd: number, text: string): void => {
   }
 }
 
-const helpText = (): string => {
-  // A standalone bundle is a lone file — whatever README.md happens to sit
-  // near it is not ours to print.
-  if (DISTRIBUTION_CHANNEL === "standalone") return USAGE
-  try {
-    const readmePath = fileURLToPath(new URL("../README.md", import.meta.url))
-    return readFileSync(readmePath, "utf8")
-  } catch {
-    // README not readable (missing in the install, permissions, sandbox).
-    return USAGE
-  }
-}
+const helpText = (): string => USAGE
 
 // Parse argv before any logger/server side effects so --version and --help
 // stay pure (no log file, no port allocation) and exit immediately.
@@ -105,10 +80,65 @@ if (cli.kind === "upgrade") {
   process.exit(code)
 }
 
-const logger = new Logger()
-const { log, fatal } = logger
+if (cli.kind === "connect") {
+  const parsed = parseConnectOptions(cli.args, process.env, process.cwd())
+  if (parsed.kind === "help") {
+    writeFd(process.stdout.fd, connectUsage(LAUNCH))
+    process.exit(0)
+  }
+  if (parsed.kind === "error") {
+    writeFd(process.stderr.fd, `${parsed.error}\n\n${connectUsage(LAUNCH)}`)
+    process.exit(2)
+  }
+  const options = parsed.options
+  const chooser = await import("./agent/chooseAgent.js")
+  // Connect ends here when it stops for a reason the user expects or can
+  // fix: plain text, without a FATAL line or the log file.
+  const exitExpected: (message: string, code: number) => never = (
+    message,
+    code,
+  ) => {
+    writeFd(process.stderr.fd, `${message}\n`)
+    process.exit(code)
+  }
+  // Every question connect asks in the terminal ends here when cancelled.
+  const exitCancelled: () => never = () =>
+    exitExpected("Connection cancelled.", 130)
+  if (options.agent === null) {
+    // Asking needs a terminal; a script names the agent instead.
+    if (!process.stdin.isTTY || !process.stdout.isTTY) {
+      exitExpected(chooser.NO_TTY_AGENT_ERROR, 2)
+    }
+    try {
+      options.agent = { kind: "preset", id: await chooser.askForAgent() }
+    } catch {
+      // Ctrl+C at the question.
+      exitCancelled()
+    }
+  }
+  const { runConnect, ConnectionCancelled, AgentNotRunnable } =
+    await import("./agent/connect.js")
+  const agent = options.agent
+  // Remember a choice that works: an agent that cannot be found or
+  // installed is not preselected next time.
+  const remember = async () => {
+    if (agent.kind === "preset") await chooser.writeLastAgent(agent.id)
+  }
+  // The terminal shows connect's own messages; INFO stays in the log file.
+  const logger = new Logger({ stderrLevel: "WARN" })
+  await runConnect({ ...options, agent }, logger, remember).catch(
+    (err: unknown) => {
+      if (err instanceof ConnectionCancelled) exitCancelled()
+      if (err instanceof AgentNotRunnable) exitExpected(err.message, 1)
+      logger.fatal(
+        `connect failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+    },
+  )
+}
 
-const main = async () => {
+const main = async (logger: Logger) => {
+  const { log, fatal } = logger
   const portChoice = parsePort(process.env.MCP_BRIDGE_PORT)
   if ("error" in portChoice) {
     fatal(portChoice.error, 2)
@@ -124,7 +154,7 @@ const main = async () => {
     token,
     getPort: () => port,
     consoleOrigin,
-    getDeadlineMs: (toolName) => PER_TOOL_TIMEOUT_MS[toolName] ?? 15_000,
+    getDeadlineMs: toolDeadlineMs,
     log,
   })
 
@@ -180,14 +210,25 @@ const main = async () => {
   })
   fatalShutdown = (kind, err) => void requestFatal(kind, err)
 
-  process.on("SIGINT", () => void shutdown())
-  process.on("SIGTERM", () => void shutdown())
-  process.stdin.on("end", () => void shutdown())
-  process.stdin.on("close", () => void shutdown())
+  process.on("SIGINT", () => void shutdown("received SIGINT"))
+  process.on("SIGTERM", () => void shutdown("received SIGTERM"))
+  process.on(
+    "SIGHUP",
+    () => void shutdown("received SIGHUP: the terminal was closed"),
+  )
+  process.stdin.on(
+    "end",
+    () => void shutdown("stdin ended: the MCP client closed the connection"),
+  )
+  process.stdin.on("close", () => void shutdown("stdin closed"))
 }
 
-main().catch((err: unknown) => {
-  if (err instanceof InvalidConsoleOriginError) fatal(`CONSOLE_ORIGIN: ${err.message}`, 2)
-  const text = err instanceof Error ? (err.stack ?? err.message) : String(err)
-  fatal(`startup error: ${text}`, 1)
-})
+if (cli.kind === "start") {
+  const logger = new Logger()
+  main(logger).catch((err: unknown) => {
+    if (err instanceof InvalidConsoleOriginError)
+      logger.fatal(`CONSOLE_ORIGIN: ${err.message}`, 2)
+    const text = err instanceof Error ? (err.stack ?? err.message) : String(err)
+    logger.fatal(`startup error: ${text}`, 1)
+  })
+}

@@ -42,7 +42,7 @@ export const withoutQueryRows = (item: ToolContent): ToolContent => {
   return item
 }
 
-const safePairingCredentialsSummary = (
+export const safePairingCredentialsSummary = (
   content: ToolContent[],
 ): string | null => {
   const first = content[0]
