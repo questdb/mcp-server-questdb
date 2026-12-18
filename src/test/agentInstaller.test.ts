@@ -15,7 +15,11 @@ import {
   NPM_MISSING,
   npmFailureReason,
 } from "../agent/agentInstaller.js"
-import { resolveAgentLaunch } from "../agent/agentPresets.js"
+import {
+  AGENT_PRESETS,
+  ALL_AGENT_IDS,
+  resolveAgentLaunch,
+} from "../agent/agentPresets.js"
 
 const folders: string[] = []
 
@@ -98,6 +102,30 @@ describe("npmFailureReason", () => {
   it("falls back to the last line of output", () => {
     expect(npmFailureReason("something\nwent wrong\n")).toBe("went wrong")
   })
+})
+
+it.each(
+  ALL_AGENT_IDS.flatMap((id) => {
+    const preset = AGENT_PRESETS[id]
+    if (!("adapterEnv" in preset) || id === "pi") return []
+    return [{ id, ...preset }]
+  }),
+)("diagnoses a stale $adapterEnv", async ({ id, label, adapterEnv }) => {
+  // Given a CLI that moved after its path was set
+  const bin = tempFolder()
+  isolate(bin)
+  vi.stubEnv(adapterEnv, join(bin, "missing"))
+
+  // When
+  const resolving = resolveAgentLaunch(
+    { kind: "preset", id },
+    { log: vi.fn(), notify: vi.fn() },
+  )
+
+  // Then
+  await expect(resolving).rejects.toThrow(
+    `${adapterEnv} does not point to a runnable ${label} CLI. Set it to the absolute path of the executable or unset it to use PATH, then run connect again.`,
+  )
 })
 
 describe.skipIf(process.platform === "win32")("agent installs", () => {

@@ -143,6 +143,13 @@ export const customAgentLaunch = (
   return { id: "custom", label, command, args, env: {} }
 }
 
+const cliOverride = ({ adapterEnv }: AgentPreset, env: NodeJS.ProcessEnv) => {
+  // Pi's adapter setting locates the SDK package, not the CLI.
+  if (!adapterEnv || adapterEnv === "PI_ACP_PI_PACKAGE_DIR") return
+  const path = env[adapterEnv]
+  return path ? { name: adapterEnv, path } : undefined
+}
+
 // Both the picker and connect must resolve the same runnable file. A settings
 // folder outlives an uninstall and a freshly installed CLI may have none.
 export const findAgentCli = (
@@ -150,14 +157,10 @@ export const findAgentCli = (
   home = homedir(),
   env = process.env,
 ): string | undefined => {
-  const name = AGENT_PRESETS[id].cli
-  const override =
-    id === "codex"
-      ? env.CODEX_PATH
-      : id === "claude"
-        ? env.CLAUDE_CODE_EXECUTABLE
-        : undefined
-  if (override) return executable(override) ? override : undefined
+  const preset = AGENT_PRESETS[id]
+  const override = cliOverride(preset, env)
+  if (override) return executable(override.path) ? override.path : undefined
+  const name = preset.cli
   const names = isWindows
     ? [name + ".exe", name + ".cmd", name + ".bat"]
     : [name]
@@ -292,10 +295,16 @@ export const resolveAgentLaunch = async (
   }
   const preset: AgentPreset = AGENT_PRESETS[choice.id]
   const cli = findAgentCli(choice.id)
-  if (!cli)
+  if (!cli) {
+    const override = cliOverride(preset, process.env)
+    if (override)
+      throw new Error(
+        `${override.name} does not point to a runnable ${preset.label} CLI. Set it to the absolute path of the executable or unset it to use PATH, then run connect again.`,
+      )
     throw new Error(
       `Could not find ${preset.label} (${preset.cli}). Make sure its CLI is installed and available on PATH, then run connect again.`,
     )
+  }
   if (preset.check) await runCliCheck(cli, preset.check, context.log)
   if (choice.id === "pi") {
     const [major, minor] = process.versions.node.split(".").map(Number)
