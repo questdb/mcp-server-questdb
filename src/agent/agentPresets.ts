@@ -82,6 +82,15 @@ export const AGENT_PRESETS = {
 
 export type AgentPresetId = keyof typeof AGENT_PRESETS
 
+// An agent that connect cannot start for a reason the user can fix. The
+// message says how, so connect prints it as is instead of as a crash.
+export class AgentNotRunnable extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "AgentNotRunnable"
+  }
+}
+
 // Preset ids also identify saved conversations. The CLI can use a shorter name.
 export const agentFlag = (id: AgentPresetId): string =>
   id === "antigravity" ? AGENT_PRESETS.antigravity.cli : id
@@ -236,7 +245,7 @@ const runCliCheck = (command: string, check: CliCheck, log: Log) =>
           return resolve()
         }
         if (check.accepts.test(`${stdout}${stderr}`)) return resolve()
-        reject(new Error(check.otherwise))
+        reject(new AgentNotRunnable(check.otherwise))
       },
     )
   })
@@ -281,7 +290,7 @@ export const resolveAgentLaunch = async (
           .map((dir) => join(dir, command))
     const found = paths.flatMap(customExecutablePaths).find(executable)
     if (!found)
-      throw new Error(
+      throw new AgentNotRunnable(
         `Could not find the custom agent command '${command}'. Check the executable path and run connect again.`,
       )
     return {
@@ -298,10 +307,10 @@ export const resolveAgentLaunch = async (
   if (!cli) {
     const override = cliOverride(preset, process.env)
     if (override)
-      throw new Error(
+      throw new AgentNotRunnable(
         `${override.name} does not point to a runnable ${preset.label} CLI. Set it to the absolute path of the executable or unset it to use PATH, then run connect again.`,
       )
-    throw new Error(
+    throw new AgentNotRunnable(
       `Could not find ${preset.label} (${preset.cli}). Make sure its CLI is installed and available on PATH, then run connect again.`,
     )
   }
@@ -309,7 +318,7 @@ export const resolveAgentLaunch = async (
   if (choice.id === "pi") {
     const [major, minor] = process.versions.node.split(".").map(Number)
     if (major < 22 || (major === 22 && minor < 19))
-      throw new Error(
+      throw new AgentNotRunnable(
         "The Pi ACP adapter requires Node.js 22.19 or later. Update Node.js, then run connect again.",
       )
   }

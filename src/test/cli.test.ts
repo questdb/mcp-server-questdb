@@ -1,5 +1,18 @@
-import { appendFileSync, readdirSync, writeSync } from "node:fs"
+import {
+  appendFileSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
+import {
+  AGENT_PRESETS,
+  agentFlag,
+  ALL_AGENT_IDS,
+} from "../agent/agentPresets.js"
 import { parseCli, parsePort } from "../cli.js"
 
 vi.mock("node:fs", async (importOriginal) => ({
@@ -111,6 +124,52 @@ it.each([
     process.argv = argv
   }
 })
+
+it.each(ALL_AGENT_IDS)(
+  "connect --agent %s without its CLI says how to install it and exits 1",
+  async (id) => {
+    // Given no agent CLI on PATH or in the home folder
+    vi.resetModules()
+    vi.clearAllMocks()
+    const home = mkdtempSync(join(tmpdir(), "connect-home-"))
+    vi.stubEnv("HOME", home)
+    vi.stubEnv("USERPROFILE", home)
+    vi.stubEnv("PATH", "")
+    vi.stubEnv("APPDATA", "")
+    vi.stubEnv("MCP_BRIDGE_PORT", "")
+    for (const name of ["CLAUDE_CODE_EXECUTABLE", "CODEX_PATH"])
+      vi.stubEnv(name, "")
+    const argv = process.argv
+    process.argv = [
+      ...argv.slice(0, 2),
+      "connect",
+      "--agent",
+      agentFlag(id),
+      "--no-open",
+    ]
+    const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
+      throw new Error(`exit ${status}`)
+    })
+    try {
+      // When
+      await expect(import("../index.js")).rejects.toThrow("exit 1")
+
+      // Then the advice is the only output, not a FATAL line or a log file
+      const { label, cli } = AGENT_PRESETS[id]
+      expect(vi.mocked(writeSync).mock.calls).toEqual([
+        [
+          process.stderr.fd,
+          `Could not find ${label} (${cli}). Make sure its CLI is installed and available on PATH, then run connect again.\n`,
+        ],
+      ])
+    } finally {
+      exit.mockRestore()
+      process.argv = argv
+      vi.unstubAllEnvs()
+      rmSync(home, { recursive: true, force: true })
+    }
+  },
+)
 
 describe("parsePort", () => {
   it("auto-allocates when unset or empty", () => {

@@ -92,16 +92,22 @@ if (cli.kind === "connect") {
   }
   const options = parsed.options
   const chooser = await import("./agent/chooseAgent.js")
-  // Every question connect asks in the terminal ends here when cancelled.
-  const exitCancelled: () => never = () => {
-    writeFd(process.stderr.fd, "Connection cancelled.\n")
-    process.exit(130)
+  // Connect ends here when it stops for a reason the user expects or can
+  // fix: plain text, without a FATAL line or the log file.
+  const exitExpected: (message: string, code: number) => never = (
+    message,
+    code,
+  ) => {
+    writeFd(process.stderr.fd, `${message}\n`)
+    process.exit(code)
   }
+  // Every question connect asks in the terminal ends here when cancelled.
+  const exitCancelled: () => never = () =>
+    exitExpected("Connection cancelled.", 130)
   if (options.agent === null) {
     // Asking needs a terminal; a script names the agent instead.
     if (!process.stdin.isTTY || !process.stdout.isTTY) {
-      writeFd(process.stderr.fd, `${chooser.NO_TTY_AGENT_ERROR}\n`)
-      process.exit(2)
+      exitExpected(chooser.NO_TTY_AGENT_ERROR, 2)
     }
     try {
       options.agent = { kind: "preset", id: await chooser.askForAgent() }
@@ -110,7 +116,8 @@ if (cli.kind === "connect") {
       exitCancelled()
     }
   }
-  const { runConnect, ConnectionCancelled } = await import("./agent/connect.js")
+  const { runConnect, ConnectionCancelled, AgentNotRunnable } =
+    await import("./agent/connect.js")
   const agent = options.agent
   // Remember a choice that works: an agent that cannot be found or
   // installed is not preselected next time.
@@ -122,6 +129,7 @@ if (cli.kind === "connect") {
   await runConnect({ ...options, agent }, logger, remember).catch(
     (err: unknown) => {
       if (err instanceof ConnectionCancelled) exitCancelled()
+      if (err instanceof AgentNotRunnable) exitExpected(err.message, 1)
       logger.fatal(
         `connect failed: ${err instanceof Error ? err.message : String(err)}`,
       )

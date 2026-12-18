@@ -12,7 +12,11 @@ import { toolDeadlineMs } from "../toolDeadlines.js"
 import { startWsServer } from "../wsServer.js"
 import { confirmGeminiWorkspaceTrust } from "./geminiWorkspaceTrust.js"
 import { AgentChat } from "./agentChat.js"
-import { resolveAgentLaunch, type AgentLaunch } from "./agentPresets.js"
+import {
+  AgentNotRunnable,
+  resolveAgentLaunch,
+  type AgentLaunch,
+} from "./agentPresets.js"
 import { AgentSessionStore } from "./agentSessionStore.js"
 import { sessionStorePath } from "./bridgeHome.js"
 import {
@@ -21,6 +25,8 @@ import {
   startQuestdbMcpHttpServer,
 } from "./questdbMcpHttpServer.js"
 import type { ResolvedConnectOptions } from "./connectOptions.js"
+
+export { AgentNotRunnable }
 
 // The user cancelled connect at a question in the terminal.
 export class ConnectionCancelled extends Error {
@@ -117,7 +123,8 @@ export const runConnect = async (
       }
       return launch
     } catch (err) {
-      if (err instanceof ConnectionCancelled) throw err
+      if (err instanceof ConnectionCancelled || err instanceof AgentNotRunnable)
+        throw err
       const reason = err instanceof Error ? err.message : String(err)
       const logFile = logger.getFilePath()
       throw new Error(logFile ? `${reason}\nDetails: ${logFile}` : reason, {
