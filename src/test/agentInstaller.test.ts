@@ -221,6 +221,37 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     expect(existsSync(installing)).toBe(true)
   })
 
+  it("removes the agent's other versions after installing, except those a running connect uses", async () => {
+    // Given the agent's old versions, one used by a running connect and one
+    // by a connect that stopped, another agent's install, and saved state
+    fakeNpm(INSTALLS_CLAUDE)
+    const home = process.env.QUESTDB_MCP_SERVER_HOME!
+    const agents = join(home, "agents")
+    const stoppedPid = spawnSync(process.execPath, ["-e", ""]).pid
+    const unused = join(agents, "claude-0.1.0", ".installed")
+    const stopped = join(agents, "claude-0.2.0", `.in-use-${stoppedPid}`)
+    const running = join(agents, "claude-0.3.0", `.in-use-${process.pid}`)
+    const otherAgent = join(agents, "codex-0.1.0", ".installed")
+    const saved = ["sessions.json", "last-agent", "workspace/notes.md"].map(
+      (path) => join(home, path),
+    )
+    for (const file of [unused, stopped, running, otherAgent, ...saved]) {
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, "")
+    }
+
+    // When connect installs the pinned version
+    const launch = await resolveClaude()
+
+    // Then
+    expect(existsSync(dirname(unused))).toBe(false)
+    expect(existsSync(dirname(stopped))).toBe(false)
+    expect(existsSync(running)).toBe(true)
+    expect(existsSync(launch.args[0])).toBe(true)
+    for (const file of [otherAgent, ...saved])
+      expect(existsSync(file)).toBe(true)
+  })
+
   it("installs an agent again when its files are missing", async () => {
     // Given an install whose entry script was deleted
     const npm = fakeNpm(INSTALLS_CLAUDE)

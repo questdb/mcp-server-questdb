@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { promisify } from "node:util"
-import { existsSync } from "node:fs"
+import { existsSync, rmSync } from "node:fs"
 import {
   mkdir,
   readdir,
@@ -234,6 +234,67 @@ const removeAbandonedStaging = async (log: Log): Promise<void> => {
   }
 }
 
+const IN_USE_MARKER = /^\.in-use-(\d+)$/
+const INSTALL_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
+const inUseMarkers = new Set<string>()
+const removeInUseMarkers = () => {
+  for (const marker of inUseMarkers) rmSync(marker, { force: true })
+}
+
+// Each MCP server marks the install it runs its agent from, so another one
+// that prunes old versions keeps it. A marker left by an MCP server that was
+// killed does not count, as its process no longer runs.
+const markInUse = async (root: string, log: Log): Promise<void> => {
+  const marker = join(root, `.in-use-${process.pid}`)
+  try {
+    await writeFile(marker, "")
+  } catch (err) {
+    log("WARN", `could not mark ${root} as in use: ${String(err)}`)
+    return
+  }
+  if (inUseMarkers.size === 0) process.once("exit", removeInUseMarkers)
+  inUseMarkers.add(marker)
+}
+
+// A folder that cannot be read counts as in use, so it is never removed.
+const isInUse = async (folder: string): Promise<boolean> => {
+  try {
+    return (await readdir(folder)).some((name) => {
+      const pid = IN_USE_MARKER.exec(name)?.[1]
+      return pid !== undefined && isProcessRunning(Number(pid))
+    })
+  } catch {
+    return true
+  }
+}
+
+// Removes the agent's installs of other versions, left by earlier pins,
+// unless a running MCP server still uses one.
+const removeOtherVersions = async (
+  id: string,
+  version: string,
+  log: Log,
+): Promise<void> => {
+  const dir = agentInstallsDir()
+  let names: string[]
+  try {
+    names = await readdir(dir)
+  } catch (err) {
+    log("WARN", `could not list old agent installs: ${String(err)}`)
+    return
+  }
+  for (const name of names) {
+    const other = name.startsWith(`${id}-`) ? name.slice(id.length + 1) : ""
+    if (other === version || !INSTALL_VERSION.test(other)) continue
+    if (STAGING_PID.test(name)) continue
+    const folder = join(dir, name)
+    if (await isInUse(folder)) continue
+    await rm(folder, { recursive: true, force: true }).catch((err: unknown) => {
+      log("WARN", `could not remove ${name}: ${String(err)}`)
+    })
+  }
+}
+
 const isAlreadyThere = (err: unknown): boolean => {
   const code = (err as { code?: unknown } | null)?.code
   return code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM"
@@ -243,7 +304,8 @@ const isAlreadyThere = (err: unknown): boolean => {
 // Each MCP server installs into its own staging folder and moves it into
 // place; when another one finished first, its complete install wins and is
 // never touched, since a running agent may be loading modules from it. With
-// `replace`, an install whose files are damaged is installed again.
+// `replace`, an install whose files are damaged is installed again. Once the
+// pinned version is in place, the agent's other versions are removed.
 export const ensureAgentInstalled = async (
   id: string,
   install: AgentInstall,
@@ -278,5 +340,7 @@ export const ensureAgentInstalled = async (
       await rm(staging, { recursive: true, force: true })
     }
   }
+  await markInUse(root, log)
+  await removeOtherVersions(id, install.version, log)
   return root
 }
