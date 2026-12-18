@@ -961,6 +961,24 @@ export class AgentChat implements AgentChannel {
 
   // ---- Permissions and questions ---------------------------------------------
 
+  // The conversation of the running turn an agent's request comes from, or
+  // null once the turn is stopped. Stop closes existing questions, and a later
+  // form or link would wait forever: the console no longer shows questions
+  // from the stopped turn. ACP also requires a client that sent
+  // session/cancel to answer the turn's permission requests as cancelled.
+  private liveConversationOf(
+    sessionId: unknown,
+    generation: number,
+  ): string | null {
+    if (typeof sessionId !== "string") return null
+    const conversationId = this.conversationBySession.get(
+      sessionKey({ generation, sessionId }),
+    )
+    if (!conversationId) return null
+    const signal = this.turnSignalFor(conversationId)
+    return signal && !signal.aborted ? conversationId : null
+  }
+
   // The agent's tools run without asking: an agent's own policy decides what it
   // asks about, and the console approves whatever it asks. QuestDB tools are
   // further limited by the console's read, write and schema permissions.
@@ -968,8 +986,9 @@ export class AgentChat implements AgentChannel {
     request: acp.RequestPermissionRequest,
     generation: number,
   ): Promise<acp.RequestPermissionResponse> {
-    const conversationId = this.conversationBySession.get(
-      sessionKey({ generation, sessionId: request.sessionId }),
+    const conversationId = this.liveConversationOf(
+      request.sessionId,
+      generation,
     )
     const approval = conversationId ? autoApprovalOf(request) : null
     if (!approval) return Promise.resolve(CANCELLED_PERMISSION)
@@ -986,16 +1005,11 @@ export class AgentChat implements AgentChannel {
     request: acp.CreateElicitationRequest,
     generation: number,
   ): Promise<acp.CreateElicitationResponse> {
-    const sessionId = (request as { sessionId?: unknown }).sessionId
-    const conversationId =
-      typeof sessionId === "string"
-        ? this.conversationBySession.get(sessionKey({ generation, sessionId }))
-        : undefined
+    const conversationId = this.liveConversationOf(
+      (request as { sessionId?: unknown }).sessionId,
+      generation,
+    )
     if (!conversationId) return CANCELLED_ELICITATION
-    // Stop closes existing questions. A later form or link would wait forever:
-    // the console no longer shows questions from the stopped turn.
-    const signal = this.turnSignalFor(conversationId)
-    if (!signal || signal.aborted) return CANCELLED_ELICITATION
     if (request.mode === "url" && "url" in request) {
       return this.askToOpenLink(
         conversationId,

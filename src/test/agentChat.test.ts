@@ -725,8 +725,9 @@ describe("AgentChat", () => {
   it.each([
     ["question", 'answer:{"action":"cancel"}'],
     ["link", "link:cancel"],
+    ["please approve", "permission:cancelled"],
   ])(
-    "cancels a %s arriving after Stop without waiting for an answer",
+    "cancels a %s request arriving after Stop without waiting for an answer",
     async (request, reply) => {
       // Given a Stop queued immediately after the prompt goes to the agent
       let stop = true
