@@ -2,7 +2,14 @@ import { execFile, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { promisify } from "node:util"
 import { existsSync } from "node:fs"
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises"
 import { createRequire } from "node:module"
 import { join } from "node:path"
 import type { Log } from "../types.js"
@@ -193,6 +200,40 @@ export const packageBinPath = async (
 export const isAgentInstalled = (id: string, install: AgentInstall): boolean =>
   existsSync(join(installRoot(id, install), INSTALLED_MARKER))
 
+const STAGING_PID = /\.staging-(\d+)-\d+$/
+
+// EPERM: the process runs as another user.
+const isProcessRunning = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM"
+  }
+}
+
+// An MCP server stopped while it installed, by Ctrl+C or a crash, leaves its
+// staging folder behind. One whose MCP server still runs may be installing.
+const removeAbandonedStaging = async (log: Log): Promise<void> => {
+  const dir = agentInstallsDir()
+  let names: string[]
+  try {
+    names = await readdir(dir)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return
+    throw err
+  }
+  for (const name of names) {
+    const pid = STAGING_PID.exec(name)?.[1]
+    if (!pid || isProcessRunning(Number(pid))) continue
+    await rm(join(dir, name), { recursive: true, force: true }).catch(
+      (err: unknown) => {
+        log("WARN", `could not remove ${name}: ${String(err)}`)
+      },
+    )
+  }
+}
+
 const isAlreadyThere = (err: unknown): boolean => {
   const code = (err as { code?: unknown } | null)?.code
   return code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM"
@@ -210,6 +251,7 @@ export const ensureAgentInstalled = async (
   { replace = false }: { replace?: boolean } = {},
 ): Promise<string> => {
   const root = installRoot(id, install)
+  await removeAbandonedStaging(log)
   if (replace || !isAgentInstalled(id, install)) {
     const staging = `${root}.staging-${process.pid}-${Date.now()}`
     await mkdir(staging, { recursive: true })

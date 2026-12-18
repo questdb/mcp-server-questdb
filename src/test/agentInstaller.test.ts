@@ -1,13 +1,15 @@
+import { spawnSync } from "node:child_process"
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { delimiter, join } from "node:path"
+import { delimiter, dirname, join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   agentInstallOf,
@@ -187,6 +189,36 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
       join(process.env.PATH!.split(delimiter)[0], "claude"),
     )
     expect(second).toEqual(first)
+  })
+
+  it("removes the staging folder an interrupted install left, and keeps one still installing", async () => {
+    // Given the staging folders of an MCP server that was stopped while it
+    // installed, and of one that is still installing
+    fakeNpm(INSTALLS_CLAUDE)
+    const agents = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+    const version = agentInstallOf("claude").version
+    const stoppedPid = spawnSync(process.execPath, ["-e", ""]).pid
+    const abandoned = join(
+      agents,
+      `claude-${version}.staging-${stoppedPid}-1`,
+      "package.json",
+    )
+    const installing = join(
+      agents,
+      `claude-${version}.staging-${process.pid}-1`,
+      "package.json",
+    )
+    for (const file of [abandoned, installing]) {
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, "{}")
+    }
+
+    // When connect starts the agent
+    await resolveClaude()
+
+    // Then
+    expect(existsSync(dirname(abandoned))).toBe(false)
+    expect(existsSync(installing)).toBe(true)
   })
 
   it("installs an agent again when its files are missing", async () => {
