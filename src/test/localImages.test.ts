@@ -163,6 +163,45 @@ describe("LocalImageStream", () => {
     expect(pieces).toEqual(["Saved: ", "", `![the chart](${PNG_DATA}).`])
   })
 
+  it.each([
+    ["inline code", "Embed it: `![chart](chart.png)`.", null],
+    ["longer inline code", "Use ``a ` ![chart](chart.png)`` here", null],
+    ["a link in inline code", "Link it: `[chart](chart.png)`", null],
+    ["a fenced block", "```md\n![chart](chart.png)\n```\n", null],
+    [
+      "a fenced block in a list item",
+      "1. Add:\n\n    ```md\n    ![chart](chart.png)\n    ```\n",
+      null,
+    ],
+    [
+      "a tilde fence a backtick line does not close",
+      "~~~\n```\n![chart](chart.png)\n~~~",
+      null,
+    ],
+    [
+      "an image after a closed fence and inline code",
+      "```\n`x\n```\n`![a](b.png)` ![chart](chart.png)",
+      `\`\`\`\n\`x\n\`\`\`\n\`![a](b.png)\` ![chart](${PNG_DATA})`,
+    ],
+    [
+      "an image after a backtick that opens no code",
+      "a ` b\n\n![chart](chart.png)",
+      `a \` b\n\n![chart](${PNG_DATA})`,
+    ],
+  ])("leaves a reply's code as written: %s", (_name, reply, inlined) => {
+    // Given
+    const stream = new LocalImageStream(dir)
+
+    // When the reply arrives whole, and one character at a time
+    const whole = inlineLocalImages(reply, dir)
+    const streamed =
+      [...reply].map((piece) => stream.push(piece)).join("") + stream.flush()
+
+    // Then only an image outside code is written in
+    expect(whole).toBe(inlined ?? reply)
+    expect(streamed).toBe(whole)
+  })
+
   it("does not hold text after a bracket that is not an image or a link", () => {
     // Given
     const stream = new LocalImageStream(dir)
