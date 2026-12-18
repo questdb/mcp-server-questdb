@@ -1,6 +1,6 @@
 import { writeSync } from "node:fs"
 import { mkdir } from "node:fs/promises"
-import { BridgeSession } from "../bridgeSession.js"
+import { BridgeSession, type AgentChannel } from "../bridgeSession.js"
 import { bindWithRetry } from "../bindWithRetry.js"
 import { BRIDGE_PACKAGE } from "../bridgePackage.js"
 import type { Logger } from "../logger.js"
@@ -35,6 +35,55 @@ export const mcpAuthorizationFor = (
   if (launch.id !== "claude") return `Bearer ${token}`
   launch.env.QUESTDB_CONSOLE_AGENT_TOKEN = token
   return "Bearer ${QUESTDB_CONSOLE_AGENT_TOKEN}"
+}
+
+// How long a console that paired has to send its first agent chat frame. A
+// console with agent chat sends its model and effort (agent_settings) as soon
+// as it pairs; an older one ignores the agent in hello_ack and sends none.
+export const CONSOLE_AGENT_CHAT_WAIT_MS = 5_000
+
+// Passes `channel` on, and reports whether each console that pairs supports
+// agent chat, only when that differs from the last report. A console that
+// reconnects after it did is not asked again.
+export const watchConsoleAgentChat = (
+  channel: AgentChannel,
+  report: (supported: boolean) => void,
+): AgentChannel => {
+  let reported: boolean | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const stopWaiting = () => {
+    if (timer) clearTimeout(timer)
+    timer = null
+  }
+  const update = (supported: boolean) => {
+    stopWaiting()
+    if (reported === supported) return
+    reported = supported
+    report(supported)
+  }
+  return {
+    info: channel.info,
+    turnSignalFor: (conversationId) => channel.turnSignalFor(conversationId),
+    handleBrowserMessage: (msg) => {
+      update(true)
+      channel.handleBrowserMessage(msg)
+    },
+    handleRejectedMessage: (rejection) => {
+      update(true)
+      channel.handleRejectedMessage(rejection)
+    },
+    onBrowserAttached: (sameConsole) => {
+      stopWaiting()
+      if (!(sameConsole && reported === true)) {
+        timer = setTimeout(() => update(false), CONSOLE_AGENT_CHAT_WAIT_MS)
+      }
+      channel.onBrowserAttached(sameConsole)
+    },
+    onBrowserDetached: () => {
+      stopWaiting()
+      channel.onBrowserDetached()
+    },
+  }
 }
 
 export const runConnect = async (
@@ -142,7 +191,19 @@ export const runConnect = async (
     send: (msg) => session.sendToBrowser(msg),
     log,
   })
-  session.attachAgentChannel(chat)
+  const label = launch.label
+  session.attachAgentChannel(
+    watchConsoleAgentChat(chat, (supported) =>
+      printLines(
+        supported
+          ? [`Connected: ${label} works in the Web Console's AI Assistant.`]
+          : [
+              `This Web Console does not support agent chat, so ${label} cannot work in its AI Assistant.`,
+              "Update QuestDB to a version whose Web Console supports agent chat, then open the link again.",
+            ],
+      ),
+    ),
+  )
   chat.start()
 
   const deepLink = session.buildDeepLink()
@@ -159,7 +220,7 @@ export const runConnect = async (
       : `Open this link to connect ${launch.label} to the Web Console:`,
     `  ${deepLink}`,
     "",
-    "Accept the connection there; it then works in the AI Assistant.",
+    "Accept the connection there. This terminal tells you once it works in the AI Assistant.",
     "Keep this terminal open while it works. Press Ctrl+C to stop.",
     "",
   ])

@@ -24,6 +24,11 @@ build dashboards with it there.
 npx @questdb/mcp-server-questdb connect https://questdb.example.com
 ```
 
+`connect` needs a QuestDB whose Web Console supports agent chat, newer than
+Web Console 2.0.7. If the console is older, `connect` warns after you accept
+the connection that the Web Console does not support agent chat; update
+QuestDB to use it.
+
 It asks which agent to run, with the agents you already use first and your
 last choice preselected. `--agent codex` skips the question; a script must
 name the agent.
@@ -39,7 +44,8 @@ name the agent.
    (exclusive). Adapter installation requires npm, and Codex archive extraction
    also uses tar.
 2. It starts the agent and prints a link. Open it and accept the
-   connection; the AI Assistant opens with the agent selected.
+   connection; the AI Assistant opens with the agent selected, and the
+   terminal confirms that the agent works there.
 3. Pick the agent's model and effort in the AI Assistant, next to the message box.
 
 The agent runs in `~/.questdb/mcp-server/workspace` unless you pass

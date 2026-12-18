@@ -10,6 +10,10 @@ import type {
   AgentStatusMessage,
 } from "../agentProtocol.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
+import {
+  CONSOLE_AGENT_CHAT_WAIT_MS,
+  watchConsoleAgentChat,
+} from "../agent/connect.js"
 import { WebSocket } from "ws"
 import { createBrowserConn } from "../wsServer.js"
 import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
@@ -2002,6 +2006,50 @@ describe("BridgeSession — agent channel", () => {
       ],
     ])
   })
+
+  it.each([
+    { console: "without agent chat", frames: [], supported: [false] },
+    {
+      console: "with agent chat",
+      frames: [
+        {
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_settings",
+          model: null,
+          effort: null,
+        } as const,
+      ],
+      supported: [true],
+    },
+  ])(
+    "tells connect whether a console $console supports agent chat, once",
+    ({ frames, supported }) => {
+      // Given a session whose agent channel connect watches
+      vi.useFakeTimers()
+      const { session } = makeSession()
+      const report = vi.fn()
+      session.attachAgentChannel(
+        watchConsoleAgentChat(makeAgentChannel(), report),
+      )
+      const browser = makeFakeBrowser()
+      session.attachBrowser(browser.conn)
+
+      // When the console pairs, sends what it sends after hello_ack, then
+      // reconnects with the session it was issued
+      sendHello(session)
+      for (const frame of frames) session.handleMessage(frame)
+      vi.advanceTimersByTime(CONSOLE_AGENT_CHAT_WAIT_MS)
+      const issued = getSessionId(session)
+      session.handleSocketClose(browser.conn)
+      session.attachBrowser(makeFakeBrowser().conn, issued)
+      sendHello(session)
+      for (const frame of frames) session.handleMessage(frame)
+      vi.advanceTimersByTime(CONSOLE_AGENT_CHAT_WAIT_MS)
+
+      // Then connect learns it once
+      expect(report.mock.calls).toEqual([supported])
+    },
+  )
 
   it("reports a frame for a closing socket as not sent", () => {
     // Given a paired console whose socket starts to close
