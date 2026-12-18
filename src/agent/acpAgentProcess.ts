@@ -100,6 +100,17 @@ const killProcessTree = (child: ChildProcess): void => {
   }
 }
 
+// The tools and sub-agents a process group leader started keep running after
+// it exits, and killProcessTree no longer reaches them.
+const killOrphanedGroup = (pid: number | undefined): void => {
+  if (isWindows || pid === undefined) return
+  try {
+    process.kill(-pid, "SIGTERM")
+  } catch {
+    // The group ended with its leader.
+  }
+}
+
 // An agent that offers the preset's auth method is asked to use it. It signs
 // in with the credentials its own CLI stored; one that has none can hang
 // waiting for an interactive sign-in, so that counts as not signed in.
@@ -224,6 +235,8 @@ export class AcpAgentProcess {
     })
     child.once("exit", (code, signal) => {
       log("WARN", `agent process exited (code=${code}, signal=${signal})`)
+      // An exit stop() caused already signalled the group.
+      if (this.generation === generation) killOrphanedGroup(child.pid)
       forget(new Error("The coding agent stopped."))
     })
 
