@@ -22,6 +22,14 @@ import {
 } from "./questdbMcpHttpServer.js"
 import type { ResolvedConnectOptions } from "./connectOptions.js"
 
+// The user cancelled connect at a question in the terminal.
+export class ConnectionCancelled extends Error {
+  constructor() {
+    super("Connection cancelled.")
+    this.name = "ConnectionCancelled"
+  }
+}
+
 const printLines = (lines: string[]): void => {
   writeSync(process.stderr.fd, `${lines.join("\n")}\n`)
 }
@@ -104,10 +112,12 @@ export const runConnect = async (
       if (options.agent.kind === "preset" && launch.id === "gemini") {
         // Gemini's /permissions trust command needs an existing directory.
         await mkdir(options.workspace, { recursive: true })
-        await confirmGeminiWorkspaceTrust(options.workspace, launch.env)
+        if (!(await confirmGeminiWorkspaceTrust(options.workspace, launch.env)))
+          throw new ConnectionCancelled()
       }
       return launch
     } catch (err) {
+      if (err instanceof ConnectionCancelled) throw err
       const reason = err instanceof Error ? err.message : String(err)
       const logFile = logger.getFilePath()
       throw new Error(logFile ? `${reason}\nDetails: ${logFile}` : reason, {

@@ -71,7 +71,7 @@ or opening the Web Console. Choose **Trust for this connection** for temporary
 access, or **Always trust this folder in Gemini** to save the workspace in
 Gemini’s trusted folders and skip the question on future connections.
 If a saved **Do not trust** rule applies, the prompt identifies it.
-Press Enter to cancel.
+Press Enter or Ctrl+C to cancel the connection.
 
 The agent works like it does in its own CLI: whatever it asks permission for,
 the MCP server approves, so file edits and commands run without asking you.
@@ -228,7 +228,9 @@ surface new ones the next time it needs to pair.
 
 ## Logs
 
-The MCP server writes to stderr and to a log file. Tail the newest:
+The MCP server writes to stderr and to a log file. `connect` shows only
+warnings and errors in its terminal; the log file has every line. Tail the
+newest:
 
 ```bash
 tail -F "$(ls -t /tmp/questdb-mcp-bridge/*.log | head -1)"

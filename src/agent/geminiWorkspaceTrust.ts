@@ -300,12 +300,14 @@ export const saveWorkspaceTrust = async (
   }
 }
 
+// Resolves false when the user cancels the connection at the question,
+// by choosing to or with Ctrl+C.
 export const confirmGeminiWorkspaceTrust = async (
   workspace: string,
   agentEnv: Record<string, string>,
-): Promise<void> => {
+): Promise<boolean> => {
   const trust = geminiWorkspaceTrust(workspace)
-  if (trust === "trusted") return
+  if (trust === "trusted") return true
   if (!process.stdin.isTTY || !process.stdout.isTTY)
     throw new Error(
       `Gemini CLI does not trust ${workspace}. In Gemini CLI, run /permissions trust ${workspace}, choose Trust folder, then run connect again.`,
@@ -325,8 +327,13 @@ export const confirmGeminiWorkspaceTrust = async (
       { name: "Trust for this connection", value: "once" },
       { name: "Always trust this folder in Gemini", value: "always" },
     ],
+  }).catch((err: unknown): "cancel" => {
+    // Ctrl+C at the question.
+    if (err instanceof Error && err.name === "ExitPromptError") return "cancel"
+    throw err
   })
-  if (choice === "cancel") throw new Error("Connection cancelled.")
+  if (choice === "cancel") return false
   if (choice === "always") await saveWorkspaceTrust(workspace, trust)
   else agentEnv.GEMINI_CLI_TRUST_WORKSPACE = "true"
+  return true
 }

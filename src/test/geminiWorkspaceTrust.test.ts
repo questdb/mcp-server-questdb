@@ -131,11 +131,16 @@ describe("Gemini connect preflight", () => {
       const prompt = vi.mocked(select)
       prompt.mockClear()
       if (answer === "interrupt")
-        prompt.mockRejectedValueOnce(new Error("cancelled"))
+        prompt.mockRejectedValueOnce(
+          Object.assign(new Error("User force closed the prompt"), {
+            name: "ExitPromptError",
+          }),
+        )
       else prompt.mockResolvedValueOnce(answer)
-      const result = confirmGeminiWorkspaceTrust(workspace, childEnv)
-      if (answer === "always" || answer === "once") await result
-      else await expect(result).rejects.toThrow(/cancelled/i)
+      // Cancelling is not a failure: connect exits 130 without a log pointer.
+      expect(await confirmGeminiWorkspaceTrust(workspace, childEnv)).toBe(
+        answer === "always" || answer === "once",
+      )
       expect(childEnv).toEqual(
         answer === "once" ? { GEMINI_CLI_TRUST_WORKSPACE: "true" } : {},
       )

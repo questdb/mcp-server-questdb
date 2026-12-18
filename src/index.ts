@@ -92,6 +92,11 @@ if (cli.kind === "connect") {
   }
   const options = parsed.options
   const chooser = await import("./agent/chooseAgent.js")
+  // Every question connect asks in the terminal ends here when cancelled.
+  const exitCancelled: () => never = () => {
+    writeFd(process.stderr.fd, "Connection cancelled.\n")
+    process.exit(130)
+  }
   if (options.agent === null) {
     // Asking needs a terminal; a script names the agent instead.
     if (!process.stdin.isTTY || !process.stdout.isTTY) {
@@ -102,19 +107,21 @@ if (cli.kind === "connect") {
       options.agent = { kind: "preset", id: await chooser.askForAgent() }
     } catch {
       // Ctrl+C at the question.
-      process.exit(130)
+      exitCancelled()
     }
   }
-  const { runConnect } = await import("./agent/connect.js")
+  const { runConnect, ConnectionCancelled } = await import("./agent/connect.js")
   const agent = options.agent
   // Remember a choice that works: an agent that cannot be found or
   // installed is not preselected next time.
   const remember = async () => {
     if (agent.kind === "preset") await chooser.writeLastAgent(agent.id)
   }
-  const logger = new Logger()
+  // The terminal shows connect's own messages; INFO stays in the log file.
+  const logger = new Logger({ stderrLevel: "WARN" })
   await runConnect({ ...options, agent }, logger, remember).catch(
     (err: unknown) => {
+      if (err instanceof ConnectionCancelled) exitCancelled()
       logger.fatal(
         `connect failed: ${err instanceof Error ? err.message : String(err)}`,
       )
