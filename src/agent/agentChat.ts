@@ -87,6 +87,9 @@ type ActiveTurn = {
   connection: AcpAgentConnection | null
   sessionId: string | null
   cancellation: AbortController
+  // Settles when runTurn returns. Stop ends a turn still in setup at once;
+  // the conversation's next turn waits for the setup step in progress.
+  settled: Promise<void>
   // Gemini starts a new message when it retries an interrupted stream.
   geminiAttempt?: number
   replayError?: "expired" | "overflow"
@@ -202,6 +205,8 @@ export class AgentChat implements AgentChannel {
   private routes = new Map<string, QuestdbMcpRoute>()
   private routeByConversation = new Map<string, string>()
   private activeTurns = new Map<string, ActiveTurn>()
+  // Setup steps still running for turns that Stop already ended.
+  private stoppedSetups = new Map<string, Promise<void>>()
   // An agent CLI often reads its credentials once, when it starts. After a
   // sign-in error the next message starts a fresh process, so a sign-in the
   // user made meanwhile takes effect and the conversation goes on.
@@ -658,15 +663,27 @@ export class AgentChat implements AgentChannel {
       return
     }
 
+    let settle = () => {}
     const turn: ActiveTurn = {
       turnId,
       connection: null,
       sessionId: null,
       cancellation: new AbortController(),
+      settled: new Promise<void>((resolve) => {
+        settle = resolve
+      }),
     }
+    // Stop during setup ends the turn at once (see cancelTurn). The setup
+    // returns after the step in progress, which this turn's setup waits for.
+    const ended = () => this.activeTurns.get(conversationId) !== turn
+    const stoppedSetup = this.stoppedSetups.get(conversationId)
     this.activeTurns.set(conversationId, turn)
     this.configConversationId = conversationId
     try {
+      if (stoppedSetup) {
+        await stoppedSetup
+        if (ended()) return
+      }
       // Only when no other conversation is answering: the restart would
       // stop its turn too.
       if (this.freshProcessNeeded && this.activeTurns.size === 1) {
@@ -674,6 +691,7 @@ export class AgentChat implements AgentChannel {
         await this.processes.stopAll()
         this.forgetLiveSessions()
         if (!this.processes.perConversation) this.start()
+        if (ended()) return
       } else if (
         this.status.state === "error" &&
         !this.processes.perConversation
@@ -683,7 +701,9 @@ export class AgentChat implements AgentChannel {
       turn.connection = await this.processes
         .forConversation(conversationId)
         .connection()
+      if (ended()) return
       const session = await this.sessionFor(turn.connection, conversationId)
+      if (ended()) return
       await this.applySettings(turn.connection, session, desired)
       const readsImages =
         turn.connection.capabilities.promptCapabilities?.image === true
@@ -696,15 +716,7 @@ export class AgentChat implements AgentChannel {
           acceptsImages: readsImages,
         })
       }
-      if (turn.cancellation.signal.aborted) {
-        this.endTurn(conversationId, {
-          outcome: "completed",
-          stopReason: "cancelled",
-          usage: null,
-          dispatched: false,
-        })
-        return
-      }
+      if (ended()) return
       // A new session has not received its first ordinary prompt. If the
       // console skipped previously delivered history, request it before
       // running anything. A resumed session keeps its delivery state.
@@ -765,7 +777,12 @@ export class AgentChat implements AgentChannel {
         this.setStatus({ state: "error", error })
       }
       this.config.log("ERROR", `agent turn failed: ${error}`)
-      this.endTurn(conversationId, { outcome: "failed", error })
+      if (!ended()) this.endTurn(conversationId, { outcome: "failed", error })
+    } finally {
+      settle()
+      if (this.stoppedSetups.get(conversationId) === turn.settled) {
+        this.stoppedSetups.delete(conversationId)
+      }
     }
   }
 
@@ -778,7 +795,18 @@ export class AgentChat implements AgentChannel {
       void turn.connection.agent
         .notify("session/cancel", { sessionId: turn.sessionId })
         .catch(() => undefined)
+      return
     }
+    // The message has not reached the agent, and starting it or opening its
+    // session can take long. The turn ends now, so the conversation takes
+    // the next message, which waits for the setup step in progress.
+    this.stoppedSetups.set(conversationId, turn.settled)
+    this.endTurn(conversationId, {
+      outcome: "completed",
+      stopReason: "cancelled",
+      usage: null,
+      dispatched: false,
+    })
   }
 
   private endTurn(conversationId: string, result: AgentTurnResult): void {

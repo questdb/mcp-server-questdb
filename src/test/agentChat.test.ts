@@ -1953,27 +1953,36 @@ describe("AgentChat failures the console waits on", () => {
     expect(statuses.at(-1)?.error).toMatch(/in your terminal and sign in/)
   })
 
-  it("ends a turn stopped before its message reached the agent", async () => {
+  it("ends a turn stopped before its message reached the agent at once, and answers the next message", async () => {
     // Given an agent that is slow to start
     const { chat, outbox } = await startChat({
       launch: { env: { FAKE_AGENT_START_DELAY_MS: "1000" } },
     })
 
-    // When a message is sent and stopped while the agent starts
+    // When a message is sent and stopped while the agent starts, then the
+    // next one is sent
     prompt(chat, "c1", "hello")
     chat.handleBrowserMessage({
       v: MCP_BRIDGE_VERSION,
       type: "agent_cancel",
       conversationId: "c1",
     })
+    const endAtStop = outbox.find(turnEnd("c1"))
+    prompt(chat, "c1", "again")
 
-    // Then the turn ends as stopped, and the agent never answered it
-    const end = await waitFor(outbox, turnEnd("c1"))
-    expect(end.result).toMatchObject({
-      outcome: "completed",
-      stopReason: "cancelled",
+    // Then the turn ends as stopped without waiting for the agent, which
+    // never answers it, and the next message is answered
+    expect(endAtStop).toMatchObject({
+      turnId: "c1-hello",
+      result: { outcome: "completed", stopReason: "cancelled" },
     })
-    expect(replyText(outbox, "c1")).toBe("")
+    const next = await waitFor(
+      outbox,
+      (msg): msg is AgentTurnEndMessage =>
+        msg.type === "agent_turn_end" && msg.turnId === "c1-again",
+    )
+    expect(next.result).toMatchObject({ outcome: "completed" })
+    expect(replyText(outbox, "c1")).toBe("echo:again")
   })
 
   it("fails the turn of a message the bridge rejected", async () => {
@@ -2154,11 +2163,12 @@ describe("AgentChat with a process per conversation", () => {
   })
 
   it("returns to the process limit after Stop during setup without interrupting busy agents", async () => {
-    // Given every process is waiting for the user to answer
+    // Given every process is waiting for the user to answer, with agents
+    // that are slow to start
     const { chat, outbox } = await startChat({
       launch: {
         processPerConversation: true,
-        env: { FAKE_AGENT_PID_FILE: "pids" },
+        env: { FAKE_AGENT_PID_FILE: "pids", FAKE_AGENT_START_DELAY_MS: "300" },
       },
     })
     for (let i = 0; i < MAX_CONVERSATION_PROCESSES; i++) {
@@ -2173,8 +2183,11 @@ describe("AgentChat with a process per conversation", () => {
     const pidFile = join(chat.info.cwd, "pids")
     const busy = pidsIn(pidFile)
 
-    // When another conversation stops before its prompt is sent
+    // When another conversation stops while its agent starts
     prompt(chat, "extra", "hello")
+    await vi.waitFor(() =>
+      expect(pidsIn(pidFile)).toHaveLength(MAX_CONVERSATION_PROCESSES + 1),
+    )
     chat.handleBrowserMessage({
       v: MCP_BRIDGE_VERSION,
       type: "agent_cancel",
