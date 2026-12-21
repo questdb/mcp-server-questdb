@@ -43,7 +43,7 @@ type StartSkillVersionCheckArgs = {
 // Fetches the latest skill version once, in the background. Never throws and
 // never delays startup: until it settles, or if it fails, latest() is null.
 export const startSkillVersionCheck = ({
-  fetchImpl = fetch,
+  fetchImpl,
   log,
   disabled = false,
 }: StartSkillVersionCheckArgs = {}): SkillVersionCheck & {
@@ -56,7 +56,12 @@ export const startSkillVersionCheck = ({
   }
   const settled = (async () => {
     try {
-      const res = await fetchImpl(SKILL_MD_URL, {
+      const fetchSkill = fetchImpl ?? globalThis.fetch
+      if (typeof fetchSkill !== "function") {
+        log?.("INFO", "questdb skill check: skipped (fetch unavailable)")
+        return
+      }
+      const res = await fetchSkill(SKILL_MD_URL, {
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       })
       if (!res.ok) throw new Error(`HTTP ${res.status}`)

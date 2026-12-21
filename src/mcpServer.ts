@@ -1,5 +1,6 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js"
 import {
   CallToolRequestSchema,
   ListPromptsRequestSchema,
@@ -116,12 +117,9 @@ const SERVER_INSTRUCTIONS = [
   "═══════════════════════════════════════════════════════════════════",
   "",
   "QuestDB agent skill (github.com/questdb/skills):",
-  "  A paired result may include `questdbSkill.latestVersion`, the latest",
-  "  published version of the `questdb` skill. Compare it with",
-  "  metadata.version of the skill you have loaded. If the skill is not",
-  "  loaded, has no version, or is older, tell the user once, in one",
-  "  sentence, that `npx skills add questdb/skills` installs or updates it,",
-  "  then carry on. Do not repeat it in the same session.",
+  "  Only when a paired result includes `questdbSkill.latestVersion`,",
+  "  follow `questdbSkill.assistantNote` once per session. Otherwise,",
+  "  say nothing about installing or updating the skill.",
   "",
   "Tool surface: the two pairing tools (get_pairing_credentials,",
   "wait_for_pairing) plus a catalog of functional tools, all visible from",
@@ -217,6 +215,7 @@ type StartMcpServerArgs = {
   ensureListening: () => Promise<void>
   debugEnabled?: boolean
   skillCheck?: SkillVersionCheck
+  transport?: Transport
 }
 
 export const startMcpServer = async ({
@@ -225,6 +224,7 @@ export const startMcpServer = async ({
   ensureListening,
   debugEnabled,
   skillCheck,
+  transport = new StdioServerTransport(),
 }: StartMcpServerArgs) => {
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -311,7 +311,6 @@ export const startMcpServer = async ({
     ),
   )
 
-  const transport = new StdioServerTransport()
   await server.connect(transport)
 
   return {
