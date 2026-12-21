@@ -7,6 +7,11 @@ import { MCP_BRIDGE_VERSION } from "./protocolVersion.js"
 import { startWsServer } from "./wsServer.js"
 import { InvalidConsoleOriginError } from "./consoleOrigin.js"
 import { startMcpServer } from "./mcpServer.js"
+import {
+  isSkillCheckDisabled,
+  SKILL_CHECK_ENV,
+  startSkillVersionCheck,
+} from "./skillVersion.js"
 import { type AttemptListenFn } from "./bindWithRetry.js"
 import { createWsListener } from "./wsListener.js"
 import { createShutdownController } from "./shutdown.js"
@@ -154,11 +159,19 @@ const main = async () => {
     log,
   })
 
+  // Background lookup of the latest QuestDB agent skill version, so pairing
+  // results can tell the agent to suggest an update. Never delays startup.
+  const skillCheck = startSkillVersionCheck({
+    log,
+    disabled: isSkillCheckDisabled(process.env[SKILL_CHECK_ENV]),
+  })
+
   const mcp = await startMcpServer({
     session,
     log,
     ensureListening,
     debugEnabled: logger.getLevelName() === "DEBUG",
+    skillCheck,
   })
 
   log("INFO", `${BRIDGE_PACKAGE} v${MCP_BRIDGE_VERSION}`)

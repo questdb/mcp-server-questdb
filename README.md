@@ -81,6 +81,7 @@ binary you run: a bundle writes file-path configs; npx writes npx configs.
 | `MCP_BRIDGE_PORT` | `1`–`65535`                         | auto-allocated                               | Sets a fixed port for the MCP server. It binds the port on the first pairing attempt. If the port is taken, pairing returns a `bridge_bind_failed` error. |
 | `LOG_PATH`        | file path                           | `/tmp/questdb-mcp-bridge/<ISO-ts>-<pid>.log` | Override the log file location.                                                                                                                                     |
 | `LOG_LEVEL`       | `ERROR` / `WARN` / `INFO` / `DEBUG` | `INFO`                                       | `DEBUG` adds heartbeats and full tool payloads.                                                                                                                     |
+| `QUESTDB_SKILL_CHECK` | `0` / `false` / `off` / `no` to disable | enabled                          | At startup, fetches the published [QuestDB agent skill](https://github.com/questdb/skills) from GitHub once to read its version, so the agent can suggest updating an older or missing skill. Disable it to make no outbound request. |
 
 ## Commands
 

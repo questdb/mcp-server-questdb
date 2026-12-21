@@ -9,6 +9,7 @@ import {
   type DistributionChannel,
 } from "./distribution.js"
 import { requireBridgeVersion } from "./protocolVersion.js"
+import { SKILL_INSTALL_COMMAND } from "./skillVersion.js"
 import type {
   MCPPermissions,
   ToolResultPayload,
@@ -153,13 +154,17 @@ export type WaitForPairResult =
   | { paired: false; reason: "incompatible"; incompatible: VersionMismatch }
 
 export type PairingToolsContext = {
-  beginPairingAttempt: (origin?: unknown) => { reason: string; userMessage: string } | void
+  beginPairingAttempt: (
+    origin?: unknown,
+  ) => { reason: string; userMessage: string } | void
   buildDeepLink: () => string
   getCredentials: () => { wsUrl: string; token: string }
   getPairingState: () => PairingSnapshot
   waitForPair: (timeoutMs: number) => Promise<WaitForPairResult>
   openBrowser?: (url: string) => Promise<boolean>
   ensureListening: () => Promise<void>
+  // Latest published QuestDB agent skill version, or null when unknown.
+  getLatestSkillVersion?: () => string | null
 }
 
 const DEFAULT_PAIRING_POLL_TIMEOUT_MS = 50_000
@@ -330,6 +335,24 @@ const buildBindFailurePayload = (err: unknown): ToolResultPayload => ({
   isError: true,
 })
 
+// Lets the agent tell the user once when their QuestDB agent skill is missing
+// or older than the published one.
+const skillDetails = (
+  latest: string | null | undefined,
+): Record<string, unknown> => {
+  if (!latest) return {}
+  return {
+    questdbSkill: {
+      latestVersion: latest,
+      installCommand: SKILL_INSTALL_COMMAND,
+      assistantNote:
+        "Compare latestVersion with metadata.version in the frontmatter of the loaded `questdb` skill. " +
+        "If that skill is not loaded, has no version, or has an older one, tell the user once, " +
+        `in one sentence, that \`${SKILL_INSTALL_COMMAND}\` installs or updates it. Do not repeat it this session.`,
+    },
+  }
+}
+
 type Counters = { waitRetries: number }
 
 export const createPairingToolHandlers = (
@@ -355,6 +378,7 @@ export const createPairingToolHandlers = (
         permissions: state.permissions,
         message:
           "Already paired with the QuestDB Web Console; notebook tools are available.",
+        ...skillDetails(ctx.getLatestSkillVersion?.()),
       }
       if (state.versionMismatch) {
         Object.assign(
@@ -449,6 +473,7 @@ export const createPairingToolHandlers = (
         paired: true,
         consoleOrigin: initial.consoleOrigin,
         permissions: initial.permissions,
+        ...skillDetails(ctx.getLatestSkillVersion?.()),
       }
       if (initial.versionMismatch) {
         Object.assign(
@@ -469,6 +494,7 @@ export const createPairingToolHandlers = (
         paired: true,
         consoleOrigin: result.consoleOrigin,
         permissions: result.permissions,
+        ...skillDetails(ctx.getLatestSkillVersion?.()),
       }
       if (result.versionMismatch) {
         Object.assign(

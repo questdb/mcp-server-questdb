@@ -18,6 +18,7 @@ import { BUNDLED_FUNCTIONAL_TOOLS } from "./bundledTools.js"
 import { MCP_BRIDGE_VERSION } from "./protocolVersion.js"
 import { openInBrowser } from "./openBrowser.js"
 import type { BridgeSession } from "./bridgeSession.js"
+import type { SkillVersionCheck } from "./skillVersion.js"
 import type { Log, ToolResultPayload } from "./types.js"
 import { scopedToolContent, toolResultLogContent } from "./toolResults.js"
 
@@ -114,6 +115,14 @@ const SERVER_INSTRUCTIONS = [
   "",
   "═══════════════════════════════════════════════════════════════════",
   "",
+  "QuestDB agent skill (github.com/questdb/skills):",
+  "  A paired result may include `questdbSkill.latestVersion`, the latest",
+  "  published version of the `questdb` skill. Compare it with",
+  "  metadata.version of the skill you have loaded. If the skill is not",
+  "  loaded, has no version, or is older, tell the user once, in one",
+  "  sentence, that `npx skills add questdb/skills` installs or updates it,",
+  "  then carry on. Do not repeat it in the same session.",
+  "",
   "Tool surface: the two pairing tools (get_pairing_credentials,",
   "wait_for_pairing) plus a catalog of functional tools, all visible from",
   "`tools/list` from the very first request. Functional tools require a",
@@ -207,6 +216,7 @@ type StartMcpServerArgs = {
   log?: Log
   ensureListening: () => Promise<void>
   debugEnabled?: boolean
+  skillCheck?: SkillVersionCheck
 }
 
 export const startMcpServer = async ({
@@ -214,6 +224,7 @@ export const startMcpServer = async ({
   log,
   ensureListening,
   debugEnabled,
+  skillCheck,
 }: StartMcpServerArgs) => {
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -233,6 +244,7 @@ export const startMcpServer = async ({
     buildDeepLink: () => session.buildDeepLink(),
     getCredentials: () => session.getCredentials(),
     openBrowser: (url) => openInBrowser(url, log),
+    getLatestSkillVersion: () => skillCheck?.latest() ?? null,
     getPairingState: () => session.getPairingSnapshot(),
     waitForPair: (timeoutMs) => {
       return session.waitForPair(timeoutMs).then((snap) => {
