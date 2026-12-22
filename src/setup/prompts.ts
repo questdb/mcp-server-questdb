@@ -108,12 +108,17 @@ type ConfirmConfig = {
   theme: ThemeArg
 }
 
-// Enter accepts (the default when empty), y/n typed, Esc returns BACK.
+const YES = ["y", "yes"]
+const NO = ["n", "no"]
+
+// Enter accepts (the default when empty), y/n typed, Esc returns BACK. Anything
+// else asks again: "1" or "true" must not be read as "no".
 export const confirmBack = createPrompt<boolean | undefined | Back, ConfirmConfig>(
   (config, done) => {
     const theme = makeTheme(config.theme)
     const [status, setStatus] = useState<string>("idle")
     const [value, setValue] = useState("")
+    const [errorMsg, setError] = useState<string | undefined>(undefined)
     const prefix = usePrefix({ status, theme })
 
     useKeypress((key, rl) => {
@@ -125,13 +130,19 @@ export const confirmBack = createPrompt<boolean | undefined | Back, ConfirmConfi
       }
       if (isEnterKey(key)) {
         const lower = value.trim().toLowerCase()
-        const answer = lower === "" ? config.default : lower.startsWith("y")
+        if (lower !== "" && !YES.includes(lower) && !NO.includes(lower)) {
+          setValue("")
+          setError("Type y or n")
+          return
+        }
+        const answer = lower === "" ? config.default : YES.includes(lower)
         setValue(answer === undefined ? KEEP_EXISTING_LABEL : answer ? "yes" : "no")
         setStatus("done")
         done(answer)
         return
       }
       setValue(rl.line)
+      setError(undefined)
     })
 
     const message = theme.style.message(config.message, status)
@@ -145,6 +156,7 @@ export const confirmBack = createPrompt<boolean | undefined | Back, ConfirmConfi
           ? "Y/n"
           : "y/N"
     const line = `${prefix} ${message} ${theme.style.defaultAnswer(hint)} ${value}`
+    if (errorMsg) return [line, theme.style.error(errorMsg)]
     return config.description
       ? [line, theme.style.help(`  ${config.description}`)]
       : line

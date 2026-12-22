@@ -262,23 +262,31 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     ).toBe(false)
   })
 
-  it.each([
-    ["0", "disabled by QUESTDB_SKILL_CHECK"],
-    ["1", "fetch unavailable"],
-  ])(
-    "initializes without global fetch (QUESTDB_SKILL_CHECK=%s)",
-    (setting, reason) => {
+  it.each(["0", "1"])(
+    "initializes and exits promptly when DNS never answers (QUESTDB_SKILL_CHECK=%s)",
+    (setting) => {
       const request = {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
         params: INIT_PARAMS,
       }
-      // Simulate Node 22's --no-experimental-fetch even on newer Node versions.
-      const noFetch = "data:text/javascript,delete%20globalThis.fetch"
+      // process.exit() waits for a pending dns.lookup, so the check must not
+      // use it. Report any call instead of blocking the test on a real one.
+      const deadDns = `data:text/javascript,${encodeURIComponent(`
+        import dns from "node:dns"
+        import { Resolver } from "node:dns/promises"
+        const hang = () => {
+          console.error("resolver query")
+          return new Promise(() => {})
+        }
+        Resolver.prototype.resolve4 = hang
+        Resolver.prototype.resolve6 = hang
+        dns.lookup = () => console.error("blocking dns.lookup")
+      `)}`
       const { status, stdout, stderr } = spawnSync(
         process.execPath,
-        ["--import", noFetch, bundlePath, "start"],
+        ["--import", deadDns, bundlePath, "start"],
         {
           cwd: outDir,
           env: { ...isolatedEnv(dir), QUESTDB_SKILL_CHECK: setting },
@@ -288,7 +296,13 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
         },
       )
       expect(status, stderr).toBe(0)
-      expect(stderr).toContain(reason)
+      expect(stderr).not.toContain("blocking dns.lookup")
+      if (setting === "0") {
+        expect(stderr).toContain("disabled by QUESTDB_SKILL_CHECK")
+        expect(stderr).not.toContain("resolver query")
+      } else {
+        expect(stderr).toContain("resolver query")
+      }
       const init = JSON.parse(stdout) as JsonRpcMessage
       expect(init.result?.serverInfo?.version).toBe(MCP_BRIDGE_VERSION)
     },

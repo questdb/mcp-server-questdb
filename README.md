@@ -156,6 +156,7 @@ At `DEBUG` (full payloads as continuation lines):
 Run `yarn install --immutable` and `yarn package:chatgpt` to create
 `out/questdb-chatgpt-<version>.zip` (requires Node.js 22+, Yarn, and Python 3).
 The ChatGPT plugin caps logging at `INFO`, including when `LOG_LEVEL=DEBUG`.
+It also turns off the QuestDB skill update check.
 The ZIP includes the local stdio server and its dependencies. ChatGPT Desktop
 launches it with `node` on the user's PATH. You can supply your Web Console URL in chat when pairing.
 See the [plugin privacy policy](chatgpt/PRIVACY.md).

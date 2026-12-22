@@ -9,7 +9,10 @@ import {
   type DistributionChannel,
 } from "./distribution.js"
 import { requireBridgeVersion } from "./protocolVersion.js"
-import { SKILL_INSTALL_COMMAND } from "./skillVersion.js"
+import {
+  SKILL_INSTALL_COMMAND,
+  SKILL_MANUAL_INSTALL_URL,
+} from "./skillVersion.js"
 import type {
   MCPPermissions,
   ToolResultPayload,
@@ -336,19 +339,37 @@ const buildBindFailurePayload = (err: unknown): ToolResultPayload => ({
 })
 
 // Lets the agent tell the user once when their QuestDB agent skill is missing
-// or older than the published one.
+// or older than the published one. Hosts such as Claude Code drop the
+// frontmatter when they load a skill, so the agent has to read the file.
 const skillDetails = (
   latest: string | null | undefined,
+  channel: PairingChannel,
 ): Record<string, unknown> => {
   if (!latest) return {}
+  // A standalone user cannot run npx.
+  const [install, remedy] =
+    channel === "standalone"
+      ? [
+          { installUrl: SKILL_MANUAL_INSTALL_URL },
+          `copying the skill as described at ${SKILL_MANUAL_INSTALL_URL}`,
+        ]
+      : [
+          { installCommand: SKILL_INSTALL_COMMAND },
+          `\`${SKILL_INSTALL_COMMAND}\``,
+        ]
   return {
     questdbSkill: {
       latestVersion: latest,
-      installCommand: SKILL_INSTALL_COMMAND,
+      ...install,
       assistantNote:
-        "Compare latestVersion with metadata.version in the frontmatter of the loaded `questdb` skill. " +
-        "If that skill is not loaded, has no version, or has an older one, tell the user once, " +
-        `in one sentence, that \`${SKILL_INSTALL_COMMAND}\` installs or updates it. Do not repeat it this session.`,
+        "Check which `questdb` skill the user has before saying anything. " +
+        "If one is loaded or listed as available, open its SKILL.md file (for example " +
+        ".claude/skills/questdb/SKILL.md or .agents/skills/questdb/SKILL.md, in the project or the home directory) " +
+        "and read its first 50 lines to find metadata.version in the frontmatter; shorter reads can miss it. " +
+        "Many hosts hide the frontmatter, so a version you cannot see in your context is not a missing version. " +
+        "Only if no `questdb` skill is available, or the file has no version or one older than latestVersion, " +
+        `tell the user once, in one sentence, that ${remedy} installs or updates it. ` +
+        "If you cannot read the file, say nothing. Do not repeat it this session.",
     },
   }
 }
@@ -378,7 +399,7 @@ export const createPairingToolHandlers = (
         permissions: state.permissions,
         message:
           "Already paired with the QuestDB Web Console; notebook tools are available.",
-        ...skillDetails(ctx.getLatestSkillVersion?.()),
+        ...skillDetails(ctx.getLatestSkillVersion?.(), channel),
       }
       if (state.versionMismatch) {
         Object.assign(
@@ -473,7 +494,7 @@ export const createPairingToolHandlers = (
         paired: true,
         consoleOrigin: initial.consoleOrigin,
         permissions: initial.permissions,
-        ...skillDetails(ctx.getLatestSkillVersion?.()),
+        ...skillDetails(ctx.getLatestSkillVersion?.(), channel),
       }
       if (initial.versionMismatch) {
         Object.assign(
@@ -494,7 +515,7 @@ export const createPairingToolHandlers = (
         paired: true,
         consoleOrigin: result.consoleOrigin,
         permissions: result.permissions,
-        ...skillDetails(ctx.getLatestSkillVersion?.()),
+        ...skillDetails(ctx.getLatestSkillVersion?.(), channel),
       }
       if (result.versionMismatch) {
         Object.assign(

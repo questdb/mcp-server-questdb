@@ -6,7 +6,7 @@
       "command": "node",
       "args": ["${PLUGIN_ROOT}/server/bridge.mjs", "start"],
       "cwd": "${PLUGIN_ROOT}",
-      "env": { "QUESTDB_CHATGPT_PLUGIN": "1" }
+      "env": { "QUESTDB_CHATGPT_PLUGIN": "1", "QUESTDB_SKILL_CHECK": "0" }
     }
   }
 }

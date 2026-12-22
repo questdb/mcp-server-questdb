@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest"
+import { readFileSync } from "node:fs"
+import http from "node:http"
+import type { AddressInfo } from "node:net"
+import { describe, expect, it, vi } from "vitest"
 import {
   createPairingToolHandlers,
   type PairingToolsContext,
@@ -9,6 +12,31 @@ import {
   SKILL_MD_URL,
   startSkillVersionCheck,
 } from "../skillVersion.js"
+
+// Real request and lookup code, pointed at a local plain-HTTP server.
+const local = vi.hoisted(() => ({ port: 0, v4: ["127.0.0.1"] }))
+vi.mock("node:https", () => ({
+  get: (
+    url: string,
+    options: http.RequestOptions,
+    onResponse: (res: http.IncomingMessage) => void,
+  ) => {
+    const { hostname, pathname } = new URL(url)
+    return http.get(
+      { ...options, hostname, path: pathname, port: local.port, agent: false },
+      onResponse,
+    )
+  },
+}))
+vi.mock("node:dns/promises", () => ({
+  Resolver: class {
+    resolve4 = () =>
+      local.v4.length > 0
+        ? Promise.resolve(local.v4)
+        : Promise.reject(new Error("no A record"))
+    resolve6 = () => Promise.reject(new Error("no AAAA record"))
+  },
+}))
 
 const skillMd = (metadata: string): string =>
   `---\nname: questdb\ndescription: >\n  Use this skill.\n${metadata}---\n\n# QuestDB Skill\n`
@@ -57,18 +85,13 @@ describe("isSkillCheckDisabled", () => {
   })
 })
 
-const okResponse = (body: string): Response =>
-  new Response(body, { status: 200 })
-
 describe("startSkillVersionCheck", () => {
   it("fetches the published SKILL.md once and exposes its version", async () => {
     const urls: string[] = []
     const check = startSkillVersionCheck({
-      fetchImpl: (url) => {
-        urls.push(url instanceof Request ? url.url : url.toString())
-        return Promise.resolve(
-          okResponse(skillMd('metadata:\n  version: "2026.12.21"\n')),
-        )
+      fetchSkill: (url) => {
+        urls.push(url)
+        return Promise.resolve(skillMd('metadata:\n  version: "2026.12.21"\n'))
       },
     })
     expect(check.latest()).toBeNull()
@@ -77,25 +100,55 @@ describe("startSkillVersionCheck", () => {
     expect(urls).toEqual([SKILL_MD_URL])
   })
 
-  it("stays null on an HTTP error or a network failure", async () => {
-    const httpError = startSkillVersionCheck({
-      fetchImpl: () => Promise.resolve(new Response("", { status: 404 })),
+  it("stays null on a network failure", async () => {
+    const check = startSkillVersionCheck({
+      fetchSkill: () => Promise.reject(new Error("offline")),
     })
-    const networkError = startSkillVersionCheck({
-      fetchImpl: () => Promise.reject(new Error("offline")),
-    })
-    await Promise.all([httpError.settled, networkError.settled])
-    expect(httpError.latest()).toBeNull()
-    expect(networkError.latest()).toBeNull()
+    await check.settled
+    expect(check.latest()).toBeNull()
   })
+
+  it.each([
+    { status: 200, v4: ["127.0.0.1"], version: "2026.12.21", log: "2026.12.21" },
+    { status: 404, v4: ["127.0.0.1"], version: null, log: "HTTP 404" },
+    { status: 200, v4: [], version: null, log: "could not resolve" },
+  ])(
+    "requests the file over HTTP (status $status, addresses $v4)",
+    async ({ status, v4, version, log }) => {
+      const paths: (string | undefined)[] = []
+      const server = http.createServer((req, res) => {
+        paths.push(req.url)
+        res.writeHead(status).end(skillMd("metadata:\n  version: 2026.12.21\n"))
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      )
+      local.port = (server.address() as AddressInfo).port
+      local.v4 = v4
+      const logged: string[] = []
+      try {
+        const check = startSkillVersionCheck({
+          log: (_level, ...args) => logged.push(args.join(" ")),
+        })
+        await check.settled
+        expect(check.latest()).toBe(version)
+        expect(logged.join("\n")).toContain(log)
+        expect(paths).toEqual(
+          v4.length > 0 ? [new URL(SKILL_MD_URL).pathname] : [],
+        )
+      } finally {
+        server.close()
+      }
+    },
+  )
 
   it("makes no request when disabled", async () => {
     let calls = 0
     const check = startSkillVersionCheck({
       disabled: true,
-      fetchImpl: () => {
+      fetchSkill: () => {
         calls += 1
-        return Promise.resolve(okResponse(""))
+        return Promise.resolve("")
       },
     })
     await check.settled
@@ -135,7 +188,13 @@ describe("questdbSkill in paired results", () => {
     >
     expect(skill.latestVersion).toBe("2026.12.21")
     expect(skill.installCommand).toBe("npx skills add questdb/skills")
-    expect(typeof skill.assistantNote).toBe("string")
+    // Hosts hide the frontmatter, so the agent must read the file and must not
+    // report a skill as outdated just because it can't see a version.
+    expect(skill.assistantNote).toContain("open its SKILL.md file")
+    expect(skill.assistantNote).toContain("read its first 50 lines")
+    expect(skill.assistantNote).toContain("is not a missing version")
+    expect(skill.assistantNote).toContain("If you cannot read the file, say nothing")
+    expect(skill.assistantNote).toContain("npx skills add questdb/skills")
   })
 
   it("omits it while the version is unknown", async () => {
@@ -143,16 +202,32 @@ describe("questdbSkill in paired results", () => {
     expect(parse(await handleWaitForPairing({})).questdbSkill).toBeUndefined()
   })
 
-  it("includes it for the ChatGPT plugin too", async () => {
+  it("points standalone users to a manual copy instead of npx", async () => {
     const { handleWaitForPairing } = createPairingToolHandlers(
       pairedCtx("2026.12.21"),
       undefined,
-      "chatgpt",
+      "standalone",
     )
     const skill = parse(await handleWaitForPairing({})).questdbSkill as Record<
       string,
       unknown
     >
-    expect(skill.latestVersion).toBe("2026.12.21")
+    expect(skill.installUrl).toBe(
+      "https://github.com/questdb/skills#manual-copy",
+    )
+    expect(skill.assistantNote).toContain(skill.installUrl)
+    expect(JSON.stringify(skill)).not.toContain("npx")
+  })
+})
+
+describe("ChatGPT plugin", () => {
+  it("ships with the skill check off", () => {
+    // The desktop host doesn't pass user variables to plugin servers, so users
+    // could not turn the check off themselves.
+    const config = JSON.parse(
+      readFileSync(new URL("../../chatgpt/mcp.json", import.meta.url), "utf8"),
+    ) as { mcpServers: Record<string, { env: Record<string, string> }> }
+    const { env } = config.mcpServers["questdb-console"]
+    expect(isSkillCheckDisabled(env.QUESTDB_SKILL_CHECK)).toBe(true)
   })
 })

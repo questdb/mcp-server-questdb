@@ -1,4 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
@@ -339,6 +345,32 @@ describe("applyAgentConfig — skill check preference", () => {
       })
     }
   })
+})
+
+describe("applyAgentConfig — unreadable config", () => {
+  // Windows and root ignore the mode, so the file would stay readable.
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+    "fails and leaves a writable but unreadable config untouched",
+    async ({ onTestFinished }) => {
+      // Given a config with another server that we may write but not read
+      const dir = mkdtempSync(join(tmpdir(), "qdb-setup-"))
+      onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+      const path = join(dir, "mcp.json")
+      const original = JSON.stringify({ mcpServers: { other: { command: "x" } } })
+      writeFileSync(path, original)
+      chmodSync(path, 0o200)
+      const agent = buildAgents().cursor
+      agent.configPaths = [path]
+
+      // When setup is applied
+      const result = await applyAgentConfig(agent, {})
+
+      // Then it reports the failure instead of replacing the user's servers
+      chmodSync(path, 0o600)
+      expect(result.status).toBe("failed")
+      expect(readFileSync(path, "utf8")).toBe(original)
+    },
+  )
 })
 
 describe("applyAgentConfig — codex CLI delegation", () => {
