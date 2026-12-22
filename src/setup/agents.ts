@@ -14,6 +14,7 @@ export type AgentId = "claude" | "codex" | "cursor" | "opencode" | "gemini"
 export type BridgeEnv = {
   CONSOLE_ORIGIN?: string
   MCP_BRIDGE_PORT?: string
+  QUESTDB_SKILL_CHECK?: string
 }
 
 export type AgentConfig = {

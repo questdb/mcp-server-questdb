@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
@@ -11,7 +11,7 @@ import {
   validateConsoleOrigin,
   validatePort,
 } from "../setup/env.js"
-import { upsertJsonServer } from "../setup/configWriter.js"
+import { getJsonServerEntry, upsertJsonServer } from "../setup/configWriter.js"
 
 describe("parseCli", () => {
   it("routes the setup command to the setup outcome", () => {
@@ -183,6 +183,15 @@ describe("buildBridgeEnv", () => {
     expect(env).toEqual({})
   })
 
+  it.each([
+    [true, "1"],
+    [false, "0"],
+  ] as const)("writes an explicit skill check choice of %s", (skillCheck, flag) => {
+    expect(buildBridgeEnv({ ...defaults, skillCheck })).toEqual({
+      QUESTDB_SKILL_CHECK: flag,
+    })
+  })
+
   it("preserves an explicitly chosen localhost URL", () => {
     const answers = { ...defaults, consoleOrigin: "http://127.0.0.1:9000/" }
     expect(buildBridgeEnv(answers)).toEqual({ CONSOLE_ORIGIN: "http://127.0.0.1:9000" })
@@ -294,6 +303,44 @@ describe("upsertJsonServer", () => {
   })
 })
 
+describe("applyAgentConfig — skill check preference", () => {
+  it("keeps preferences separate across agents", async ({ onTestFinished }) => {
+    const dir = mkdtempSync(join(tmpdir(), "qdb-setup-"))
+    onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+    const agents = buildAgents()
+    const env = { CONSOLE_ORIGIN: "https://q.example.com" }
+
+    // Given an opted-out Cursor, an opted-in OpenCode and a fresh Gemini
+    for (const [agent, flag] of [
+      [agents.cursor, "off"],
+      [agents.opencode, "1"],
+      [agents.gemini, undefined],
+    ] as const) {
+      const path = join(dir, agent.id + ".json")
+      agent.configPaths = [path]
+      const preference = flag === undefined ? {} : { QUESTDB_SKILL_CHECK: flag }
+      if (flag !== undefined) {
+        const config = {
+          [agent.configKey]: { questdb: { [agent.envKey]: preference } },
+        }
+        writeFileSync(path, JSON.stringify(config))
+      }
+
+      // When accepting the default for the check and changing only the URL
+      const result = await applyAgentConfig(agent, env)
+
+      // Then each agent keeps its own choice, including no override for Gemini
+      expect(result.status).not.toBe("failed")
+      const raw = readFileSync(path, "utf8")
+      const entry = getJsonServerEntry(raw, agent.configKey, "questdb")
+      expect(entry?.[agent.envKey]).toEqual({
+        CONSOLE_ORIGIN: "https://q.example.com",
+        ...preference,
+      })
+    }
+  })
+})
+
 describe("applyAgentConfig — codex CLI delegation", () => {
   const fakeCodex = (
     results: ExecResult[],
@@ -352,6 +399,29 @@ describe("applyAgentConfig — codex CLI delegation", () => {
       "-y",
       BRIDGE_PACKAGE_SPEC,
     ])
+  })
+
+  it.each([
+    [undefined, "0"],
+    [true, "1"],
+  ] as const)("applies skill check choice %s to Codex", async (skillCheck, expected) => {
+    // Given a Codex server with the check disabled
+    const { exec, calls } = fakeCodex([
+      {
+        ...existing,
+        stdout: JSON.stringify({
+          transport: { type: "stdio", env: { QUESTDB_SKILL_CHECK: "0" } },
+        }),
+      },
+      added,
+    ])
+
+    // When keeping the existing setting or explicitly enabling the check
+    const env = buildBridgeEnv({ consoleOrigin: "", port: "auto", skillCheck })
+    await applyAgentConfig(buildAgents().codex, env, exec)
+
+    // Then the CLI receives the chosen value
+    expect(calls[1]).toContain(`QUESTDB_SKILL_CHECK=${expected}`)
   })
 
   it("reports reconfigured when a questdb entry already existed", async () => {

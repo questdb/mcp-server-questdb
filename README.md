@@ -21,7 +21,9 @@ It walks you through two steps:
 1. **Pick agents**: multi-select from the ones it detects (Claude Code,
    Codex, Cursor, OpenCode, Gemini CLI).
 2. **Review settings**: optionally set `CONSOLE_ORIGIN` and
-   `MCP_BRIDGE_PORT`; press Enter to keep the defaults.
+   `MCP_BRIDGE_PORT`, then choose whether to check GitHub for QuestDB skill
+   updates at startup (`QUESTDB_SKILL_CHECK`). Press Enter to keep each
+   agent's existing preference. The check is on by default for new agents.
 
 The wizard pins each agent's config to the MCP server version that ran it. Your
 QuestDB Web Console expects a specific MCP server version. If you're on an older
@@ -44,13 +46,16 @@ Or add it to your MCP client's config by hand (e.g. `~/.claude/.mcp.json`):
 }
 ```
 
-### Offline / restricted install (no npx)
+### Standalone install (no npx)
 
 Environments that can't run `npx` (no npm registry access, vet-then-vendor
 policies) can use the standalone bundle attached to each supported version's
 [GitHub Release](https://github.com/questdb/mcp-server-questdb/releases):
-a single self-contained `.mjs` file needing only Node ≥ 22, making no
-network connections except the local WebSocket to your Web Console.
+a single self-contained `.mjs` file needing only Node ≥ 22.
+
+By default, the MCP server checks GitHub once at startup for QuestDB skill
+updates. For offline environments, disable this check during setup or set
+`QUESTDB_SKILL_CHECK=0`.
 
 Standalone bundles are available starting with MCP server version 0.4.0. All
 supported QuestDB Web Console versions request MCP server version 0.4.0 or later.

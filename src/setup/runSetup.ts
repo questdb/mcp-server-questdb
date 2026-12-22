@@ -9,8 +9,15 @@ import {
   commandShellLabel,
 } from "../distribution.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
+import { SKILL_CHECK_ENV } from "../skillVersion.js"
 import { brand, gray, green, red, renderBanner } from "./banner.js"
-import { armFastEscape, BACK, confirmBack, text } from "./prompts.js"
+import {
+  armFastEscape,
+  BACK,
+  confirmBack,
+  KEEP_EXISTING_LABEL,
+  text,
+} from "./prompts.js"
 import {
   ALL_AGENT_IDS,
   buildAgents,
@@ -39,7 +46,7 @@ const runEnvAndConfirm = async (
   selectedIds: AgentId[],
   values: SetupAnswers,
 ): Promise<EnvOutcome> => {
-  const fields = ["consoleOrigin", "port", "confirm"] as const
+  const fields = ["consoleOrigin", "port", "skillCheck", "confirm"] as const
   let i = 0
   while (i < fields.length) {
     const field = fields[i]
@@ -66,6 +73,16 @@ const runEnvAndConfirm = async (
       })
       if (r === BACK) goBack = true
       else values.port = r
+    } else if (field === "skillCheck") {
+      const r = await confirmBack({
+        message: SKILL_CHECK_ENV,
+        description:
+          "Check GitHub for QuestDB skill updates when the MCP server starts.",
+        default: values.skillCheck,
+        theme: brandTheme,
+      })
+      if (r === BACK) goBack = true
+      else values.skillCheck = r
     } else {
       printReview(agents, selectedIds, values)
       const r = await confirmBack({
@@ -96,12 +113,12 @@ const printReview = (
   out(
     `    Agents: ${selectedIds.map((id) => agents[id].displayName).join(", ")}\n`,
   )
-  const envEntries = Object.entries(buildBridgeEnv(values))
-  if (envEntries.length === 0) {
-    out("    Env:    all defaults — no env block will be written\n")
-  } else {
-    out("    Env:\n")
-    for (const [k, v] of envEntries) out(`      ${k} = ${v}\n`)
+  out("    Env:\n")
+  for (const [k, v] of Object.entries(buildBridgeEnv(values))) {
+    out(`      ${k} = ${v}\n`)
+  }
+  if (values.skillCheck === undefined) {
+    out(`      ${SKILL_CHECK_ENV} = ${KEEP_EXISTING_LABEL}\n`)
   }
   out("\n")
 }

@@ -123,6 +123,25 @@ describe("confirmBack prompt", () => {
     expect(await answer).toBe(true)
   })
 
+  it("shows the description and distinguishes Enter from yes", async () => {
+    const config = {
+      message: "QUESTDB_SKILL_CHECK",
+      description: "Check GitHub for updates.",
+      default: undefined,
+      theme: {},
+    }
+    const keep = await render(confirmBack, config)
+    expect(keep.getScreen()).toContain(config.description)
+    expect(keep.getScreen()).toContain("default to yes")
+    keep.events.keypress("enter")
+    expect(await keep.answer).toBeUndefined()
+
+    const enable = await render(confirmBack, config)
+    enable.events.type("y")
+    enable.events.keypress("enter")
+    expect(await enable.answer).toBe(true)
+  })
+
   it("returns false when the user types no", async () => {
     // Given a confirm prompt
     const { answer, events } = await render(confirmBack, { message: "Apply?", ...confirmConfig })
