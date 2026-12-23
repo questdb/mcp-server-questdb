@@ -17,7 +17,7 @@ import type {
 } from "../agentProtocol.js"
 import { questionAnswerError } from "../agentProtocol.js"
 import type { Log } from "../types.js"
-import type { AcpAgentConnection } from "./acpAgentProcess.js"
+import type { AcpAgentConnection, AcpAgentProcess } from "./acpAgentProcess.js"
 import type { InboundRejection } from "./inboundMessages.js"
 import {
   configChanges,
@@ -82,10 +82,18 @@ class GeminiToolsUnavailable extends Error {}
 
 type WarmSession = LiveSession & { route: string }
 
+type PendingWarmSession = {
+  attempt: number
+  route: string
+  process: AcpAgentProcess
+  session: Promise<WarmSession | null>
+}
+
 type ActiveTurn = {
   turnId: string
   connection: AcpAgentConnection | null
   sessionId: string | null
+  prompting?: boolean
   cancellation: AbortController
   // Settles when runTurn returns. Stop ends a turn still in setup at once;
   // the conversation's next turn waits for the setup step in progress.
@@ -128,6 +136,7 @@ type QuestionOutcome =
 
 type PendingQuestion = {
   conversationId: string
+  generation: number
   message: AgentQuestionMessage
   resolve: (outcome: QuestionOutcome) => void
   // For a link: the agent's id for it, to close it when the agent no longer
@@ -192,7 +201,8 @@ export class AgentChat implements AgentChannel {
   // The console has one picker. It follows the latest prompt even if an
   // earlier conversation is still opening or answering.
   private configConversationId: string | null = null
-  private warm: Promise<WarmSession | null> | null = null
+  private warm: PendingWarmSession | null = null
+  private warmAttempt = 0
   private sessions = new Map<string, LiveSession>()
   // Keyed by sessionKey(): session ids are only unique within one process.
   private conversationBySession = new Map<string, string>()
@@ -229,8 +239,8 @@ export class AgentChat implements AgentChannel {
           this.decidePermission(request, generation),
         elicit: (request, generation) =>
           this.answerElicitation(request, generation),
-        onElicitationComplete: (elicitationId) =>
-          this.closeLinkRequest(elicitationId),
+        onElicitationComplete: (elicitationId, generation) =>
+          this.closeLinkRequest(elicitationId, generation),
         onExit: (generation) => this.handleAgentExit(generation),
       },
       isBusy: (conversationId) => this.activeTurns.has(conversationId),
@@ -241,7 +251,8 @@ export class AgentChat implements AgentChannel {
   // Starts the agent before the first message: the console learns the
   // agent's models and effort levels, and the first turn starts instantly.
   start(): void {
-    this.warm = this.openWarmSession()
+    this.discardWarm(this.warm)
+    this.openWarmSession()
   }
 
   routeOf(route: string): QuestdbMcpRoute | null {
@@ -249,7 +260,11 @@ export class AgentChat implements AgentChannel {
   }
 
   turnSignalFor(conversationId: string): AbortSignal | undefined {
-    return this.activeTurns.get(conversationId)?.cancellation.signal
+    const turn = this.activeTurns.get(conversationId)
+    if (!turn?.sessionId) return undefined
+    return turn.prompting || turn.cancellation.signal.aborted
+      ? turn.cancellation.signal
+      : undefined
   }
 
   handleBrowserMessage(msg: AgentInboundMessage): void {
@@ -258,7 +273,7 @@ export class AgentChat implements AgentChannel {
         void this.runTurn(msg)
         return
       case "agent_cancel":
-        this.cancelTurn(msg.conversationId)
+        this.cancelTurn(msg.conversationId, undefined, msg.turnId)
         return
       case "agent_question_answer":
         this.resolveQuestion(msg.requestId, msg.answers)
@@ -348,6 +363,7 @@ export class AgentChat implements AgentChannel {
 
   stop(): Promise<void> {
     if (this.graceTimer) clearTimeout(this.graceTimer)
+    this.forgetLiveSessions()
     return this.processes.stopAll()
   }
 
@@ -366,36 +382,71 @@ export class AgentChat implements AgentChannel {
     })
   }
 
-  private async openWarmSession(): Promise<WarmSession | null> {
-    this.setStatus({ state: "starting", error: null })
-    const route = this.newRoute()
-    try {
-      const connection = await this.processes.forWarmSession().connection()
-      const created = await this.newSession(connection, route)
-      this.setStatus({
-        state: "ready",
-        config: created.config,
-        error: null,
-        acceptsImages:
-          connection.capabilities.promptCapabilities?.image === true,
-      })
-      return { ...created, route }
-    } catch (err) {
-      this.routes.delete(route)
-      if (isAuthError(err) || err instanceof GeminiToolsUnavailable)
-        this.freshProcessNeeded = true
-      this.setStatus({
-        state: "error",
-        error: describeAgentError(err, this.config.launch),
-      })
-      return null
+  private discardWarm(warm: PendingWarmSession | null): void {
+    if (!warm) return
+    if (this.warm === warm) this.warm = null
+    if (this.warmAttempt === warm.attempt) this.warmAttempt++
+    if (this.routes.get(warm.route)?.conversationId === null) {
+      this.routes.delete(warm.route)
     }
+  }
+
+  private openWarmSession(): void {
+    const attempt = ++this.warmAttempt
+    const route = this.newRoute()
+    const agentProcess = this.processes.forWarmSession()
+    this.setStatus({ state: "starting", error: null })
+    const session = (async (): Promise<WarmSession | null> => {
+      try {
+        const connection = await agentProcess.connection()
+        if (attempt !== this.warmAttempt) {
+          this.routes.delete(route)
+          return null
+        }
+        const created = await this.newSession(connection, route)
+        if (attempt !== this.warmAttempt) {
+          this.routes.delete(route)
+          return null
+        }
+        const acceptsImages =
+          connection.capabilities.promptCapabilities?.image === true
+        if (this.configConversationId === null) {
+          this.setStatus({
+            state: "ready",
+            config: created.config,
+            error: null,
+            acceptsImages,
+          })
+        } else if (this.status.state === "starting") {
+          this.setStatus({
+            state: "ready",
+            error: null,
+            acceptsImages,
+          })
+        }
+        return { ...created, route }
+      } catch (err) {
+        this.routes.delete(route)
+        if (attempt !== this.warmAttempt) return null
+        if (isAuthError(err) || err instanceof GeminiToolsUnavailable)
+          this.freshProcessNeeded = true
+        this.setStatus({
+          state: "error",
+          error: describeAgentError(err, this.config.launch),
+        })
+        return null
+      }
+    })()
+    this.warm = { attempt, route, process: agentProcess, session }
   }
 
   private async restart(): Promise<void> {
     this.freshProcessNeeded = false
-    await this.processes.stopAll()
     this.forgetLiveSessions()
+    this.configConversationId = null
+    const attempt = this.warmAttempt
+    await this.processes.stopAll()
+    if (attempt !== this.warmAttempt) return
     this.start()
   }
 
@@ -406,7 +457,11 @@ export class AgentChat implements AgentChannel {
       this.conversationBySession.delete(sessionKey(session))
     }
     this.sessions.clear()
-    this.warm = null
+    this.warmAttempt++
+    this.discardWarm(this.warm)
+    for (const [route, entry] of this.routes) {
+      if (entry.conversationId === null) this.routes.delete(route)
+    }
   }
 
   private forgetSessionOf(conversationId: string): void {
@@ -443,6 +498,8 @@ export class AgentChat implements AgentChannel {
   }
 
   private bindRoute(route: string, conversationId: string): void {
+    const previous = this.routeByConversation.get(conversationId)
+    if (previous && previous !== route) this.routes.delete(previous)
     this.routes.get(route)!.conversationId = conversationId
     this.routeByConversation.set(conversationId, route)
   }
@@ -459,7 +516,8 @@ export class AgentChat implements AgentChannel {
     connection: AcpAgentConnection,
     route: string,
   ): Promise<LiveSession> {
-    this.routes.get(route)!.toolsListed = false
+    const entry = this.routes.get(route)
+    if (entry) entry.toolsListed = false
     const response = await connection.agent.request("session/new", {
       cwd: this.info.cwd,
       mcpServers: [this.config.questdbMcpServerFor(route)],
@@ -540,11 +598,21 @@ export class AgentChat implements AgentChannel {
   private async claimWarmSession(
     connection: AcpAgentConnection,
     conversationId: string,
+    pending: PendingWarmSession | null = this.warm,
   ): Promise<LiveSession | null> {
-    const pending = this.warm
-    this.warm = null
-    const warm = await pending
-    if (!warm || warm.generation !== connection.generation) return null
+    if (!pending) return null
+    if (this.warm === pending) this.warm = null
+    const warm = await pending.session
+    if (!warm) return null
+    if (
+      warm.generation !== connection.generation ||
+      !this.routes.has(warm.route)
+    ) {
+      if (this.routes.get(warm.route)?.conversationId === null) {
+        this.routes.delete(warm.route)
+      }
+      return null
+    }
     this.bindRoute(warm.route, conversationId)
     return warm
   }
@@ -552,6 +620,7 @@ export class AgentChat implements AgentChannel {
   private async sessionFor(
     connection: AcpAgentConnection,
     conversationId: string,
+    pendingWarm: PendingWarmSession | null = null,
   ): Promise<LiveSession> {
     const { store } = this.config
     const saved = await store.get(conversationId)
@@ -560,16 +629,29 @@ export class AgentChat implements AgentChannel {
       live?.generation === connection.generation &&
       (!saved || saved.sessionId === live.sessionId)
     ) {
+      if (pendingWarm) this.discardWarm(pendingWarm)
       if (saved && !saved.instructionsPending) live.instructionsPending = false
       return live
     }
     if (live) this.forgetSessionOf(conversationId)
 
-    let session =
-      (saved
-        ? await this.reopenSession(connection, conversationId, saved)
-        : await this.claimWarmSession(connection, conversationId)) ??
-      (await this.newSession(connection, this.routeFor(conversationId)))
+    let session: LiveSession
+    if (saved) {
+      if (pendingWarm) this.discardWarm(pendingWarm)
+      session =
+        (await this.reopenSession(connection, conversationId, saved)) ??
+        (await this.newSession(connection, this.routeFor(conversationId)))
+    } else {
+      const warmCandidate = this.processes.perConversation
+        ? pendingWarm
+        : this.warm
+      session =
+        (await this.claimWarmSession(
+          connection,
+          conversationId,
+          warmCandidate,
+        )) ?? (await this.newSession(connection, this.routeFor(conversationId)))
+    }
 
     const conflict = await store.compareAndSet(conversationId, saved, session)
     if (conflict) {
@@ -679,6 +761,7 @@ export class AgentChat implements AgentChannel {
     const stoppedSetup = this.stoppedSetups.get(conversationId)
     this.activeTurns.set(conversationId, turn)
     this.configConversationId = conversationId
+    let warmToClaim: PendingWarmSession | null = null
     try {
       if (stoppedSetup) {
         await stoppedSetup
@@ -688,8 +771,8 @@ export class AgentChat implements AgentChannel {
       // stop its turn too.
       if (this.freshProcessNeeded && this.activeTurns.size === 1) {
         this.freshProcessNeeded = false
-        await this.processes.stopAll()
         this.forgetLiveSessions()
+        await this.processes.stopAll()
         if (!this.processes.perConversation) this.start()
         if (ended()) return
       } else if (
@@ -698,11 +781,43 @@ export class AgentChat implements AgentChannel {
       ) {
         this.start()
       }
-      turn.connection = await this.processes
-        .forConversation(conversationId)
-        .connection()
-      if (ended()) return
-      const session = await this.sessionFor(turn.connection, conversationId)
+      const agentProcess = this.processes.forConversation(conversationId)
+      if (
+        this.processes.perConversation &&
+        this.warm?.process === agentProcess
+      ) {
+        warmToClaim = this.warm
+        this.warm = null
+        const saved = await this.config.store.get(conversationId)
+        if (ended()) {
+          this.discardWarm(warmToClaim)
+          warmToClaim = null
+          await agentProcess.stop()
+          return
+        }
+        if (saved) {
+          this.discardWarm(warmToClaim)
+          warmToClaim = null
+          await agentProcess.stop()
+          if (ended()) return
+        }
+      }
+      turn.connection = await agentProcess.connection()
+      if (ended()) {
+        if (warmToClaim) {
+          this.discardWarm(warmToClaim)
+          warmToClaim = null
+          await agentProcess.stop()
+        }
+        return
+      }
+      const pendingWarm = warmToClaim
+      warmToClaim = null
+      const session = await this.sessionFor(
+        turn.connection,
+        conversationId,
+        pendingWarm,
+      )
       if (ended()) return
       await this.applySettings(turn.connection, session, desired)
       const readsImages =
@@ -751,10 +866,16 @@ export class AgentChat implements AgentChannel {
       }
       this.config.log("INFO", "sending prompt to agent")
       turn.sessionId = session.sessionId
-      const response = await turn.connection.agent.request("session/prompt", {
-        sessionId: session.sessionId,
-        prompt,
-      })
+      turn.prompting = true
+      let response: acp.PromptResponse
+      try {
+        response = await turn.connection.agent.request("session/prompt", {
+          sessionId: session.sessionId,
+          prompt,
+        })
+      } finally {
+        turn.prompting = false
+      }
       if (sendingInstructions) {
         session.instructionsPending = false
         await this.config.store.compareAndSet(
@@ -779,6 +900,7 @@ export class AgentChat implements AgentChannel {
       this.config.log("ERROR", `agent turn failed: ${error}`)
       if (!ended()) this.endTurn(conversationId, { outcome: "failed", error })
     } finally {
+      if (warmToClaim) this.discardWarm(warmToClaim)
       settle()
       if (this.stoppedSetups.get(conversationId) === turn.settled) {
         this.stoppedSetups.delete(conversationId)
@@ -788,9 +910,24 @@ export class AgentChat implements AgentChannel {
 
   // An expired turn is stopped by the bridge, not the user: it ends as
   // expired rather than as the user's Stop (see endTurn).
-  private cancelTurn(conversationId: string, reason?: "expired"): void {
+  private cancelTurn(
+    conversationId: string,
+    reason?: "expired",
+    turnId?: string,
+  ): void {
     const turn = this.activeTurns.get(conversationId)
-    if (!turn || turn.cancellation.signal.aborted) return
+    if (!turn || (turnId !== undefined && turn.turnId !== turnId)) {
+      if (reason !== "expired" && turnId !== undefined) {
+        this.sendTurnEnd(conversationId, turnId, {
+          outcome: "completed",
+          stopReason: "cancelled",
+          usage: null,
+          dispatched: false,
+        })
+      }
+      return
+    }
+    if (turn.cancellation.signal.aborted) return
     turn.cancellation.abort(reason)
     this.cancelQuestionsOf(conversationId)
     if (turn.connection && turn.sessionId) {
@@ -934,6 +1071,9 @@ export class AgentChat implements AgentChannel {
       if (startsMessage && turn.messages.current) {
         turn.messages = { current: "", previous: turn.messages.current }
       }
+      if (startsMessage && turn.reply) {
+        this.flushReply(conversationId, turn)
+      }
       if (
         startsMessage &&
         turn.reply &&
@@ -944,9 +1084,6 @@ export class AgentChat implements AgentChannel {
         return
       }
       turn.messages.current += update.text
-      if (turn.reply && turn.reply.messageId !== update.messageId) {
-        this.flushReply(conversationId, turn)
-      }
       turn.reply ??= {
         stream: new LocalImageStream(this.info.cwd),
         messageId: update.messageId,
@@ -955,7 +1092,12 @@ export class AgentChat implements AgentChannel {
       const text = turn.reply.stream.push(update.text)
       if (!text) return
       update = { ...update, text }
-    } else if (turn.reply) {
+    } else if (
+      turn.reply &&
+      update.kind !== "usage" &&
+      update.kind !== "notice" &&
+      update.kind !== "plan"
+    ) {
       // A step between two parts of the reply ends the part before it.
       this.flushReply(conversationId, turn)
     }
@@ -1022,6 +1164,7 @@ export class AgentChat implements AgentChannel {
     if (request.mode === "url" && "url" in request) {
       return this.askToOpenLink(
         conversationId,
+        generation,
         request.message,
         String(request.url),
         typeof request.elicitationId === "string" ? request.elicitationId : "",
@@ -1038,6 +1181,7 @@ export class AgentChat implements AgentChannel {
     }
     const outcome = await this.askQuestion(
       conversationId,
+      generation,
       request.message,
       fields,
     )
@@ -1062,6 +1206,7 @@ export class AgentChat implements AgentChannel {
   // connects to. Only web pages are shown; the user opens it or declines.
   private async askToOpenLink(
     conversationId: string,
+    generation: number,
     text: string,
     url: string,
     elicitationId: string,
@@ -1073,7 +1218,7 @@ export class AgentChat implements AgentChannel {
       )
       return { action: "decline" }
     }
-    const outcome = await this.askQuestion(conversationId, text, [], {
+    const outcome = await this.askQuestion(conversationId, generation, text, [], {
       url,
       elicitationId,
     })
@@ -1087,9 +1232,14 @@ export class AgentChat implements AgentChannel {
     }
   }
 
-  private closeLinkRequest(elicitationId: string): void {
+  private closeLinkRequest(elicitationId: string, generation: number): void {
     for (const [requestId, pending] of this.pendingQuestions) {
-      if (!elicitationId || pending.elicitationId !== elicitationId) continue
+      if (
+        !elicitationId ||
+        pending.elicitationId !== elicitationId ||
+        pending.generation !== generation
+      )
+        continue
       this.pendingQuestions.delete(requestId)
       pending.resolve({ kind: "answered", answers: {} })
       this.deliver({
@@ -1102,6 +1252,7 @@ export class AgentChat implements AgentChannel {
 
   private askQuestion(
     conversationId: string,
+    generation: number,
     text: string,
     fields: AgentQuestionField[],
     link?: { url: string; elicitationId: string },
@@ -1118,6 +1269,7 @@ export class AgentChat implements AgentChannel {
     return new Promise((resolve) => {
       this.pendingQuestions.set(message.requestId, {
         conversationId,
+        generation,
         message,
         resolve,
         ...(link?.elicitationId && { elicitationId: link.elicitationId }),

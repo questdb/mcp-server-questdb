@@ -105,6 +105,21 @@ const createQuestdbMcpServer = (
     const args = req.params.arguments ?? {}
     log("INFO", `agent tool_call: ${name}`)
     log("DEBUG", `  args: ${JSON.stringify(args)}`)
+    const conversationId = route.conversationId
+    const turnSignal =
+      conversationId === null
+        ? undefined
+        : session.turnSignalFor(conversationId)
+    if (conversationId === null || !turnSignal || turnSignal.aborted) {
+      const text = turnSignal?.aborted
+        ? "CANCELLED: the user stopped this turn, so the call did not run."
+        : "CANCELLED: no active turn in this conversation, so the call did not run."
+      log(
+        "WARN",
+        `agent tool_result: ${name} rejected (${conversationId ?? "unclaimed"})`,
+      )
+      return { content: [{ type: "text", text }], isError: true }
+    }
     const startedAt = Date.now()
     let result: ToolResultPayload
     try {
@@ -112,7 +127,7 @@ const createQuestdbMcpServer = (
         name,
         args,
         extra.signal,
-        route.conversationId ?? undefined,
+        conversationId,
       )
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err)

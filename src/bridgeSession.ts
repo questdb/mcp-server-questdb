@@ -266,6 +266,10 @@ export class BridgeSession {
     this.agentChannel = channel
   }
 
+  turnSignalFor(conversationId: string): AbortSignal | undefined {
+    return this.agentChannel?.turnSignalFor(conversationId)
+  }
+
   setMcpClient(rawName: unknown): void {
     this.mcpClientName = mcpClientNameOf(rawName)
   }
@@ -544,6 +548,26 @@ export class BridgeSession {
     callerSignal?: AbortSignal,
     conversationId?: string,
   ): Promise<ToolResultPayload> {
+    // In chat mode, a tool call runs only for a bound conversation with a live
+    // non-aborted turn. Capture this turn's signal so a later turn in the same
+    // conversation is never affected.
+    const turnSignal =
+      conversationId === undefined
+        ? undefined
+        : this.agentChannel?.turnSignalFor(conversationId)
+    if (this.agentChannel && (!turnSignal || turnSignal.aborted)) {
+      return Promise.resolve({
+        content: [
+          {
+            type: "text",
+            text: turnSignal?.aborted
+              ? "CANCELLED: the user stopped this turn, so the call did not run."
+              : "CANCELLED: no active turn in this conversation, so the call did not run.",
+          },
+        ],
+        isError: true,
+      })
+    }
     if (this.state !== "S1" || !this.browser) {
       return Promise.resolve({
         content: [
@@ -558,12 +582,6 @@ export class BridgeSession {
         isError: true,
       })
     }
-    // An agent can keep its HTTP request open after Stop, waiting for the
-    // result. Capture this turn, not a later one in the same conversation.
-    const turnSignal =
-      conversationId === undefined
-        ? undefined
-        : this.agentChannel?.turnSignalFor(conversationId)
     const signal =
       turnSignal && callerSignal
         ? AbortSignal.any([turnSignal, callerSignal])
@@ -573,9 +591,7 @@ export class BridgeSession {
         content: [
           {
             type: "text",
-            text: turnSignal?.aborted
-              ? "CANCELLED: the user stopped this turn, so the call did not run."
-              : "cancelled: tool call cancelled before dispatch",
+            text: "cancelled: tool call cancelled before dispatch",
           },
         ],
         isError: true,

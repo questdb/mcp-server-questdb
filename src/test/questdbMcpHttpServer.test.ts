@@ -1,5 +1,5 @@
 import { request } from "node:http"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
 import { BridgeSession } from "../bridgeSession.js"
 import {
@@ -27,7 +27,17 @@ const startServer = async (
     getDeadlineMs: () => 1_000,
   }),
   log: Log = () => undefined,
+  turnSignalFor: (conversationId: string) => AbortSignal | undefined = (id) =>
+    id === "conversation-1" ? new AbortController().signal : undefined,
 ) => {
+  session.attachAgentChannel({
+    info: { id: "fake", label: "Fake Agent", cwd: "/tmp" },
+    turnSignalFor,
+    handleBrowserMessage: () => undefined,
+    handleRejectedMessage: () => undefined,
+    onBrowserAttached: () => undefined,
+    onBrowserDetached: () => undefined,
+  })
   const server = await startQuestdbMcpHttpServer({
     session,
     token: TOKEN,
@@ -350,6 +360,68 @@ describe("questdb MCP HTTP server", () => {
       expect(names).toContain(tool.slice(1, -1))
     }
     expect(text).not.toMatch(/get_pairing_credentials|wait_for_pairing/)
+  })
+
+  it("rejects tools/call on unclaimed, idle or aborted routes without calling the browser while keeping tools/list working", async () => {
+    // Given a paired console whose turn signal can be toggled
+    const session = new BridgeSession({
+      token: "browser-token",
+      getPort: () => 1,
+      consoleOrigin: "http://127.0.0.1:9000",
+      getDeadlineMs: () => 5_000,
+    })
+    const sent: AnyMessage[] = []
+    session.attachBrowser({
+      send: (msg) => {
+        sent.push(msg)
+        return true
+      },
+      close: () => undefined,
+      terminate: () => undefined,
+    })
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "hello",
+      token: "browser-token",
+      userAgent: "test",
+      expectedBridgeVersion: MCP_BRIDGE_VERSION,
+      consoleOrigin: "http://127.0.0.1:9000",
+      tools: [
+        {
+          name: "delete_tab",
+          description: "x",
+          inputSchema: { type: "object" },
+        },
+      ],
+      permissions: { grantSchemaAccess: true, read: true, write: true },
+    })
+    const callSpy = vi.spyOn(session, "callBrowserTool")
+    let turnSignal: AbortSignal | undefined = undefined
+    const server = await startServer(session, () => undefined, () => turnSignal)
+
+    // When tools/list and tools/call run on an unclaimed warm route, an idle route, and an aborted turn
+    const listedWarm = await listTools(server.urlFor(UNCLAIMED_ROUTE))
+    const warmCall = (await (
+      await callTool(server.urlFor(UNCLAIMED_ROUTE), "delete_tab")
+    ).json()) as { result: { content: { text: string }[]; isError: boolean } }
+    const idleCall = (await (
+      await callTool(server.urlFor(ROUTE), "delete_tab")
+    ).json()) as { result: { content: { text: string }[]; isError: boolean } }
+    turnSignal = AbortSignal.abort()
+    const abortedCall = (await (
+      await callTool(server.urlFor(ROUTE), "delete_tab")
+    ).json()) as { result: { content: { text: string }[]; isError: boolean } }
+
+    // Then tools/list still succeeds on the warm route, and every tools/call fails closed
+    expect(listedWarm.status).toBe(200)
+    expect(warmCall.result.isError).toBe(true)
+    expect(idleCall.result.isError).toBe(true)
+    expect(abortedCall.result.isError).toBe(true)
+    expect(warmCall.result.content[0].text).toMatch(/^CANCELLED: /)
+    expect(idleCall.result.content[0].text).toMatch(/^CANCELLED: /)
+    expect(abortedCall.result.content[0].text).toMatch(/^CANCELLED: /)
+    expect(callSpy).not.toHaveBeenCalled()
+    expect(sent.some((msg) => msg.type === "tool_call")).toBe(false)
   })
 })
 

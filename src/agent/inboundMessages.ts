@@ -65,6 +65,7 @@ const inboundMessage = z.discriminatedUnion("type", [
     v: z.string(),
     type: z.literal("agent_cancel"),
     conversationId: id,
+    turnId: id.optional(),
   }),
   z.object({
     v: z.string(),

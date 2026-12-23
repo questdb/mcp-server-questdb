@@ -1871,9 +1871,14 @@ describe("BridgeSession — agent channel", () => {
   })
 
   it("sends agent frames only to a paired console, and names the conversation of a tool call", async () => {
-    // Given a session with an agent channel
+    // Given a session with an agent channel and a live turn on c1
     const { session } = makeSession()
-    session.attachAgentChannel(makeAgentChannel())
+    const channel = makeAgentChannel()
+    const activeTurn = new AbortController()
+    channel.turnSignalFor.mockImplementation((conversationId) =>
+      conversationId === "c1" ? activeTurn.signal : undefined,
+    )
+    session.attachAgentChannel(channel)
     const browser = makeFakeBrowser()
     const status: AgentStatusMessage = {
       v: MCP_BRIDGE_VERSION,
@@ -1909,6 +1914,49 @@ describe("BridgeSession — agent channel", () => {
       conversationId: "c1",
     })
   })
+
+  it.each([
+    {
+      label: "conversationId is omitted",
+      conversationId: undefined,
+      turnSignal: () => new AbortController().signal,
+    },
+    {
+      label: "no turn is active",
+      conversationId: "c1",
+      turnSignal: () => undefined,
+    },
+    {
+      label: "the turn was stopped",
+      conversationId: "c1",
+      turnSignal: () => AbortSignal.abort(),
+    },
+  ])(
+    "rejects a chat-mode tool call when $label",
+    async ({ conversationId, turnSignal }) => {
+      // Given a paired session in chat mode
+      const { session } = makeSession()
+      const channel = makeAgentChannel()
+      channel.turnSignalFor.mockImplementation(turnSignal)
+      session.attachAgentChannel(channel)
+      const browser = makeFakeBrowser()
+      session.attachBrowser(browser.conn)
+      sendHello(session)
+
+      // When a tool is called without a live non-aborted turn
+      const result = await session.callBrowserTool(
+        "list_cells",
+        {},
+        undefined,
+        conversationId,
+      )
+
+      // Then it fails closed without dispatching to the browser
+      expect(result.isError).toBe(true)
+      expect(result.content[0].text).toMatch(/^CANCELLED: /)
+      expect(browser.sent.some((m) => m.type === "tool_call")).toBe(false)
+    },
+  )
 
   it("opens a console served under a path at that path", () => {
     // Given
