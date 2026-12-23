@@ -49,13 +49,21 @@ export const isWindowsCommandNotFound = (
   (code === 9009 || stderr.toLowerCase().includes("is not recognized"))
 
 // Setup and upgrade run in the caller's directory, not an agent workspace.
-// Preserve POSIX PATH order, including relative directories, for these commands.
-const findSetupCodex = (): string | undefined => {
-  if (WINDOWS || process.env.CODEX_PATH) return findAgentCli("codex")
-  const path = process.env.PATH?.split(delimiter)
-    .map((dir) => resolve(dir))
+// Preserve POSIX PATH order for non-empty directories (including relative
+// ones), match POSIX execvp by searching nothing when PATH is "", and never
+// resolve an empty PATH segment to process.cwd().
+export const findSetupCodex = (
+  env: NodeJS.ProcessEnv = process.env,
+  cwd = process.cwd(),
+  home?: string,
+): string | undefined => {
+  if (WINDOWS || env.CODEX_PATH) return findAgentCli("codex", home, env)
+  if (env.PATH === "") return undefined
+  const path = env.PATH?.split(delimiter)
+    .filter(Boolean)
+    .map((dir) => resolve(cwd, dir))
     .join(delimiter)
-  return findAgentCli("codex", undefined, { PATH: path })
+  return findAgentCli("codex", home, { PATH: path })
 }
 
 // Upgrade treats a missing installation as absent. A CLI we found or the

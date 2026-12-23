@@ -1,7 +1,13 @@
 import { execSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
-import { join, relative } from "node:path"
+import { delimiter, join, relative } from "node:path"
 import { describe, expect, it, vi } from "vitest"
 import { parseCli } from "../cli.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
@@ -281,6 +287,50 @@ describe("upgradeAgent — PUT semantics", () => {
       } finally {
         vi.unstubAllEnvs()
         rmSync(bin, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(windows).each([
+    ["empty PATH", () => ""],
+    [
+      "leading empty PATH segment",
+      (missing: string) => `${delimiter}${missing}`,
+    ],
+    [
+      "trailing empty PATH segment",
+      (missing: string) => `${missing}${delimiter}`,
+    ],
+  ])(
+    "treats Codex as absent without running a cwd binary on %s",
+    async (_label, buildPath) => {
+      // Given a benign executable named `codex` in the current working directory
+      const cwd = mkdtempSync(join(tmpdir(), "qdb-upgrade-cwd-"))
+      const entry = codexGetJson(["-y", "@questdb/mcp-server-questdb@0.3.0"])
+      const cwdSpy = vi.spyOn(process, "cwd").mockReturnValue(cwd)
+      try {
+        vi.stubEnv("HOME", cwd)
+        vi.stubEnv("USERPROFILE", cwd)
+        vi.stubEnv("APPDATA", undefined)
+        vi.stubEnv("CODEX_HOME", cwd)
+        vi.stubEnv("CODEX_PATH", undefined)
+        vi.stubEnv("PATH", buildPath(join(cwd, "missing")))
+        writeFileSync(
+          join(cwd, "codex"),
+          `#!/bin/sh\necho "$*" >> "$CODEX_HOME/calls"\nif [ "$2" = get ]; then echo '${entry}'; fi\n`,
+          { mode: 0o755 },
+        )
+
+        // When upgrade probes Codex
+        const result = await upgradeAgent(buildAgents().codex)
+
+        // Then upgrade reports Codex absent and never executes the cwd binary
+        expect(result).toEqual({ agent: "Codex", kind: "absent" })
+        expect(existsSync(join(cwd, "calls"))).toBe(false)
+      } finally {
+        cwdSpy.mockRestore()
+        vi.unstubAllEnvs()
+        rmSync(cwd, { recursive: true, force: true })
       }
     },
   )

@@ -1,6 +1,10 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { delimiter, join } from "node:path"
 import { describe, expect, it } from "vitest"
 import {
   codexNotFoundError,
+  findSetupCodex,
   getCodexServer,
   isCodexNotFound,
   isWindowsCommandNotFound,
@@ -290,5 +294,89 @@ describe("stringEnv", () => {
     expect(stringEnv({})).toBeUndefined()
     expect(stringEnv(null)).toBeUndefined()
     expect(stringEnv("env")).toBeUndefined()
+  })
+})
+
+describe.skipIf(process.platform === "win32")("findSetupCodex", () => {
+  const touchExecutable = (path: string): string => {
+    writeFileSync(path, "", { mode: 0o755 })
+    return path
+  }
+
+  it("returns undefined when PATH is empty without resolving cwd or home fallback", () => {
+    const root = mkdtempSync(join(tmpdir(), "qdb-codex-path-"))
+    const cwd = join(root, "cwd")
+    const home = join(root, "home")
+    const overrideDir = join(root, "override")
+    try {
+      mkdirSync(cwd, { recursive: true })
+      mkdirSync(join(home, ".local", "bin"), { recursive: true })
+      mkdirSync(overrideDir, { recursive: true })
+      touchExecutable(join(cwd, "codex"))
+      const homeCli = touchExecutable(join(home, ".local", "bin", "codex"))
+      const overrideCli = touchExecutable(join(overrideDir, "codex"))
+
+      expect(findSetupCodex({ PATH: "" }, cwd, home)).toBeUndefined()
+      expect(
+        findSetupCodex({ PATH: "", CODEX_PATH: overrideCli }, cwd, home),
+      ).toBe(overrideCli)
+      expect(findSetupCodex({}, cwd, home)).toBe(homeCli)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("ignores empty PATH segments instead of mapping them to cwd", () => {
+    const root = mkdtempSync(join(tmpdir(), "qdb-codex-path-"))
+    const cwd = join(root, "cwd")
+    const home = join(root, "home")
+    const emptyDir = join(root, "empty")
+    const binDir = join(root, "bin")
+    try {
+      mkdirSync(cwd, { recursive: true })
+      mkdirSync(home, { recursive: true })
+      mkdirSync(emptyDir, { recursive: true })
+      mkdirSync(binDir, { recursive: true })
+      touchExecutable(join(cwd, "codex"))
+      const binCli = touchExecutable(join(binDir, "codex"))
+
+      for (const pathValue of [
+        delimiter,
+        `${delimiter}${emptyDir}`,
+        `${emptyDir}${delimiter}`,
+        `${emptyDir}${delimiter}${delimiter}${emptyDir}`,
+      ]) {
+        expect(findSetupCodex({ PATH: pathValue }, cwd, home)).toBeUndefined()
+      }
+      expect(findSetupCodex({ PATH: `${delimiter}${binDir}` }, cwd, home)).toBe(
+        binCli,
+      )
+      expect(findSetupCodex({ PATH: `${binDir}${delimiter}` }, cwd, home)).toBe(
+        binCli,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("preserves non-empty relative PATH directories in PATH order", () => {
+    const root = mkdtempSync(join(tmpdir(), "qdb-codex-path-"))
+    const cwd = join(root, "cwd")
+    const relBin = join(cwd, "tools")
+    const otherBin = join(root, "other")
+    const home = join(root, "home")
+    try {
+      mkdirSync(relBin, { recursive: true })
+      mkdirSync(otherBin, { recursive: true })
+      mkdirSync(home, { recursive: true })
+      const relCli = touchExecutable(join(relBin, "codex"))
+      touchExecutable(join(otherBin, "codex"))
+
+      expect(
+        findSetupCodex({ PATH: `tools${delimiter}${otherBin}` }, cwd, home),
+      ).toBe(relCli)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
