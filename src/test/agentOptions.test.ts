@@ -27,7 +27,11 @@ import {
   resolveAgentLaunch,
 } from "../agent/agentPresets.js"
 import { autoApprovalOf, isQuestdbToolCall } from "../agent/agentPermissions.js"
-import { spawnCommandOf } from "../agent/acpAgentProcess.js"
+import {
+  needsWindowsShell,
+  spawnArgsOf,
+  spawnCommandOf,
+} from "../agent/acpAgentProcess.js"
 import {
   parseInboundAgentMessage,
   rejectionOf,
@@ -263,6 +267,38 @@ describe("parseConnectOptions", () => {
     })
   })
 
+  it.each([
+    ["empty --agent-command", ["--agent-command", ""], /--agent-command/],
+    [
+      "whitespace --agent-command",
+      ["--agent-command", "   "],
+      /--agent-command/,
+    ],
+    [
+      "empty quoted --agent-command",
+      ["--agent-command", '""'],
+      /--agent-command/,
+    ],
+    [
+      "both --agent and --agent-command",
+      ["--agent", "claude", "--agent-command", "my-agent"],
+      /--agent.*--agent-command/,
+    ],
+    [
+      "invalid --agent with --agent-command",
+      ["--agent", "invalid", "--agent-command", "my-agent"],
+      /--agent.*--agent-command/,
+    ],
+  ])("rejects %s", (_label, args, pattern) => {
+    // Given malformed or conflicting agent flags
+    // When
+    const parsed = parseConnectOptions(args, {}, "/")
+
+    // Then
+    expect(parsed.kind).toBe("error")
+    if (parsed.kind === "error") expect(parsed.error).toMatch(pattern)
+  })
+
   it("remembers whether --port or MCP_BRIDGE_PORT fixed the port, --port first", () => {
     // When
     const byOption = connectOptionsOf(["--port", "9123"], {
@@ -451,6 +487,31 @@ describe("spawnCommandOf", () => {
       `"${command}"`,
     )
     expect(spawnCommandOf({ command: "/usr/bin/node" })).toBe("/usr/bin/node")
+  })
+
+  it("escapes % and quotes shell arguments and matches Windows .cmd/.bat case-insensitively", () => {
+    // Given a Windows batch launcher path and args with spaces, %, trailing backslash, and empty string
+    const command = "C:\\Users\\My %TEMP%\\agent.cmd"
+    const args = ["--dir", "C:\\Program Files\\My Workspace\\", "%APPDATA%", ""]
+
+    // When preparing the command and arguments for shell vs direct spawn
+    const quotedCommand = spawnCommandOf({ command, shell: true })
+    const quotedArgs = spawnArgsOf({ args, shell: true })
+    const rawArgs = spawnArgsOf({ args, shell: false })
+
+    // Then shell launches quote and escape every piece, and .cmd/.bat match regardless of case
+    expect(quotedCommand).toBe('"C:\\Users\\My %%TEMP%%\\agent.cmd"')
+    expect(quotedArgs).toEqual([
+      "--dir",
+      '"C:\\Program Files\\My Workspace\\\\"',
+      '"%%APPDATA%%"',
+      '""',
+    ])
+    expect(rawArgs).toEqual(args)
+    expect(needsWindowsShell("C:\\bin\\AGENT.CMD", "win32")).toBe(true)
+    expect(needsWindowsShell("C:\\bin\\agent.bat", "win32")).toBe(true)
+    expect(needsWindowsShell("C:\\bin\\agent.exe", "win32")).toBe(false)
+    expect(needsWindowsShell("/usr/bin/agent.cmd", "linux")).toBe(false)
   })
 })
 
@@ -1085,4 +1146,44 @@ describe("agent questions", () => {
       question_1: SKIPPED_ANSWER,
     })
   })
+
+  it("rejects a form elicitation with no fields", () => {
+    // Given an empty-property form schema
+    const schema = { type: "object" as const, properties: {} }
+
+    // When converting the schema into console fields
+    const fields = questionFieldsOf(schema)
+
+    // Then it returns null so the bridge cancels the unrenderable form
+    expect(fields).toBeNull()
+  })
+
+  it.each(["constructor", "toString", "__proto__"])(
+    "handles Object.prototype field name %s in None of the above answers",
+    (fieldId) => {
+      // Given a choice field whose id collides with Object.prototype
+      const noteId = `${fieldId}_note`
+      const schema = {
+        type: "object" as const,
+        properties: {
+          [fieldId]: {
+            type: "string" as const,
+            oneOf: [
+              { const: "QuestDB", title: "QuestDB" },
+              { const: "None of the above", title: "None of the above" },
+            ],
+          },
+          [noteId]: { type: "string" as const },
+        },
+      }
+
+      // When the user answers via the own-answer note field
+      const content = elicitationContentOf(schema, { [noteId]: "SQLite" })
+
+      // Then the bridge includes the None of the above marker as an own property
+      expect(Object.hasOwn(content, fieldId)).toBe(true)
+      expect(content[fieldId]).toBe("None of the above")
+      expect(content[noteId]).toBe("SQLite")
+    },
+  )
 })
