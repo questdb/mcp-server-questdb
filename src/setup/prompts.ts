@@ -98,27 +98,18 @@ export const text = createPrompt<string | Back, TextConfig>((config, done) => {
   ]
 })
 
-export const KEEP_EXISTING_LABEL = "keep existing (default: yes)"
-
 type ConfirmConfig = {
   message: string
-  // An undefined default leaves each agent's existing choice untouched.
-  default: boolean | undefined
-  description?: string
+  default: boolean
   theme: ThemeArg
 }
 
-const YES = ["y", "yes"]
-const NO = ["n", "no"]
-
-// Enter accepts (the default when empty), y/n typed, Esc returns BACK. Anything
-// else asks again: "1" or "true" must not be read as "no".
-export const confirmBack = createPrompt<boolean | undefined | Back, ConfirmConfig>(
+// Enter accepts (the default when empty), y/n typed, Esc returns BACK.
+export const confirmBack = createPrompt<boolean | Back, ConfirmConfig>(
   (config, done) => {
     const theme = makeTheme(config.theme)
     const [status, setStatus] = useState<string>("idle")
     const [value, setValue] = useState("")
-    const [errorMsg, setError] = useState<string | undefined>(undefined)
     const prefix = usePrefix({ status, theme })
 
     useKeypress((key, rl) => {
@@ -130,35 +121,20 @@ export const confirmBack = createPrompt<boolean | undefined | Back, ConfirmConfi
       }
       if (isEnterKey(key)) {
         const lower = value.trim().toLowerCase()
-        if (lower !== "" && !YES.includes(lower) && !NO.includes(lower)) {
-          setValue("")
-          setError("Type y or n")
-          return
-        }
-        const answer = lower === "" ? config.default : YES.includes(lower)
-        setValue(answer === undefined ? KEEP_EXISTING_LABEL : answer ? "yes" : "no")
+        const answer = lower === "" ? config.default : lower.startsWith("y")
+        setValue(answer ? "yes" : "no")
         setStatus("done")
         done(answer)
         return
       }
       setValue(rl.line)
-      setError(undefined)
     })
 
     const message = theme.style.message(config.message, status)
     if (status === "done") {
       return `${prefix} ${message} ${theme.style.answer(value)}`
     }
-    const hint =
-      config.default === undefined
-        ? "y/n, Enter: keep existing or default to yes"
-        : config.default
-          ? "Y/n"
-          : "y/N"
-    const line = `${prefix} ${message} ${theme.style.defaultAnswer(hint)} ${value}`
-    if (errorMsg) return [line, theme.style.error(errorMsg)]
-    return config.description
-      ? [line, theme.style.help(`  ${config.description}`)]
-      : line
+    const hint = config.default ? "Y/n" : "y/N"
+    return `${prefix} ${message} ${theme.style.defaultAnswer(hint)} ${value}`
   },
 )

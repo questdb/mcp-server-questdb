@@ -7,8 +7,6 @@ export const DEFAULT_PORT_LABEL = "auto"
 export type SetupAnswers = {
   consoleOrigin: string
   port: string
-  // Enter keeps each agent's existing preference (enabled on a fresh install).
-  skillCheck?: boolean
 }
 
 export const validateConsoleOrigin = (raw: string): true | string => {
@@ -42,10 +40,6 @@ export const buildBridgeEnv = (answers: SetupAnswers): BridgeEnv => {
   const port = answers.port.trim()
   if (port !== "" && port.toLowerCase() !== DEFAULT_PORT_LABEL) {
     env.MCP_BRIDGE_PORT = String(Number(port))
-  }
-
-  if (answers.skillCheck !== undefined) {
-    env.QUESTDB_SKILL_CHECK = answers.skillCheck ? "1" : "0"
   }
 
   return env

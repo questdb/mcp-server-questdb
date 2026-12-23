@@ -1,6 +1,5 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js"
 import {
   CallToolRequestSchema,
   ListPromptsRequestSchema,
@@ -19,7 +18,7 @@ import { BUNDLED_FUNCTIONAL_TOOLS } from "./bundledTools.js"
 import { MCP_BRIDGE_VERSION } from "./protocolVersion.js"
 import { openInBrowser } from "./openBrowser.js"
 import type { BridgeSession } from "./bridgeSession.js"
-import type { SkillVersionCheck } from "./skillVersion.js"
+import { createSkillCheck } from "./skillVersion.js"
 import type { Log, ToolResultPayload } from "./types.js"
 import { scopedToolContent, toolResultLogContent } from "./toolResults.js"
 
@@ -116,11 +115,6 @@ const SERVER_INSTRUCTIONS = [
   "",
   "═══════════════════════════════════════════════════════════════════",
   "",
-  "QuestDB agent skill (github.com/questdb/skills):",
-  "  Only when a paired result includes `questdbSkill.latestVersion`,",
-  "  follow `questdbSkill.assistantNote` once per session. Otherwise,",
-  "  say nothing about installing or updating the skill.",
-  "",
   "Tool surface: the two pairing tools (get_pairing_credentials,",
   "wait_for_pairing) plus a catalog of functional tools, all visible from",
   "`tools/list` from the very first request. Functional tools require a",
@@ -214,8 +208,6 @@ type StartMcpServerArgs = {
   log?: Log
   ensureListening: () => Promise<void>
   debugEnabled?: boolean
-  skillCheck?: SkillVersionCheck
-  transport?: Transport
 }
 
 export const startMcpServer = async ({
@@ -223,8 +215,6 @@ export const startMcpServer = async ({
   log,
   ensureListening,
   debugEnabled,
-  skillCheck,
-  transport = new StdioServerTransport(),
 }: StartMcpServerArgs) => {
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -244,7 +234,7 @@ export const startMcpServer = async ({
     buildDeepLink: () => session.buildDeepLink(),
     getCredentials: () => session.getCredentials(),
     openBrowser: (url) => openInBrowser(url, log),
-    getLatestSkillVersion: () => skillCheck?.latest() ?? null,
+    skillCheck: createSkillCheck(log),
     getPairingState: () => session.getPairingSnapshot(),
     waitForPair: (timeoutMs) => {
       return session.waitForPair(timeoutMs).then((snap) => {
@@ -311,6 +301,7 @@ export const startMcpServer = async ({
     ),
   )
 
+  const transport = new StdioServerTransport()
   await server.connect(transport)
 
   return {

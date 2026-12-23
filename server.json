@@ -43,7 +43,7 @@
         },
         {
           "name": "QUESTDB_SKILL_CHECK",
-          "description": "Check the QuestDB agent skill version on GitHub once at startup. Enabled by default. Set to 0, false, off or no to skip the request.",
+          "description": "Check GitHub for the latest QuestDB agent skill version when pairing starts. Set to 0, false, off or no to skip the request.",
           "format": "string",
           "default": "1"
         }

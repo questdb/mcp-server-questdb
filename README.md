@@ -21,9 +21,7 @@ It walks you through two steps:
 1. **Pick agents**: multi-select from the ones it detects (Claude Code,
    Codex, Cursor, OpenCode, Gemini CLI).
 2. **Review settings**: optionally set `CONSOLE_ORIGIN` and
-   `MCP_BRIDGE_PORT`, then choose whether to check GitHub for QuestDB skill
-   updates at startup (`QUESTDB_SKILL_CHECK`). Press Enter to keep each
-   agent's existing preference. The check is on by default for new agents.
+   `MCP_BRIDGE_PORT`; press Enter to keep the defaults.
 
 The wizard pins each agent's config to the MCP server version that ran it. Your
 QuestDB Web Console expects a specific MCP server version. If you're on an older
@@ -46,16 +44,15 @@ Or add it to your MCP client's config by hand (e.g. `~/.claude/.mcp.json`):
 }
 ```
 
-### Standalone install (no npx)
+### Offline / restricted install (no npx)
 
 Environments that can't run `npx` (no npm registry access, vet-then-vendor
 policies) can use the standalone bundle attached to each supported version's
 [GitHub Release](https://github.com/questdb/mcp-server-questdb/releases):
-a single self-contained `.mjs` file needing only Node ≥ 22.
-
-By default, the MCP server checks GitHub once at startup for QuestDB skill
-updates. For offline environments, disable this check during setup or set
-`QUESTDB_SKILL_CHECK=0`.
+a single self-contained `.mjs` file needing only Node ≥ 22. Its only network
+connections are the local WebSocket to your Web Console and one request to
+GitHub for the latest QuestDB skill version, which `QUESTDB_SKILL_CHECK=0`
+turns off.
 
 Standalone bundles are available starting with MCP server version 0.4.0. All
 supported QuestDB Web Console versions request MCP server version 0.4.0 or later.
@@ -86,7 +83,7 @@ binary you run: a bundle writes file-path configs; npx writes npx configs.
 | `MCP_BRIDGE_PORT` | `1`–`65535`                         | auto-allocated                               | Sets a fixed port for the MCP server. It binds the port on the first pairing attempt. If the port is taken, pairing returns a `bridge_bind_failed` error. |
 | `LOG_PATH`        | file path                           | `/tmp/questdb-mcp-bridge/<ISO-ts>-<pid>.log` | Override the log file location.                                                                                                                                     |
 | `LOG_LEVEL`       | `ERROR` / `WARN` / `INFO` / `DEBUG` | `INFO`                                       | `DEBUG` adds heartbeats and full tool payloads.                                                                                                                     |
-| `QUESTDB_SKILL_CHECK` | `0` / `false` / `off` / `no` to disable | enabled                          | At startup, fetches the published [QuestDB agent skill](https://github.com/questdb/skills) from GitHub once to read its version, so the agent can suggest updating an older or missing skill. Disable it to make no outbound request. |
+| `QUESTDB_SKILL_CHECK` | `0` / `false` / `off` / `no` to disable | enabled | When pairing starts, reads the latest [QuestDB agent skill](https://github.com/questdb/skills) version from GitHub so the agent can suggest installing or updating it. |
 
 ## Commands
 
@@ -156,7 +153,7 @@ At `DEBUG` (full payloads as continuation lines):
 Run `yarn install --immutable` and `yarn package:chatgpt` to create
 `out/questdb-chatgpt-<version>.zip` (requires Node.js 22+, Yarn, and Python 3).
 The ChatGPT plugin caps logging at `INFO`, including when `LOG_LEVEL=DEBUG`.
-It also turns off the QuestDB skill update check.
+It also turns off the QuestDB skill check.
 The ZIP includes the local stdio server and its dependencies. ChatGPT Desktop
 launches it with `node` on the user's PATH. You can supply your Web Console URL in chat when pairing.
 See the [plugin privacy policy](chatgpt/PRIVACY.md).

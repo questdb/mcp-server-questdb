@@ -9,10 +9,7 @@ import {
   type DistributionChannel,
 } from "./distribution.js"
 import { requireBridgeVersion } from "./protocolVersion.js"
-import {
-  SKILL_INSTALL_COMMAND,
-  SKILL_MANUAL_INSTALL_URL,
-} from "./skillVersion.js"
+import type { SkillCheck } from "./skillVersion.js"
 import type {
   MCPPermissions,
   ToolResultPayload,
@@ -157,17 +154,14 @@ export type WaitForPairResult =
   | { paired: false; reason: "incompatible"; incompatible: VersionMismatch }
 
 export type PairingToolsContext = {
-  beginPairingAttempt: (
-    origin?: unknown,
-  ) => { reason: string; userMessage: string } | void
+  beginPairingAttempt: (origin?: unknown) => { reason: string; userMessage: string } | void
   buildDeepLink: () => string
   getCredentials: () => { wsUrl: string; token: string }
   getPairingState: () => PairingSnapshot
   waitForPair: (timeoutMs: number) => Promise<WaitForPairResult>
   openBrowser?: (url: string) => Promise<boolean>
   ensureListening: () => Promise<void>
-  // Latest published QuestDB agent skill version, or null when unknown.
-  getLatestSkillVersion?: () => string | null
+  skillCheck?: SkillCheck
 }
 
 const DEFAULT_PAIRING_POLL_TIMEOUT_MS = 50_000
@@ -338,42 +332,6 @@ const buildBindFailurePayload = (err: unknown): ToolResultPayload => ({
   isError: true,
 })
 
-// Lets the agent tell the user once when their QuestDB agent skill is missing
-// or older than the published one. Hosts such as Claude Code drop the
-// frontmatter when they load a skill, so the agent has to read the file.
-const skillDetails = (
-  latest: string | null | undefined,
-  channel: PairingChannel,
-): Record<string, unknown> => {
-  if (!latest) return {}
-  // A standalone user cannot run npx.
-  const [install, remedy] =
-    channel === "standalone"
-      ? [
-          { installUrl: SKILL_MANUAL_INSTALL_URL },
-          `copying the skill as described at ${SKILL_MANUAL_INSTALL_URL}`,
-        ]
-      : [
-          { installCommand: SKILL_INSTALL_COMMAND },
-          `\`${SKILL_INSTALL_COMMAND}\``,
-        ]
-  return {
-    questdbSkill: {
-      latestVersion: latest,
-      ...install,
-      assistantNote:
-        "Check which `questdb` skill the user has before saying anything. " +
-        "If one is loaded or listed as available, open its SKILL.md file (for example " +
-        ".claude/skills/questdb/SKILL.md or .agents/skills/questdb/SKILL.md, in the project or the home directory) " +
-        "and read its first 50 lines to find metadata.version in the frontmatter; shorter reads can miss it. " +
-        "Many hosts hide the frontmatter, so a version you cannot see in your context is not a missing version. " +
-        "Only if no `questdb` skill is available, or the file has no version or one older than latestVersion, " +
-        `tell the user once, in one sentence, that ${remedy} installs or updates it. ` +
-        "If you cannot read the file, say nothing. Do not repeat it this session.",
-    },
-  }
-}
-
 type Counters = { waitRetries: number }
 
 export const createPairingToolHandlers = (
@@ -381,6 +339,11 @@ export const createPairingToolHandlers = (
   counters: Counters = { waitRetries: 0 },
   channel: PairingChannel = DISTRIBUTION_CHANNEL,
 ) => {
+  const skillNote = (): Record<string, string> => {
+    const note = ctx.skillCheck?.note()
+    return note ? { skillNote: note } : {}
+  }
+
   const handleConnectWebConsole = async (
     args?: Record<string, unknown>,
   ): Promise<ToolResultPayload> => {
@@ -391,6 +354,7 @@ export const createPairingToolHandlers = (
         isError: true,
       }
     }
+    ctx.skillCheck?.start()
     const state = ctx.getPairingState()
     if (state.paired) {
       const payload: Record<string, unknown> = {
@@ -399,7 +363,7 @@ export const createPairingToolHandlers = (
         permissions: state.permissions,
         message:
           "Already paired with the QuestDB Web Console; notebook tools are available.",
-        ...skillDetails(ctx.getLatestSkillVersion?.(), channel),
+        ...skillNote(),
       }
       if (state.versionMismatch) {
         Object.assign(
@@ -494,7 +458,7 @@ export const createPairingToolHandlers = (
         paired: true,
         consoleOrigin: initial.consoleOrigin,
         permissions: initial.permissions,
-        ...skillDetails(ctx.getLatestSkillVersion?.(), channel),
+        ...skillNote(),
       }
       if (initial.versionMismatch) {
         Object.assign(
@@ -515,7 +479,7 @@ export const createPairingToolHandlers = (
         paired: true,
         consoleOrigin: result.consoleOrigin,
         permissions: result.permissions,
-        ...skillDetails(ctx.getLatestSkillVersion?.(), channel),
+        ...skillNote(),
       }
       if (result.versionMismatch) {
         Object.assign(

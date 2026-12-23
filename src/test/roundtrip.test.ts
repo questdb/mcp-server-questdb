@@ -1,10 +1,6 @@
-import { Client } from "@modelcontextprotocol/sdk/client/index.js"
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
-import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js"
 import { afterEach, describe, expect, it } from "vitest"
 import { WebSocket } from "ws"
 import { BridgeSession } from "../bridgeSession.js"
-import { startMcpServer } from "../mcpServer.js"
 import { startWsServer } from "../wsServer.js"
 import {
   parseConsoleUrl,
@@ -166,52 +162,6 @@ describe("WebSocket round-trip", () => {
 
     ws.close()
   })
-
-  it.each(["get_pairing_credentials", "wait_for_pairing"])(
-    "%s reports a skill version that becomes available after pairing",
-    async (name) => {
-      const bridge = await startBridge()
-      teardown.push(bridge.stop)
-      let latest: string | null = null
-      const [clientTransport, transport] = InMemoryTransport.createLinkedPair()
-      const mcp = await startMcpServer({
-        session: bridge.session,
-        ensureListening: () => Promise.resolve(),
-        skillCheck: { latest: () => latest },
-        transport,
-      })
-      const client = new Client({ name: "test", version: "0" })
-      teardown.push(() => client.close(), mcp.stop)
-      await client.connect(clientTransport)
-
-      const ws = await open(bridge.port)
-      hello(ws)
-      expect((await recv(ws)).type).toBe("hello_ack")
-
-      const pairedResult = async () => {
-        const result = await client.request(
-          { method: "tools/call", params: { name, arguments: {} } },
-          CallToolResultSchema,
-        )
-        expect(result.isError).toBe(false)
-        const item = result.content[0]
-        if (item.type !== "text") throw new Error("expected pairing text")
-        const payload = JSON.parse(item.text) as Record<string, unknown>
-        expect(payload.paired).toBe(true)
-        return payload
-      }
-
-      expect(await pairedResult()).not.toHaveProperty("questdbSkill")
-      latest = "2026.12.21"
-      const result = await pairedResult()
-      expect(result.questdbSkill).toMatchObject({
-        latestVersion: latest,
-        installCommand: "npx skills add questdb/skills",
-      })
-      expect(result.questdbSkill).toHaveProperty("assistantNote")
-      ws.close()
-    },
-  )
 
   it("rejects WS upgrade with HTTP 401 on missing token", async () => {
     const bridge = await startBridge()

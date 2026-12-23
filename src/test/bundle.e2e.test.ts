@@ -1,9 +1,4 @@
-import {
-  execFile,
-  spawn,
-  spawnSync,
-  type ChildProcess,
-} from "node:child_process"
+import { execFile, spawn, type ChildProcess } from "node:child_process"
 import {
   existsSync,
   mkdirSync,
@@ -26,17 +21,11 @@ import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 const execFileP = promisify(execFile)
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..")
 const BUNDLE_SCRIPT = join(REPO_ROOT, "src/scripts/bundle.js")
-const INIT_PARAMS = {
-  protocolVersion: "2024-11-05",
-  capabilities: {},
-  clientInfo: { name: "e2e", version: "0" },
-}
 
 type JsonRpcMessage = {
   id?: number
   result?: {
     serverInfo?: { name: string; version: string }
-    instructions?: string
     tools?: { name: string }[]
     content?: { type: string; text: string }[]
   }
@@ -63,7 +52,6 @@ const isolatedEnv = (home: string): NodeJS.ProcessEnv => ({
   HOME: home,
   USERPROFILE: home,
   CODEX_HOME: join(home, ".codex"),
-  LOG_PATH: join(home, "bridge.log"),
   QUESTDB_SKILL_CHECK: "0",
   PATH: isolatedBin,
   ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
@@ -262,59 +250,13 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     ).toBe(false)
   })
 
-  it.each(["0", "1"])(
-    "initializes and exits promptly when DNS never answers (QUESTDB_SKILL_CHECK=%s)",
-    (setting) => {
-      const request = {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: INIT_PARAMS,
-      }
-      // process.exit() waits for a pending dns.lookup, so the check must not
-      // use it. Report any call instead of blocking the test on a real one.
-      const deadDns = `data:text/javascript,${encodeURIComponent(`
-        import dns from "node:dns"
-        import { Resolver } from "node:dns/promises"
-        const hang = () => {
-          console.error("resolver query")
-          return new Promise(() => {})
-        }
-        Resolver.prototype.resolve4 = hang
-        Resolver.prototype.resolve6 = hang
-        dns.lookup = () => console.error("blocking dns.lookup")
-      `)}`
-      const { status, stdout, stderr } = spawnSync(
-        process.execPath,
-        ["--import", deadDns, bundlePath, "start"],
-        {
-          cwd: outDir,
-          env: { ...isolatedEnv(dir), QUESTDB_SKILL_CHECK: setting },
-          input: JSON.stringify(request) + "\n",
-          encoding: "utf8",
-          timeout: 5_000,
-        },
-      )
-      expect(status, stderr).toBe(0)
-      expect(stderr).not.toContain("blocking dns.lookup")
-      if (setting === "0") {
-        expect(stderr).toContain("disabled by QUESTDB_SKILL_CHECK")
-        expect(stderr).not.toContain("resolver query")
-      } else {
-        expect(stderr).toContain("resolver query")
-      }
-      const init = JSON.parse(stdout) as JsonRpcMessage
-      expect(init.result?.serverInfo?.version).toBe(MCP_BRIDGE_VERSION)
-    },
-  )
-
   it("completes the MCP initialize handshake", async () => {
-    const init = await session.rpc(1, "initialize", INIT_PARAMS)
+    const init = await session.rpc(1, "initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "e2e", version: "0" },
+    })
     expect(init.result?.serverInfo?.version).toBe(MCP_BRIDGE_VERSION)
-    expect(init.result?.instructions).toContain(
-      "Only when a paired result includes `questdbSkill.latestVersion`",
-    )
-    expect(init.result?.instructions).not.toContain("npx skills add")
     session.notify("notifications/initialized")
   })
 

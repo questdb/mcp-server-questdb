@@ -5,12 +5,10 @@ import {
   execCodex,
   getCodexServer,
   putCodexServer,
-  stringEnv,
   type ExecFn,
 } from "./codexCli.js"
 import {
-  getJsonServerEntry,
-  readRawFileOrNull,
+  readRawFile,
   upsertJsonServer,
   writeRawFile,
 } from "./configWriter.js"
@@ -59,35 +57,24 @@ export const applyAgentConfig = async (
   env: BridgeEnv,
   codexExec: ExecFn = execCodex,
 ): Promise<ApplyResult> => {
-  // Enter keeps this agent's preference. Don't mutate the answers shared
-  // across agents: one agent may have opted out while another has not.
-  const buildEntry = (existingEnv?: Record<string, string>) => {
-    const previous = existingEnv?.QUESTDB_SKILL_CHECK
-    return agent.buildEntry(
-      env.QUESTDB_SKILL_CHECK === undefined && previous !== undefined
-        ? { ...env, QUESTDB_SKILL_CHECK: previous }
-        : env,
-    )
-  }
-
+  const entry = agent.buildEntry(env)
   const path = await resolveConfigPath(agent.configPaths)
   try {
     if (agent.format === "codex-cli") {
       const existing = await getCodexServer(SERVER_NAME, codexExec)
-      await putCodexServer(SERVER_NAME, buildEntry(existing?.env), codexExec)
+      await putCodexServer(SERVER_NAME, entry, codexExec)
       return {
         agent: agent.displayName,
         path,
         status: existing !== null ? "reconfigured" : "configured",
       }
     }
-    const raw = (await readRawFileOrNull(path)) ?? ""
-    const existing = getJsonServerEntry(raw, agent.configKey, SERVER_NAME)
+    const raw = await readRawFile(path)
     const { content, alreadyExists } = upsertJsonServer(
       raw,
       agent.configKey,
       SERVER_NAME,
-      buildEntry(stringEnv(existing?.[agent.envKey])),
+      entry,
     )
     await writeRawFile(path, content)
     return {

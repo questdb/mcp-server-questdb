@@ -123,25 +123,6 @@ describe("confirmBack prompt", () => {
     expect(await answer).toBe(true)
   })
 
-  it("shows the description and distinguishes Enter from yes", async () => {
-    const config = {
-      message: "QUESTDB_SKILL_CHECK",
-      description: "Check GitHub for updates.",
-      default: undefined,
-      theme: {},
-    }
-    const keep = await render(confirmBack, config)
-    expect(keep.getScreen()).toContain(config.description)
-    expect(keep.getScreen()).toContain("default to yes")
-    keep.events.keypress("enter")
-    expect(await keep.answer).toBeUndefined()
-
-    const enable = await render(confirmBack, config)
-    enable.events.type("y")
-    enable.events.keypress("enter")
-    expect(await enable.answer).toBe(true)
-  })
-
   it("returns false when the user types no", async () => {
     // Given a confirm prompt
     const { answer, events } = await render(confirmBack, { message: "Apply?", ...confirmConfig })
@@ -153,28 +134,6 @@ describe("confirmBack prompt", () => {
     // Then it returns false
     expect(await answer).toBe(false)
   })
-
-  it.each(["1", "true", "on", "yep", "nah"])(
-    "asks again when the user types %s",
-    async (typed) => {
-      // Given a confirm prompt
-      const { answer, events, getScreen } = await render(confirmBack, {
-        message: "QUESTDB_SKILL_CHECK",
-        ...confirmConfig,
-      })
-
-      // When the user submits something other than yes or no
-      events.type(typed)
-      events.keypress("enter")
-
-      // Then the error shows, the text is cleared and a valid answer is accepted
-      expect(getScreen()).toContain("Type y or n")
-      events.type("YES")
-      expect(getScreen()).not.toContain("Type y or n")
-      events.keypress("enter")
-      expect(await answer).toBe(true)
-    },
-  )
 
   it("returns BACK on Esc", async () => {
     // Given a confirm prompt
