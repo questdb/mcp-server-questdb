@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import {
   chmodSync,
   existsSync,
@@ -26,6 +26,7 @@ import {
 const folders: string[] = []
 
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.unstubAllEnvs()
   for (const folder of folders.splice(0)) {
     rmSync(folder, { recursive: true, force: true })
@@ -284,4 +285,73 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
       "The Claude Code ACP adapter is missing its executable after installation.",
     )
   })
+
+  it("serializes concurrent installs and keeps an install used by another live process", async () => {
+    // Given a slow npm and an existing sibling process
+    const npm = fakeNpm(`sleep 0.15\n${INSTALLS_CLAUDE}`)
+    const install = agentInstallOf("claude")
+    const log = vi.fn()
+
+    // When two installs of the same version race
+    const [first, second] = await Promise.all([
+      ensureAgentInstalled("claude", install, log),
+      ensureAgentInstalled("claude", install, log),
+    ])
+
+    // Then only one install ran
+    expect(first).toBe(second)
+    expect(npm.calls()).toHaveLength(1)
+
+    // And when another live process marks the install in use, replace refuses to delete it
+    const sibling = spawn(process.execPath, [
+      "-e",
+      "setInterval(() => {}, 10_000)",
+    ])
+    try {
+      const siblingMarker = join(first, `.in-use-${sibling.pid}`)
+      const sentinel = join(first, "sentinel")
+      writeFileSync(siblingMarker, "")
+      writeFileSync(sentinel, "keep")
+
+      await ensureAgentInstalled("claude", install, log, { replace: true })
+
+      expect(existsSync(sentinel)).toBe(true)
+      expect(existsSync(siblingMarker)).toBe(true)
+      expect(npm.calls()).toHaveLength(1)
+      expect(log).toHaveBeenCalledWith(
+        "WARN",
+        expect.stringContaining("in use by another running process"),
+      )
+    } finally {
+      sibling.kill()
+    }
+  })
+
+  it.each(["claude", "codex"] as const)(
+    "reports missing npm for %s when Windows cmd.exe reports npm.cmd is not recognized",
+    async (id) => {
+      // Given a Windows environment where cmd.exe reports npm.cmd is not recognized
+      const bin = tempFolder()
+      const fakeCmd = join(bin, "cmd")
+      writeFileSync(
+        fakeCmd,
+        `#!/bin/sh\necho "'npm.cmd' is not recognized as an internal or external command," >&2\nexit 1\n`,
+        { mode: 0o755 },
+      )
+      isolate(bin)
+      vi.stubEnv("ComSpec", fakeCmd)
+      vi.stubEnv("comspec", fakeCmd)
+      vi.spyOn(process, "platform", "get").mockReturnValue("win32")
+
+      // When
+      const installing = ensureAgentInstalled(
+        id,
+        agentInstallOf(id),
+        () => undefined,
+      )
+
+      // Then
+      await expect(installing).rejects.toThrow(NPM_MISSING)
+    },
+  )
 })

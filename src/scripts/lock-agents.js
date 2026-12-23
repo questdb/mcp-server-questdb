@@ -21,13 +21,17 @@ const ADAPTERS = {
 
 const here = dirname(fileURLToPath(import.meta.url))
 const target = resolve(here, "../consts/agent-installs.json")
-const npm = process.platform === "win32" ? "npm.cmd" : "npm"
+const isWindows = process.platform === "win32"
+const npm = isWindows ? "npm.cmd" : "npm"
 
 // `npm audit` exits non-zero whenever it finds anything, so read its report
 // from the failure as well.
 const runAudit = (dir) => {
   try {
-    return execFileSync(npm, ["audit", "--omit=optional", "--json"], { cwd: dir }).toString()
+    return execFileSync(npm, ["audit", "--omit=optional", "--json"], {
+      cwd: dir,
+      shell: isWindows,
+    }).toString()
   } catch (err) {
     return err.stdout?.toString() ?? ""
   }
@@ -45,7 +49,7 @@ const lockAdapter = ({ name, version, peers }) => {
     execFileSync(
       npm,
       ["install", "--package-lock-only", "--legacy-peer-deps", "--ignore-scripts", "--no-audit", "--no-fund"],
-      { cwd: dir, stdio: "inherit", shell: process.platform === "win32" },
+      { cwd: dir, stdio: "inherit", shell: isWindows },
     )
     const audit = JSON.parse(runAudit(dir) || "{}")
     const findings = audit.metadata?.vulnerabilities

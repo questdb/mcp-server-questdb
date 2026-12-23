@@ -12,6 +12,7 @@ import {
 } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { join } from "node:path"
+import lockfile from "proper-lockfile"
 import type { Log } from "../types.js"
 import { agentInstallsDir } from "./bridgeHome.js"
 
@@ -72,11 +73,44 @@ export const npmFailureReason = (output: string): string => {
   return [...new Set(reasons)].slice(0, 2).join(" ") || lastLine
 }
 
-const runNpmCi = (cwd: string, log: Log): Promise<void> =>
+class NpmCommandError extends Error {
+  constructor(readonly output: string) {
+    super(output)
+  }
+}
+
+const runNpm = (args: string[], cwd: string, log: Log): Promise<void> =>
   new Promise((resolve, reject) => {
     const isWindows = process.platform === "win32"
-    const child = spawn(
-      isWindows ? "npm.cmd" : "npm",
+    const child = spawn(isWindows ? "npm.cmd" : "npm", args, {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      shell: isWindows,
+    })
+    const output: string[] = []
+    const collect = (chunk: Buffer) => output.push(chunk.toString("utf8"))
+    child.stdout.on("data", collect)
+    child.stderr.on("data", collect)
+    child.once("error", (err: Error & { code?: string }) => {
+      reject(
+        err.code === "ENOENT" ? new Error(NPM_MISSING, { cause: err }) : err,
+      )
+    })
+    child.once("close", (code) => {
+      if (code === 0) return resolve()
+      const text = output.join("")
+      log("ERROR", `npm ${args[0] ?? ""} failed:\n${text}`)
+      // cmd.exe, not npm, answers when npm.cmd is missing.
+      if (isWindows && /is not recognized/i.test(text)) {
+        return reject(new Error(NPM_MISSING))
+      }
+      reject(new NpmCommandError(text))
+    })
+  })
+
+const runNpmCi = async (cwd: string, log: Log): Promise<void> => {
+  try {
+    await runNpm(
       [
         "ci",
         "--ignore-scripts",
@@ -86,30 +120,19 @@ const runNpmCi = (cwd: string, log: Log): Promise<void> =>
         "--legacy-peer-deps",
         "--omit=optional",
       ],
-      { cwd, stdio: ["ignore", "pipe", "pipe"], shell: isWindows },
+      cwd,
+      log,
     )
-    const output: string[] = []
-    const collect = (chunk: Buffer) => output.push(chunk.toString("utf8"))
-    child.stdout.on("data", collect)
-    child.stderr.on("data", collect)
-    child.once("error", (err: Error & { code?: string }) => {
-      reject(err.code === "ENOENT" ? new Error(NPM_MISSING) : err)
-    })
-    child.once("exit", (code) => {
-      if (code === 0) return resolve()
-      const text = output.join("")
-      log("ERROR", `npm ci failed:\n${text}`)
-      // cmd.exe, not npm, answers when npm.cmd is missing.
-      if (isWindows && /is not recognized/i.test(text)) {
-        return reject(new Error(NPM_MISSING))
-      }
-      reject(
-        new Error(
-          `npm could not install the ACP adapter: ${npmFailureReason(text)}`,
-        ),
+  } catch (err) {
+    if (err instanceof NpmCommandError) {
+      throw new Error(
+        `npm could not install the ACP adapter: ${npmFailureReason(err.output)}`,
+        { cause: err },
       )
-    })
-  })
+    }
+    throw err
+  }
+}
 
 // codex-acp ships its complete adapter in dist/index.js. Installing its
 // declared dependency tree would also install Codex. Extract just the adapter
@@ -118,27 +141,24 @@ const exec = promisify(execFile)
 const installCodexAdapter = async (
   dir: string,
   install: AgentInstall,
+  log: Log,
 ): Promise<void> => {
   const packages = install.packageLock.packages as Record<
     string,
     { integrity: string }
   >
   const expected = packages[`node_modules/${install.package}`].integrity
-  const windows = process.platform === "win32"
   const spec = `${install.package}@${install.version}`
   try {
-    await exec(
-      windows ? "npm.cmd" : "npm",
-      ["pack", "--ignore-scripts", "--json", spec],
-      { cwd: dir, shell: windows },
-    )
+    await runNpm(["pack", "--ignore-scripts", "--json", spec], dir, log)
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT")
-      throw new Error(NPM_MISSING, { cause: err })
-    throw new Error(
-      `Could not download the Codex ACP adapter. Check your npm registry connection and try again.`,
-      { cause: err },
-    )
+    if (err instanceof NpmCommandError) {
+      throw new Error(
+        `Could not download the Codex ACP adapter. Check your npm registry connection and try again.`,
+        { cause: err },
+      )
+    }
+    throw err
   }
   const archive = join(
     dir,
@@ -257,14 +277,19 @@ const markInUse = async (root: string, log: Log): Promise<void> => {
 }
 
 // A folder that cannot be read counts as in use, so it is never removed.
-const isInUse = async (folder: string): Promise<boolean> => {
+const isInUse = async (
+  folder: string,
+  excludePid?: number,
+): Promise<boolean> => {
   try {
     return (await readdir(folder)).some((name) => {
       const pid = IN_USE_MARKER.exec(name)?.[1]
-      return pid !== undefined && isProcessRunning(Number(pid))
+      if (pid === undefined) return false
+      const ownerPid = Number(pid)
+      return ownerPid !== excludePid && isProcessRunning(ownerPid)
     })
-  } catch {
-    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ENOENT"
   }
 }
 
@@ -286,7 +311,7 @@ const removeOtherVersions = async (
   for (const name of names) {
     const other = name.startsWith(`${id}-`) ? name.slice(id.length + 1) : ""
     if (other === version || !INSTALL_VERSION.test(other)) continue
-    if (STAGING_PID.test(name)) continue
+    if (STAGING_PID.test(name) || name.endsWith(".lock")) continue
     const folder = join(dir, name)
     if (await isInUse(folder)) continue
     await rm(folder, { recursive: true, force: true }).catch((err: unknown) => {
@@ -301,11 +326,12 @@ const isAlreadyThere = (err: unknown): boolean => {
 }
 
 // Installs the pinned package once per version and returns its folder.
-// Each MCP server installs into its own staging folder and moves it into
-// place; when another one finished first, its complete install wins and is
-// never touched, since a running agent may be loading modules from it. With
-// `replace`, an install whose files are damaged is installed again. Once the
-// pinned version is in place, the agent's other versions are removed.
+// Installs of the same version are serialized with a lockfile so concurrent
+// bridges do not race or delete an active adapter underneath one another.
+// Each install builds into a staging folder and moves it into place. With
+// `replace`, an install whose files are damaged is installed again unless
+// another running bridge still uses it. Once the pinned version is in place,
+// the agent's other versions are removed.
 export const ensureAgentInstalled = async (
   id: string,
   install: AgentInstall,
@@ -313,34 +339,60 @@ export const ensureAgentInstalled = async (
   { replace = false }: { replace?: boolean } = {},
 ): Promise<string> => {
   const root = installRoot(id, install)
+  await mkdir(agentInstallsDir(), { recursive: true })
   await removeAbandonedStaging(log)
-  if (replace || !isAgentInstalled(id, install)) {
-    const staging = `${root}.staging-${process.pid}-${Date.now()}`
-    await mkdir(staging, { recursive: true })
-    try {
-      await writeFile(
-        join(staging, "package.json"),
-        JSON.stringify(install.packageJson),
-      )
-      await writeFile(
-        join(staging, "package-lock.json"),
-        JSON.stringify(install.packageLock),
-      )
-      if (id === "codex") await installCodexAdapter(staging, install)
-      else await runNpmCi(staging, log)
-      await writeFile(join(staging, INSTALLED_MARKER), install.version)
-      if (replace || !isAgentInstalled(id, install)) {
-        // A root without the marker is an interrupted install; replace it.
-        await rm(root, { recursive: true, force: true })
-        await rename(staging, root).catch((err: unknown) => {
-          if (!isAlreadyThere(err) || !isAgentInstalled(id, install)) throw err
-        })
+  const release = await lockfile.lock(root, {
+    realpath: false,
+    retries: {
+      forever: true,
+      minTimeout: 50,
+      maxTimeout: 500,
+      maxRetryTime: 5 * 60_000,
+      randomize: true,
+    },
+  })
+  try {
+    if (replace || !isAgentInstalled(id, install)) {
+      if (await isInUse(root, process.pid)) {
+        log(
+          "WARN",
+          `skipping reinstall of ${id}-${install.version}: in use by another running process`,
+        )
+      } else {
+        const staging = `${root}.staging-${process.pid}-${Date.now()}`
+        await mkdir(staging, { recursive: true })
+        try {
+          await writeFile(
+            join(staging, "package.json"),
+            JSON.stringify(install.packageJson),
+          )
+          await writeFile(
+            join(staging, "package-lock.json"),
+            JSON.stringify(install.packageLock),
+          )
+          if (id === "codex") await installCodexAdapter(staging, install, log)
+          else await runNpmCi(staging, log)
+          await writeFile(join(staging, INSTALLED_MARKER), install.version)
+          if (
+            (replace || !isAgentInstalled(id, install)) &&
+            !(await isInUse(root, process.pid))
+          ) {
+            // A root without the marker is an interrupted install; replace it.
+            await rm(root, { recursive: true, force: true })
+            await rename(staging, root).catch((err: unknown) => {
+              if (!isAlreadyThere(err) || !isAgentInstalled(id, install))
+                throw err
+            })
+          }
+        } finally {
+          await rm(staging, { recursive: true, force: true })
+        }
       }
-    } finally {
-      await rm(staging, { recursive: true, force: true })
     }
+    await markInUse(root, log)
+  } finally {
+    await release()
   }
-  await markInUse(root, log)
   await removeOtherVersions(id, install.version, log)
   return root
 }
