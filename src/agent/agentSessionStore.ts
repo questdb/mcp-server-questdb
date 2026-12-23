@@ -1,11 +1,38 @@
 import { randomBytes } from "node:crypto"
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises"
 import { dirname } from "node:path"
 import lockfile from "proper-lockfile"
 import type { Log } from "../types.js"
 import type { AgentLaunch } from "./agentPresets.js"
 
 const MAX_SESSIONS_PER_AGENT = 200
+const STORE_DIR_MODE = 0o700
+const STORE_FILE_MODE = 0o600
+
+const tightenMode = async (
+  path: string,
+  mode: number,
+  kind: "dir" | "file",
+): Promise<void> => {
+  if (process.platform === "win32") return
+  try {
+    const stats = await lstat(path)
+    if (kind === "dir" ? !stats.isDirectory() : !stats.isFile()) return
+    if (kind === "dir" && (stats.mode & 0o1000) !== 0) return
+    const next = kind === "dir" ? stats.mode & mode : mode
+    if ((stats.mode & 0o777) !== next) await chmod(path, next)
+  } catch {
+    // Ignore permission tightening failures on unsupported filesystems.
+  }
+}
 
 // Existing entries are plain session IDs. Only a session that still needs
 // the Console instructions carries extra state.
@@ -103,7 +130,9 @@ export class AgentSessionStore {
     ) => SessionConflict | undefined,
   ): Promise<SessionConflict | undefined> {
     try {
-      await mkdir(dirname(this.path), { recursive: true })
+      const dir = dirname(this.path)
+      await mkdir(dir, { recursive: true, mode: STORE_DIR_MODE })
+      await tightenMode(dir, STORE_DIR_MODE, "dir")
       // Other connect processes can share both the file and the agent key.
       // Lock the whole read-modify-rename, including the first creation.
       const release = await lockfile.lock(this.path, {
@@ -123,8 +152,24 @@ export class AgentSessionStore {
         if (conflict) return conflict
         file[this.agentKey] = Object.fromEntries(sessions)
         const staging = `${this.path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
-        await writeFile(staging, JSON.stringify(file))
-        await rename(staging, this.path)
+        let written = false
+        try {
+          await writeFile(staging, JSON.stringify(file), {
+            flag: "wx",
+            mode: STORE_FILE_MODE,
+          })
+          written = true
+          await tightenMode(staging, STORE_FILE_MODE, "file")
+          await rename(staging, this.path)
+        } catch (err) {
+          if (
+            written ||
+            (err as NodeJS.ErrnoException | null | undefined)?.code !== "EEXIST"
+          ) {
+            await rm(staging, { force: true }).catch(() => undefined)
+          }
+          throw err
+        }
       } finally {
         await release()
       }
