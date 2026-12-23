@@ -1,6 +1,7 @@
 import {
   appendFileSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   rmSync,
   writeSync,
@@ -18,6 +19,24 @@ import { parseCli, parsePort } from "../cli.js"
 vi.mock("node:fs", async (importOriginal) => ({
   ...(await importOriginal<typeof import("node:fs")>()),
   mkdirSync: vi.fn(),
+  lstatSync: vi.fn(() => ({
+    isSymbolicLink: () => false,
+    isDirectory: () => true,
+    isFile: () => false,
+    uid: process.getuid?.() ?? 0,
+    mode: 0o40700,
+    dev: 1,
+    ino: 1,
+  })),
+  chmodSync: vi.fn(),
+  openSync: vi.fn(() => 99),
+  fstatSync: vi.fn(() => ({
+    isFile: () => true,
+    uid: process.getuid?.() ?? 0,
+    mode: 0o100600,
+  })),
+  fchmodSync: vi.fn(),
+  closeSync: vi.fn(),
   appendFileSync: vi.fn(),
   readdirSync: vi.fn(() => []),
   writeSync: vi.fn(),
@@ -117,6 +136,7 @@ it.each([
       fd,
       expect.stringContaining("connect [console-url] [options]"),
     )
+    expect(openSync).not.toHaveBeenCalled()
     expect(appendFileSync).not.toHaveBeenCalled()
     expect(readdirSync).not.toHaveBeenCalled()
   } finally {
@@ -147,6 +167,7 @@ it.each([
       process.stderr.fd,
       expect.stringContaining(flag),
     )
+    expect(openSync).not.toHaveBeenCalled()
     expect(appendFileSync).not.toHaveBeenCalled()
     expect(readdirSync).not.toHaveBeenCalled()
   } finally {

@@ -1,20 +1,32 @@
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
-  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs"
-import { dirname, join as joinPath } from "node:path"
+import { dirname, join as joinPath, resolve } from "node:path"
+import { bridgeHome } from "./agent/bridgeHome.js"
 import type { Log, LogLevel } from "./types.js"
 
-const DEFAULT_LOG_DIR = "/tmp/questdb-mcp-bridge"
 const LOG_DIR_MODE = 0o700
 const LOG_FILE_MODE = 0o600
 const MAX_LOG_FILES = 10
+const LOG_OPEN_FLAGS =
+  constants.O_WRONLY |
+  constants.O_CREAT |
+  constants.O_APPEND |
+  (constants.O_NOFOLLOW ?? 0) |
+  (constants.O_NONBLOCK ?? 0)
+
+const defaultLogDir = (): string => joinPath(bridgeHome(), "logs")
 
 const LOG_LEVEL_ORDER: Record<LogLevel, number> = {
   ERROR: 0,
@@ -39,6 +51,7 @@ export type LoggerOptions = {
 
 export class Logger {
   private filePath: string | null = null
+  private requirePrivateDir = false
   private levelThreshold: number = LOG_LEVEL_ORDER.INFO
   private readonly stderrThreshold: number
 
@@ -56,10 +69,11 @@ export class Logger {
     if (toStderr || !this.filePath) this.writeStderrSync(line)
     if (this.filePath) {
       try {
-        appendFileSync(this.filePath, line, { mode: LOG_FILE_MODE })
+        this.appendToFile(this.filePath, line)
       } catch (err) {
         const failedPath = this.filePath
         this.filePath = null
+        this.requirePrivateDir = false
         this.writeStderrSync(
           this.formatLine(
             "ERROR",
@@ -78,7 +92,7 @@ export class Logger {
     this.writeStderrSync(line)
     if (this.filePath) {
       try {
-        appendFileSync(this.filePath, line, { mode: LOG_FILE_MODE })
+        this.appendToFile(this.filePath, line)
       } catch (err) {
         void err
       }
@@ -143,50 +157,140 @@ export class Logger {
     )
   }
 
-  private buildDefaultPath(): string {
-    return joinPath(DEFAULT_LOG_DIR, `${safeISOTimestamp()}-${process.pid}.log`)
+  private buildDefaultPath(defaultDir: string): string {
+    return joinPath(defaultDir, `${safeISOTimestamp()}-${process.pid}.log`)
   }
 
-  private tryOpenFile(path: string): Error | null {
+  private verifyPrivateDir(dir: string): void {
+    const stats = lstatSync(dir)
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      throw new Error(`log directory ${dir} is not a private directory`)
+    }
+    if (process.platform === "win32") return
+    const uid = process.getuid?.()
+    if (uid !== undefined && stats.uid !== uid) {
+      throw new Error(`log directory ${dir} is not owned by the current user`)
+    }
+    if ((stats.mode & 0o777) !== LOG_DIR_MODE) {
+      chmodSync(dir, LOG_DIR_MODE)
+      const post = lstatSync(dir)
+      if (
+        post.isSymbolicLink() ||
+        !post.isDirectory() ||
+        (uid !== undefined && post.uid !== uid) ||
+        post.dev !== stats.dev ||
+        post.ino !== stats.ino ||
+        (post.mode & 0o777) !== LOG_DIR_MODE
+      ) {
+        throw new Error(
+          `log directory ${dir} permissions could not be locked to 0700`,
+        )
+      }
+    }
+  }
+
+  private openVerifiedLogFile(path: string): number {
+    if (typeof constants.O_NOFOLLOW !== "number") {
+      try {
+        if (lstatSync(path).isSymbolicLink()) {
+          throw new Error(`log path ${path} must not be a symbolic link`)
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err
+      }
+    }
+    const fd = openSync(path, LOG_OPEN_FLAGS, LOG_FILE_MODE)
+    try {
+      const stats = fstatSync(fd)
+      if (!stats.isFile()) {
+        throw new Error(`log path ${path} is not a regular file`)
+      }
+      if (process.platform !== "win32") {
+        const uid = process.getuid?.()
+        if (uid !== undefined && stats.uid !== uid) {
+          throw new Error(`log file ${path} is not owned by the current user`)
+        }
+        if ((stats.mode & 0o777) !== LOG_FILE_MODE) {
+          fchmodSync(fd, LOG_FILE_MODE)
+          const post = fstatSync(fd)
+          if (
+            !post.isFile() ||
+            (uid !== undefined && post.uid !== uid) ||
+            (post.mode & 0o777) !== LOG_FILE_MODE
+          ) {
+            throw new Error(
+              `log file ${path} permissions could not be locked to 0600`,
+            )
+          }
+        }
+      }
+      return fd
+    } catch (err) {
+      try {
+        closeSync(fd)
+      } catch {
+        // Ignore close errors while unwinding an open failure.
+      }
+      throw err
+    }
+  }
+
+  private appendToFile(path: string, line: string): void {
+    if (this.requirePrivateDir) {
+      this.verifyPrivateDir(dirname(path))
+    }
+    const fd = this.openVerifiedLogFile(path)
+    try {
+      appendFileSync(fd, line)
+    } finally {
+      closeSync(fd)
+    }
+  }
+
+  private tryOpenFile(path: string, requirePrivateDir: boolean): Error | null {
     try {
       const dir = dirname(path)
       mkdirSync(dir, { recursive: true, mode: LOG_DIR_MODE })
-      if (dir === DEFAULT_LOG_DIR) {
-        this.tightenMode(dir, LOG_DIR_MODE, "dir")
+      if (requirePrivateDir) {
+        this.verifyPrivateDir(dir)
       }
-      appendFileSync(path, "", { mode: LOG_FILE_MODE })
-      this.tightenMode(path, LOG_FILE_MODE, "file")
+      const fd = this.openVerifiedLogFile(path)
+      closeSync(fd)
       return null
     } catch (err) {
       return err instanceof Error ? err : new Error(String(err))
     }
   }
 
-  private tightenMode(path: string, mode: number, kind: "dir" | "file"): void {
-    if (process.platform === "win32") return
+  private pruneOldFiles(dir: string, currentPath: string): void {
     try {
-      const stats = lstatSync(path)
-      if (kind === "dir" ? !stats.isDirectory() : !stats.isFile()) return
-      chmodSync(path, mode)
-    } catch {
-      // Ignore permission tightening failures on unsupported filesystems.
-    }
-  }
-
-  private pruneOldFiles(): void {
-    try {
-      const entries = readdirSync(DEFAULT_LOG_DIR)
+      this.verifyPrivateDir(dir)
+      const uid = process.platform === "win32" ? undefined : process.getuid?.()
+      const resolvedCurrent = resolve(currentPath)
+      const entries = readdirSync(dir)
         .filter((name) => name.endsWith(".log"))
         .map((name) => {
-          const full = joinPath(DEFAULT_LOG_DIR, name)
+          const full = joinPath(dir, name)
           try {
-            return { full, mtime: statSync(full).mtimeMs }
+            const stats = lstatSync(full)
+            if (stats.isSymbolicLink() || !stats.isFile()) return null
+            if (uid !== undefined && stats.uid !== uid) return null
+            return { full, resolved: resolve(full), mtime: stats.mtimeMs }
           } catch {
             return null
           }
         })
-        .filter((e): e is { full: string; mtime: number } => e !== null)
-        .sort((a, b) => b.mtime - a.mtime)
+        .filter(
+          (e): e is { full: string; resolved: string; mtime: number } =>
+            e !== null,
+        )
+        .sort((a, b) => {
+          if (a.resolved !== b.resolved) {
+            if (a.resolved === resolvedCurrent) return -1
+            if (b.resolved === resolvedCurrent) return 1
+          }
+          return b.mtime - a.mtime
+        })
       for (const old of entries.slice(MAX_LOG_FILES)) {
         try {
           unlinkSync(old.full)
@@ -201,13 +305,16 @@ export class Logger {
 
   private initFile(): void {
     try {
+      const defaultDir = defaultLogDir()
+      const resolvedDefaultDir = resolve(defaultDir)
       const candidates: string[] = []
       const requested = process.env.LOG_PATH
       if (requested && requested.length > 0) candidates.push(requested)
-      candidates.push(this.buildDefaultPath())
+      candidates.push(this.buildDefaultPath(defaultDir))
       const failures: string[] = []
       for (const path of candidates) {
-        const err = this.tryOpenFile(path)
+        const isDefaultDir = resolve(dirname(path)) === resolvedDefaultDir
+        const err = this.tryOpenFile(path, isDefaultDir)
         if (!err) {
           if (failures.length > 0) {
             this.writeStderrSync(
@@ -218,8 +325,9 @@ export class Logger {
             )
           }
           this.filePath = path
-          if (dirname(path) === DEFAULT_LOG_DIR) {
-            this.pruneOldFiles()
+          this.requirePrivateDir = isDefaultDir
+          if (isDefaultDir) {
+            this.pruneOldFiles(defaultDir, path)
           }
           return
         }

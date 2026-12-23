@@ -31,7 +31,7 @@
         },
         {
           "name": "LOG_PATH",
-          "description": "Log file location. Defaults to a timestamped file under /tmp/questdb-mcp-bridge.",
+          "description": "Log file location. Defaults to a timestamped file under ~/.questdb/mcp-server/logs.",
           "format": "filepath"
         },
         {

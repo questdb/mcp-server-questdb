@@ -51,16 +51,16 @@ name the agent.
 The agent runs in `~/.questdb/mcp-server/workspace` unless you pass
 `--workspace`. Each agent signs in with its own login:
 
-| `--agent`  | Agent          | Runs                                    | Sign in                                                |
-| ---------- | -------------- | --------------------------------------- | ------------------------------------------------------ |
-| `claude`   | Claude Code    | `@agentclientprotocol/claude-agent-acp` | `claude`, then /login; or `ANTHROPIC_API_KEY`          |
-| `codex`    | Codex          | `@agentclientprotocol/codex-acp`        | `codex login`; or `OPENAI_API_KEY`                     |
-| `cursor`   | Cursor         | your own Cursor CLI, `cursor-agent acp` | `cursor-agent login`; or `CURSOR_API_KEY`              |
-| `agy` | Antigravity | `agy acp` | Sign in with `agy`, or export `GEMINI_API_KEY` before running `connect` |
-| `opencode` | OpenCode       | `opencode-ai`, `opencode acp`           | `opencode auth login` for providers that require it |
-| `pi`       | Pi             | `@openma/pi-acp`                        | `pi`, then /login; or its provider's API key           |
-| `copilot`  | GitHub Copilot | `@github/copilot --acp`                 | `copilot login`                            |
-| `gemini`   | Gemini CLI     | `@google/gemini-cli --acp`              | Sign in through Gemini CLI or set `GEMINI_API_KEY`     |
+| `--agent`  | Agent          | Runs                                    | Sign in                                                                 |
+| ---------- | -------------- | --------------------------------------- | ----------------------------------------------------------------------- |
+| `claude`   | Claude Code    | `@agentclientprotocol/claude-agent-acp` | `claude`, then /login; or `ANTHROPIC_API_KEY`                           |
+| `codex`    | Codex          | `@agentclientprotocol/codex-acp`        | `codex login`; or `OPENAI_API_KEY`                                      |
+| `cursor`   | Cursor         | your own Cursor CLI, `cursor-agent acp` | `cursor-agent login`; or `CURSOR_API_KEY`                               |
+| `agy`      | Antigravity    | `agy acp`                               | Sign in with `agy`, or export `GEMINI_API_KEY` before running `connect` |
+| `opencode` | OpenCode       | `opencode-ai`, `opencode acp`           | `opencode auth login` for providers that require it                     |
+| `pi`       | Pi             | `@openma/pi-acp`                        | `pi`, then /login; or its provider's API key                            |
+| `copilot`  | GitHub Copilot | `@github/copilot --acp`                 | `copilot login`                                                         |
+| `gemini`   | Gemini CLI     | `@google/gemini-cli --acp`              | Sign in through Gemini CLI or set `GEMINI_API_KEY`                      |
 
 Antigravity CLI 1.5.0 or later includes ACP. When `GEMINI_API_KEY` is set in
 the terminal running `connect`, the bridge selects Antigravity's Gemini API
@@ -178,12 +178,12 @@ binary you run: a bundle writes file-path configs; npx writes npx configs.
 
 ### Environment variables
 
-| Label             | Value                               | Default Value                                | Description                                                                                                                                                         |
-| ----------------- | ----------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CONSOLE_ORIGIN`  | origin URL                          | selected during pairing                      | QuestDB Web Console origin. `127.0.0.1` and `localhost` are interchangeable.                                                                                        |
-| `MCP_BRIDGE_PORT` | `1`–`65535`                         | auto-allocated                               | Sets a fixed port for the MCP server. It binds the port on the first pairing attempt. If the port is taken, pairing returns a `bridge_bind_failed` error. |
-| `LOG_PATH`        | file path                           | `/tmp/questdb-mcp-bridge/<ISO-ts>-<pid>.log` | Override the log file location.                                                                                                                                     |
-| `LOG_LEVEL`       | `ERROR` / `WARN` / `INFO` / `DEBUG` | `INFO`                                       | `DEBUG` adds heartbeats and full tool payloads.                                                                                                                     |
+| Label             | Value                               | Default Value                                   | Description                                                                                                                                               |
+| ----------------- | ----------------------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CONSOLE_ORIGIN`  | origin URL                          | selected during pairing                         | QuestDB Web Console origin. `127.0.0.1` and `localhost` are interchangeable.                                                                              |
+| `MCP_BRIDGE_PORT` | `1`–`65535`                         | auto-allocated                                  | Sets a fixed port for the MCP server. It binds the port on the first pairing attempt. If the port is taken, pairing returns a `bridge_bind_failed` error. |
+| `LOG_PATH`        | file path                           | `~/.questdb/mcp-server/logs/<ISO-ts>-<pid>.log` | Override the log file location.                                                                                                                           |
+| `LOG_LEVEL`       | `ERROR` / `WARN` / `INFO` / `DEBUG` | `INFO`                                          | `DEBUG` adds heartbeats and full tool payloads.                                                                                                           |
 
 ## Commands
 
@@ -192,7 +192,7 @@ you rarely run it by hand. The commands you run:
 
 | Command                                                 | Description                                                              |
 | ------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `npx @questdb/mcp-server-questdb [start]`                 | Start the MCP server. This is the default when called without arguments. |
+| `npx @questdb/mcp-server-questdb [start]`               | Start the MCP server. This is the default when called without arguments. |
 | `npx @questdb/mcp-server-questdb connect [console-url]` | Let your coding agent work in the Web Console's AI Assistant. See below. |
 | `npx @questdb/mcp-server-questdb setup`                 | Set up your coding agents to work from your terminal (interactive).      |
 | `npx @questdb/mcp-server-questdb upgrade`               | Update the version your coding agents use.                               |
@@ -233,7 +233,7 @@ warnings and errors in its terminal; the log file has every line. Tail the
 newest:
 
 ```bash
-tail -F "$(ls -t /tmp/questdb-mcp-bridge/*.log | head -1)"
+tail -F "$(ls -t ~/.questdb/mcp-server/logs/*.log | head -1)"
 ```
 
 At default `INFO`:
