@@ -77,6 +77,70 @@ describe("createBrowserConn — outbound send", () => {
     expect(written).toBe(false)
     expect(socket.sent).toEqual([])
   })
+
+  it("drops a single frame whose UTF-8 payload exceeds the buffer limit", () => {
+    // Given an open socket with empty buffer and a message containing multibyte UTF-8
+    const msg: AnyMessage = {
+      v: MCP_BRIDGE_VERSION,
+      type: "ping",
+      nonce: "€€€",
+    }
+    const payload = JSON.stringify(msg)
+    const byteLength = Buffer.byteLength(payload)
+    // Confirm UTF-8 byte length exceeds UTF-16 code unit count so byteLength is tested
+    expect(byteLength).toBeGreaterThan(payload.length)
+    const socket = makeFakeSocket({ bufferedAmount: 0 })
+    const log = vi.fn()
+    const conn = createBrowserConn(socket, {
+      bufferLimitBytes: byteLength - 1,
+      log,
+    })
+
+    // When the frame is sent
+    const written = conn.send(msg)
+
+    // Then it is dropped, the socket is terminated, and overflow is logged
+    expect(written).toBe(false)
+    expect(socket.sent).toEqual([])
+    expect(socket.terminated).toBe(true)
+    expect(log).toHaveBeenCalledWith(
+      "WARN",
+      expect.stringContaining("overflow"),
+    )
+  })
+
+  it("checks bufferedAmount plus payload byte length at the exact boundary", () => {
+    // Given a socket whose bufferedAmount plus payload exactly hits or exceeds the limit
+    const payload = JSON.stringify(ping)
+    const byteLength = Buffer.byteLength(payload)
+    const exactSocket = makeFakeSocket({ bufferedAmount: 10 })
+    const exactConn = createBrowserConn(exactSocket, {
+      bufferLimitBytes: 10 + byteLength,
+    })
+    const overSocket = makeFakeSocket({ bufferedAmount: 10 })
+    const log = vi.fn()
+    const overConn = createBrowserConn(overSocket, {
+      bufferLimitBytes: 10 + byteLength - 1,
+      log,
+    })
+
+    // When sending the same frame to both sockets
+    const exactWritten = exactConn.send(ping)
+    const overWritten = overConn.send(ping)
+
+    // Then the exact-fit frame succeeds while 1 byte over terminates the socket
+    expect(exactWritten).toBe(true)
+    expect(exactSocket.sent).toEqual([payload])
+    expect(exactSocket.terminated).toBe(false)
+
+    expect(overWritten).toBe(false)
+    expect(overSocket.sent).toEqual([])
+    expect(overSocket.terminated).toBe(true)
+    expect(log).toHaveBeenCalledWith(
+      "WARN",
+      expect.stringContaining("overflow"),
+    )
+  })
 })
 
 describe("handleServerRuntimeError", () => {

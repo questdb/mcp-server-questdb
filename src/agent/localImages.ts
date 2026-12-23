@@ -36,9 +36,27 @@ const IMAGE_TYPES: Record<string, string> = {
 
 // Base64 grows a file by a third.
 const MAX_IMAGE_BYTES = Math.floor((MAX_INLINE_IMAGE_CHARS * 3) / 4)
+// Per-turn limits keep repeated local images from bloating memory or frames.
+export const MAX_TURN_INLINE_IMAGES = 16
+export const MAX_TURN_INLINE_IMAGE_BYTES = 16 * 1024 * 1024
 const READ_CHUNK_BYTES = 64 * 1024
 const OPEN_FLAGS =
   constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+
+export type LocalImageLimits = {
+  maxImages?: number
+  maxBytes?: number
+}
+
+type ImageBudget = {
+  remainingImages: number
+  remainingBytes: number
+}
+
+const createImageBudget = (limits?: LocalImageLimits): ImageBudget => ({
+  remainingImages: Math.max(0, limits?.maxImages ?? MAX_TURN_INLINE_IMAGES),
+  remainingBytes: Math.max(0, limits?.maxBytes ?? MAX_TURN_INLINE_IMAGE_BYTES),
+})
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 const GIF87A_MAGIC = Buffer.from("GIF87a", "ascii")
@@ -189,9 +207,13 @@ const matchesImageMagic = (type: string, bytes: Buffer): boolean => {
 // The image a local file holds, as a data URL; null when it is outside the
 // allowed roots, a symlink, missing, too large, or its bytes do not match its
 // declared image type. Only a regular file is read via a bounded fd read.
-const imageDataOf = (target: LocalTarget, cwd: string): string | null => {
+const imageDataOf = (
+  target: LocalTarget,
+  cwd: string,
+  maxBytes: number,
+): { dataUrl: string; bytes: number } | null => {
   const { path, relativeToCwd } = target
-  if (/[\\/]$/.test(path)) return null
+  if (maxBytes <= 0 || /[\\/]$/.test(path)) return null
   const type = IMAGE_TYPES[extname(path).toLowerCase()]
   if (!type) return null
   const roots = allowedRootsFor(cwd, relativeToCwd)
@@ -201,14 +223,25 @@ const imageDataOf = (target: LocalTarget, cwd: string): string | null => {
     const canonicalParent = realpathSync(dirname(path))
     if (!roots.some((root) => isWithinRoot(canonicalParent, root))) return null
     const canonicalPath = join(canonicalParent, basename(path))
-    const lstat = lstatSync(canonicalPath)
+    const lstat = lstatSync(canonicalPath, { bigint: true })
     if (lstat.isSymbolicLink() || !lstat.isFile()) return null
     fd = openSync(canonicalPath, OPEN_FLAGS)
-    const stats = fstatSync(fd)
-    if (!stats.isFile() || stats.size > MAX_IMAGE_BYTES) return null
-    const bytes = readBounded(fd, MAX_IMAGE_BYTES)
+    const stats = fstatSync(fd, { bigint: true })
+    if (
+      !stats.isFile() ||
+      stats.dev !== lstat.dev ||
+      stats.ino !== lstat.ino ||
+      stats.size > BigInt(maxBytes) ||
+      realpathSync(canonicalPath) !== canonicalPath
+    ) {
+      return null
+    }
+    const bytes = readBounded(fd, maxBytes)
     if (!bytes || !matchesImageMagic(type, bytes)) return null
-    return `data:${type};base64,${bytes.toString("base64")}`
+    return {
+      dataUrl: `data:${type};base64,${bytes.toString("base64")}`,
+      bytes: bytes.length,
+    }
   } catch {
     return null
   } finally {
@@ -223,16 +256,23 @@ const imageDataOf = (target: LocalTarget, cwd: string): string | null => {
 }
 
 // An image the reply shows, written in as data; one that is outside allowed
-// roots, missing, too large or not an image stays as the agent wrote it.
+// roots, missing, too large, over the turn budget, or not an image stays as
+// the agent wrote it.
 const inlineImage = (
   whole: string,
   label: string,
   target: string,
   cwd: string,
+  budget: ImageBudget,
 ): string => {
+  if (budget.remainingImages <= 0 || budget.remainingBytes <= 0) return whole
   const resolved = localPathOf(target, cwd)
-  const data = resolved ? imageDataOf(resolved, cwd) : null
-  return data ? `![${label}](${data})` : whole
+  const maxBytes = Math.min(MAX_IMAGE_BYTES, budget.remainingBytes)
+  const image = resolved ? imageDataOf(resolved, cwd, maxBytes) : null
+  if (!image) return whole
+  budget.remainingImages -= 1
+  budget.remainingBytes -= image.bytes
+  return `![${label}](${image.dataUrl})`
 }
 
 // How much of a reply's tail may wait for the rest of an image, a line or
@@ -293,6 +333,7 @@ const inlineOutsideCode = (
   all: string,
   from: ReplyPosition,
   cwd: string,
+  budget: ImageBudget,
   final: boolean,
 ): { text: string; rest: string; position: ReplyPosition } => {
   let { fence, lineStart } = from
@@ -359,7 +400,7 @@ const inlineOutsideCode = (
       lineStart = false
       continue
     }
-    text += inlineImage(token[0], token[1], token[2], cwd)
+    text += inlineImage(token[0], token[1], token[2], cwd, budget)
     i = end
     lineStart = false
   }
@@ -367,8 +408,13 @@ const inlineOutsideCode = (
 }
 
 // The reply with each local image it shows written in as data.
-export const inlineLocalImages = (text: string, cwd: string): string =>
-  inlineOutsideCode(text, REPLY_START, cwd, true).text
+export const inlineLocalImages = (
+  text: string,
+  cwd: string,
+  limits?: LocalImageLimits,
+): string =>
+  inlineOutsideCode(text, REPLY_START, cwd, createImageBudget(limits), true)
+    .text
 
 // Replies stream in pieces, and an image's markdown, inline code or the line
 // that opens or closes a fenced block can be split between them; the piece
@@ -376,14 +422,21 @@ export const inlineLocalImages = (text: string, cwd: string): string =>
 export class LocalImageStream {
   private held = ""
   private position = REPLY_START
+  private budget: ImageBudget
 
-  constructor(private cwd: string) {}
+  constructor(
+    private cwd: string,
+    limits?: LocalImageLimits,
+  ) {
+    this.budget = createImageBudget(limits)
+  }
 
   push(text: string): string {
     const next = inlineOutsideCode(
       this.held + text,
       this.position,
       this.cwd,
+      this.budget,
       false,
     )
     this.held = next.rest
@@ -392,7 +445,13 @@ export class LocalImageStream {
   }
 
   flush(): string {
-    const { text } = inlineOutsideCode(this.held, this.position, this.cwd, true)
+    const { text } = inlineOutsideCode(
+      this.held,
+      this.position,
+      this.cwd,
+      this.budget,
+      true,
+    )
     this.held = ""
     this.position = REPLY_START
     return text

@@ -196,6 +196,36 @@ describe("inlineLocalImages", () => {
     // And plain links, out-of-root paths, symlinks, and non-matching bytes stay literal
     expect(rejectedOut).toBe(rejected)
   })
+
+  it("stops inlining once the per-turn image count or byte budget is reached", () => {
+    // Given an 8-byte PNG and a 12-byte PNG inside cwd
+    const larger = Buffer.concat([PNG, Buffer.from([1, 2, 3, 4])])
+    writeFileSync(join(dir, "out", "larger.png"), larger)
+
+    // When a reply exceeds maxImages (missing files do not consume the budget)
+    const countLimited = inlineLocalImages(
+      "![missing](out/none.png) ![1](out/chart.png) ![2](out/chart.png) ![3](out/chart.png)",
+      dir,
+      { maxImages: 2 },
+    )
+
+    // Then only the first two valid images are inlined
+    expect(countLimited).toBe(
+      `![missing](out/none.png) ![1](${PNG_DATA}) ![2](${PNG_DATA}) ![3](out/chart.png)`,
+    )
+
+    // When a reply exceeds maxBytes
+    const byteLimited = inlineLocalImages(
+      "![1](out/chart.png) ![big](out/larger.png) ![2](out/chart.png) ![3](out/chart.png)",
+      dir,
+      { maxBytes: PNG.length * 2 },
+    )
+
+    // Then an oversized image stays literal without burning budget, and images past the byte cap stay literal
+    expect(byteLimited).toBe(
+      `![1](${PNG_DATA}) ![big](out/larger.png) ![2](${PNG_DATA}) ![3](out/chart.png)`,
+    )
+  })
 })
 
 describe("LocalImageStream", () => {
@@ -310,5 +340,28 @@ describe("LocalImageStream", () => {
       "",
     ])
     expect(stream.flush()).toBe("![x")
+  })
+
+  it("enforces per-turn count and byte budgets across multiple pushes and flushes", () => {
+    // Given streams with explicit count and byte limits
+    const countStream = new LocalImageStream(dir, { maxImages: 2 })
+    const byteStream = new LocalImageStream(dir, { maxBytes: PNG.length + 4 })
+
+    // When images arrive across separate pushes and flush boundaries in one turn
+    const countOut =
+      countStream.push("![1](chart.png) ") +
+      countStream.flush() +
+      countStream.push("![2](chart.png) ") +
+      countStream.push("![3](chart.png)") +
+      countStream.flush()
+    const byteOut =
+      byteStream.push("![1](chart.png) ") +
+      byteStream.flush() +
+      byteStream.push("![2](chart.png)") +
+      byteStream.flush()
+
+    // Then once the turn budget is exhausted, additional image links remain un-inlined
+    expect(countOut).toBe(`![1](${PNG_DATA}) ![2](${PNG_DATA}) ![3](chart.png)`)
+    expect(byteOut).toBe(`![1](${PNG_DATA}) ![2](chart.png)`)
   })
 })

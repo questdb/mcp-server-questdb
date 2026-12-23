@@ -1,11 +1,21 @@
-import { describe, expect, it, vi } from "vitest"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 
 // The bridge on Windows: paths follow win32 rules, and every file the bridge
 // would open is recorded instead of opened.
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 const PNG_DATA = `data:image/png;base64,${PNG.toString("base64")}`
+const BASE_DEV = 1n
+// A 64-bit NTFS file ID beyond Number.MAX_SAFE_INTEGER so a non-bigint stat
+// check would lose precision and miss adjacent IDs.
+const BASE_INO = (1n << 60n) + 1n
 const opened: string[] = []
 let openFds = 0
+let reads = 0
+let lstatIdentity = { dev: BASE_DEV, ino: BASE_INO }
+let fstatIdentity = { dev: BASE_DEV, ino: BASE_INO }
+let realpathOverride: ((p: string) => string) | null = null
+let lstatBigintCalls: boolean[] = []
+let fstatBigintCalls: boolean[] = []
 
 vi.mock("node:path", async () => {
   const path = await vi.importActual<typeof import("node:path")>("node:path")
@@ -24,18 +34,35 @@ vi.mock("node:fs", async () => {
     ...fs,
     realpathSync: (p: string) => {
       if (/^[\\/]{2}/.test(p)) opened.push(p)
+      if (realpathOverride) return realpathOverride(p)
       return path.win32.resolve(p)
     },
-    lstatSync: (p: string) => {
+    lstatSync: (p: string, options?: { bigint?: boolean }) => {
       opened.push(p)
-      return { isSymbolicLink: () => false, isFile: () => true }
+      const useBigint = options?.bigint === true
+      lstatBigintCalls.push(useBigint)
+      return {
+        dev: useBigint ? lstatIdentity.dev : Number(lstatIdentity.dev),
+        ino: useBigint ? lstatIdentity.ino : Number(lstatIdentity.ino),
+        isSymbolicLink: () => false,
+        isFile: () => true,
+      }
     },
     openSync: (p: string) => {
       opened.push(p)
       openFds += 1
       return 42
     },
-    fstatSync: () => ({ size: PNG.length, isFile: () => true }),
+    fstatSync: (_fd: number, options?: { bigint?: boolean }) => {
+      const useBigint = options?.bigint === true
+      fstatBigintCalls.push(useBigint)
+      return {
+        dev: useBigint ? fstatIdentity.dev : Number(fstatIdentity.dev),
+        ino: useBigint ? fstatIdentity.ino : Number(fstatIdentity.ino),
+        size: useBigint ? BigInt(PNG.length) : PNG.length,
+        isFile: () => true,
+      }
+    },
     readSync: (
       _fd: number,
       buffer: Buffer,
@@ -43,6 +70,7 @@ vi.mock("node:fs", async () => {
       length: number,
       position: number | null,
     ) => {
+      reads += 1
       const start = position ?? 0
       if (start >= PNG.length) return 0
       const end = Math.min(PNG.length, start + length)
@@ -56,6 +84,17 @@ vi.mock("node:fs", async () => {
 })
 
 describe("inlineLocalImages on Windows", () => {
+  beforeEach(() => {
+    opened.length = 0
+    openFds = 0
+    reads = 0
+    lstatIdentity = { dev: BASE_DEV, ino: BASE_INO }
+    fstatIdentity = { dev: BASE_DEV, ino: BASE_INO }
+    realpathOverride = null
+    lstatBigintCalls = []
+    fstatBigintCalls = []
+  })
+
   it("never opens a path on another machine, which would hand it the user's credentials", async () => {
     // Given
     const { inlineLocalImages } = await import("../agent/localImages.js")
@@ -67,7 +106,6 @@ describe("inlineLocalImages on Windows", () => {
     ].join(" ")
 
     // When a reply repeats them
-    opened.length = 0
     const text = inlineLocalImages(references, "C:\\work")
 
     // Then none is opened, and they stay as written
@@ -80,8 +118,6 @@ describe("inlineLocalImages on Windows", () => {
     const { inlineLocalImages } = await import("../agent/localImages.js")
 
     // When
-    opened.length = 0
-    openFds = 0
     const text = inlineLocalImages(
       "![a](C:\\work\\a.png) ![b](C:/work/b.png) ![t](C:\\Temp\\t.png) ![c](C:relative.png) ![out](D:\\outside\\secret.png)",
       "C:\\work",
@@ -107,13 +143,48 @@ describe("inlineLocalImages on Windows", () => {
     const { inlineLocalImages } = await import("../agent/localImages.js")
 
     // When
-    opened.length = 0
-    openFds = 0
     const text = inlineLocalImages("![chart](out/chart.png)", "C:\\work")
 
     // Then
     expect(opened).toContain("C:\\work\\out\\chart.png")
     expect(openFds).toBe(0)
     expect(text).toBe(`![chart](${PNG_DATA})`)
+  })
+
+  it.each([
+    ["64-bit inode", { dev: BASE_DEV, ino: BASE_INO + 1n }],
+    ["device", { dev: BASE_DEV + 1n, ino: BASE_INO }],
+  ])(
+    "refuses to inline when fstat %s differs from lstat after opening",
+    async (_label, swapped) => {
+      // Given an opened descriptor whose bigint (dev, ino) differs from lstat
+      const { inlineLocalImages } = await import("../agent/localImages.js")
+      fstatIdentity = swapped
+
+      // When attempting to inline the image
+      const text = inlineLocalImages("![chart](out/chart.png)", "C:\\work")
+
+      // Then bigint stats were requested, no bytes were read, the fd is closed, and the link stays literal
+      expect(lstatBigintCalls).toEqual([true])
+      expect(fstatBigintCalls).toEqual([true])
+      expect(reads).toBe(0)
+      expect(openFds).toBe(0)
+      expect(text).toBe("![chart](out/chart.png)")
+    },
+  )
+
+  it("refuses to inline when realpathSync changes after opening", async () => {
+    // Given a path whose canonical resolution changes when re-checked after open
+    const { inlineLocalImages } = await import("../agent/localImages.js")
+    realpathOverride = (p) =>
+      p.endsWith(".png") ? "D:\\outside\\chart.png" : p
+
+    // When attempting to inline the image
+    const text = inlineLocalImages("![chart](out/chart.png)", "C:\\work")
+
+    // Then no bytes were read, the fd is closed, and the image is not inlined
+    expect(reads).toBe(0)
+    expect(openFds).toBe(0)
+    expect(text).toBe("![chart](out/chart.png)")
   })
 })

@@ -61,6 +61,7 @@ type ChatOptions = {
   onMcpServerOffered?: (chat: AgentChat, route: string) => void
   // Whether the console's socket takes a frame right now.
   writable?: () => boolean
+  maxBufferedBytes?: number
 }
 
 const startChat = async ({
@@ -70,6 +71,7 @@ const startChat = async ({
   mcpUrl = "http://127.0.0.1:1/mcp",
   onMcpServerOffered,
   writable = () => true,
+  maxBufferedBytes,
 }: ChatOptions = {}): Promise<Harness> => {
   const folder = await mkdtemp(join(tmpdir(), "agent-chat-test-"))
   folders.push(folder)
@@ -103,6 +105,7 @@ const startChat = async ({
       return true
     },
     log,
+    maxBufferedBytes,
   })
   chats.push(chat)
   chat.onBrowserAttached(false)
@@ -416,6 +419,63 @@ describe("AgentChat", () => {
     })
     expect(replyText(outbox, "c1")).toBe("link:accept")
   })
+
+  it.each([
+    ["username in authority", "https://alice@example.com/authorize"],
+    ["username and password", "https://alice:secret@example.com/authorize"],
+    ["password without username", "https://:secret@example.com/authorize"],
+    ["whitespace in address", "https://example.com/authorize?next=a b"],
+    ["backslash in address", "https://example.com\\authorize"],
+    ["missing host", "https:///authorize"],
+    ["non-HTTP scheme", "javascript:alert(1)"],
+  ])(
+    "declines a link request with %s at the bridge without forwarding it to the console",
+    async (_label, badUrl) => {
+      // Given an agent that requests opening a disallowed or malformed link
+      const results: acp.CreateElicitationResponse[] = []
+      const app = acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+        }))
+        .onRequest("session/new", () => ({ sessionId: "s" }))
+        .onRequest("session/prompt", async ({ client, params }) => {
+          results.push(
+            await client.request("elicitation/create", {
+              mode: "url",
+              sessionId: params.sessionId,
+              elicitationId: "bad-link",
+              url: badUrl,
+              message: "Open link",
+            }),
+          )
+          return { stopReason: "end_turn" }
+        })
+      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+      transport.mockImplementation(function (this: acp.ClientApp) {
+        transport.mockRestore()
+        return this.connect(app)
+      })
+      onTestFinished(() => transport.mockRestore())
+      const log = vi.fn<Log>()
+      const { chat, outbox } = await startChat({ log })
+
+      // When the prompt runs
+      prompt(chat, "c1", "bad-link")
+      await waitFor(outbox, turnEnd("c1"))
+
+      // Then the bridge declines directly, never shows a card, and never logs credentials
+      expect(results).toEqual([{ action: "decline" }])
+      expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
+      const warnings = log.mock.calls
+        .filter(([level]) => level === "WARN")
+        .map(([, message]) => message)
+      expect(warnings.length).toBeGreaterThan(0)
+      for (const warning of warnings) {
+        expect(warning).not.toContain("secret")
+      }
+    },
+  )
 
   it("tells the console the agent's commands, and that it reads images", async () => {
     // Given
@@ -2070,6 +2130,83 @@ describe("AgentChat while the console is away", () => {
       )
     },
   )
+
+  it("caps detached outbox memory by total bytes and reclaims capacity after overflow", async () => {
+    // Given an agent that emits large chunks and a chat with a tight outbox byte limit
+    const app = acp
+      .agent()
+      .onRequest("initialize", () => ({
+        protocolVersion: acp.PROTOCOL_VERSION,
+      }))
+      .onRequest("session/new", () => ({ sessionId: "s" }))
+      .onRequest("session/prompt", async ({ client, params }) => {
+        const last = params.prompt.at(-1)
+        const text = last?.type === "text" ? last.text : ""
+        if (text === "large") {
+          for (let i = 0; i < 4; i++) {
+            await client.notify("session/update", {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "a".repeat(250) },
+              },
+            })
+          }
+        } else {
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "ok" },
+            },
+          })
+        }
+        return { stopReason: "end_turn" }
+      })
+    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+    transport.mockImplementation(function (this: acp.ClientApp) {
+      transport.mockRestore()
+      return this.connect(app)
+    })
+    onTestFinished(() => transport.mockRestore())
+    const log = vi.fn<Log>()
+    const { chat, outbox } = await startChat({
+      log,
+      maxBufferedBytes: 700,
+    })
+    await waitFor(outbox, isReady)
+
+    // When a large reply overflows the byte budget while detached, followed by a small reply
+    chat.onBrowserDetached()
+    prompt(chat, "c1", "large")
+    await vi.waitFor(() =>
+      expect(
+        log.mock.calls.filter(
+          ([, message]) => message === "agent turn finished: end_turn",
+        ),
+      ).toHaveLength(1),
+    )
+    prompt(chat, "c2", "small")
+    await vi.waitFor(() =>
+      expect(
+        log.mock.calls.filter(
+          ([, message]) => message === "agent turn finished: end_turn",
+        ),
+      ).toHaveLength(2),
+    )
+    chat.onBrowserAttached(true)
+
+    // Then the overflowing turn fails cleanly without partial text, and reclaimed space fits c2
+    expect(replyText(outbox, "c1")).toBe("")
+    const c1Ends = outbox.filter(turnEnd("c1"))
+    expect(c1Ends).toHaveLength(1)
+    expect(c1Ends[0].result.outcome).toBe("failed")
+    if (c1Ends[0].result.outcome === "failed") {
+      expect(c1Ends[0].result.error).toMatch(/too large.*retry/i)
+    }
+    expect(replyText(outbox, "c2")).toBe("ok")
+    expect(outbox.filter(turnEnd("c2"))[0].result.outcome).toBe("completed")
+  })
 
   it("reports an expired offline reply to the returning console exactly once", async () => {
     // Given a prompt whose reply finishes while the console is away

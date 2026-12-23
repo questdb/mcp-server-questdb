@@ -47,6 +47,7 @@ import { toAgentUpdate, toTokenUsage } from "./agentUpdates.js"
 // updates are buffered and delivered when the console reconnects.
 export const DETACHED_GRACE_MS = 30_000
 const MAX_BUFFERED_MESSAGES = 5_000
+export const MAX_BUFFERED_BYTES = 32 * 1024 * 1024
 const EXPIRED_REPLY =
   "The reply expired while the Console was disconnected. Please retry."
 const INCOMPLETE_REPLY =
@@ -56,6 +57,43 @@ const CANCELLED_PERMISSION: acp.RequestPermissionResponse = {
   outcome: { outcome: "cancelled" },
 }
 
+type BufferedMessage = {
+  msg: AgentOutboundMessage
+  bytes: number
+}
+
+const messageBytes = (msg: AgentOutboundMessage): number =>
+  Buffer.byteLength(JSON.stringify(msg))
+
+const webAddress = (value: string): URL | null => {
+  if (!/^https?:\/\/[^/?#]/i.test(value) || /[\s\\]/.test(value)) return null
+  try {
+    const address = new URL(value)
+    return (address.protocol === "https:" || address.protocol === "http:") &&
+      Boolean(address.hostname) &&
+      !address.username &&
+      !address.password
+      ? address
+      : null
+  } catch {
+    return null
+  }
+}
+
+const redactUrlCredentials = (value: string): string => {
+  try {
+    const parsed = new URL(value)
+    if (parsed.username || parsed.password) {
+      parsed.username = ""
+      parsed.password = ""
+      return `${parsed.protocol}//[redacted]@${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`
+    }
+  } catch {
+    // Leave unparseable URLs as-is for diagnostics.
+  }
+  return value
+}
+
 type AgentChatConfig = {
   info: AgentInfo
   launch: AgentLaunch
@@ -63,6 +101,7 @@ type AgentChatConfig = {
   store: AgentSessionStore
   send: (msg: AgentOutboundMessage) => boolean
   log: Log
+  maxBufferedBytes?: number
 }
 
 type LiveSession = {
@@ -223,11 +262,17 @@ export class AgentChat implements AgentChannel {
   private freshProcessNeeded = false
   private pendingQuestions = new Map<string, PendingQuestion>()
   private browserAttached = false
-  private outbox: AgentOutboundMessage[] = []
+  private outbox: BufferedMessage[] = []
+  private outboxBytes = 0
+  private readonly maxBufferedBytes: number
   private graceTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(private config: AgentChatConfig) {
     this.info = config.info
+    this.maxBufferedBytes = Math.max(
+      0,
+      config.maxBufferedBytes ?? MAX_BUFFERED_BYTES,
+    )
     this.processes = new AgentProcesses({
       launch: config.launch,
       cwd: config.info.cwd,
@@ -295,7 +340,7 @@ export class AgentChat implements AgentChannel {
     // it would drop their updates, and could neither see nor stop them while
     // they block their conversations and call its tools. They are stopped.
     if (!sameConsole) {
-      this.outbox = []
+      this.clearOutbox()
       for (const conversationId of this.activeTurns.keys()) {
         this.config.log(
           "INFO",
@@ -306,8 +351,8 @@ export class AgentChat implements AgentChannel {
     }
     this.sendStatus()
     const buffered = this.outbox
-    this.outbox = []
-    for (const msg of buffered) this.deliver(msg)
+    this.clearOutbox()
+    for (const { msg } of buffered) this.deliver(msg)
     for (const pending of this.pendingQuestions.values()) {
       this.config.send(pending.message)
     }
@@ -336,22 +381,23 @@ export class AgentChat implements AgentChannel {
       this.graceTimer = null
       // Completed turns are no longer in activeTurns. Expire their content,
       // but keep an end for the returning console so it can offer Retry.
-      this.outbox = this.outbox
-        .filter((msg) => msg.type === "agent_turn_end")
-        .map((msg) => {
-          if (
+      this.replaceOutbox(
+        this.outbox.flatMap(({ msg }) => {
+          if (msg.type !== "agent_turn_end") return []
+          const next =
             msg.result.outcome === "failed" ||
             msg.result.stopReason === "cancelled"
-          )
-            return msg
-          return {
-            ...msg,
-            result: {
-              outcome: "failed",
-              error: EXPIRED_REPLY,
-            },
-          }
-        })
+              ? msg
+              : {
+                  ...msg,
+                  result: {
+                    outcome: "failed" as const,
+                    error: EXPIRED_REPLY,
+                  },
+                }
+          return [{ msg: next, bytes: messageBytes(next) }]
+        }),
+      )
       for (const [conversationId, turn] of this.activeTurns) {
         // The prompt may have finished and be awaiting its session save.
         turn.replayError ??= "expired"
@@ -1211,17 +1257,24 @@ export class AgentChat implements AgentChannel {
     url: string,
     elicitationId: string,
   ): Promise<acp.CreateElicitationResponse> {
-    if (!/^https?:\/\//i.test(url)) {
+    const address = webAddress(url)
+    if (!address) {
       this.config.log(
         "WARN",
-        `agent asked to open a link that is not a web page: ${url}`,
+        `agent asked to open a link that is not a web page: ${redactUrlCredentials(url)}`,
       )
       return { action: "decline" }
     }
-    const outcome = await this.askQuestion(conversationId, generation, text, [], {
-      url,
-      elicitationId,
-    })
+    const outcome = await this.askQuestion(
+      conversationId,
+      generation,
+      text,
+      [],
+      {
+        url: address.href,
+        elicitationId,
+      },
+    )
     switch (outcome.kind) {
       case "answered":
         return { action: "accept" }
@@ -1337,6 +1390,16 @@ export class AgentChat implements AgentChannel {
 
   // ---- Delivery -------------------------------------------------------------
 
+  private clearOutbox(): void {
+    this.outbox = []
+    this.outboxBytes = 0
+  }
+
+  private replaceOutbox(entries: BufferedMessage[]): void {
+    this.outbox = entries
+    this.outboxBytes = entries.reduce((total, entry) => total + entry.bytes, 0)
+  }
+
   // Only status and pending questions can be rebuilt on reconnect. Replay
   // closures from the outbox before showing the remaining questions.
   private deliver(msg: AgentOutboundMessage): void {
@@ -1347,24 +1410,29 @@ export class AgentChat implements AgentChannel {
     if (turn?.replayError) return
     if (this.browserAttached && this.config.send(msg)) return
     if (msg.type === "agent_status" || msg.type === "agent_question") return
+    const bytes = messageBytes(msg)
     // Never let a full update buffer swallow a turn end or a question closure.
     // If text was lost, discard just that turn's replay, including its tail.
     if (
       msg.type === "agent_update" &&
-      this.outbox.length >= MAX_BUFFERED_MESSAGES
+      (this.outbox.length >= MAX_BUFFERED_MESSAGES ||
+        this.outboxBytes + bytes > this.maxBufferedBytes)
     ) {
       if (turn && turn.turnId === msg.turnId) {
         turn.replayError = "overflow"
-        this.outbox = this.outbox.filter(
-          (entry) =>
-            entry.type !== "agent_update" ||
-            entry.conversationId !== msg.conversationId ||
-            entry.turnId !== msg.turnId,
+        this.replaceOutbox(
+          this.outbox.filter(
+            ({ msg: entry }) =>
+              entry.type !== "agent_update" ||
+              entry.conversationId !== msg.conversationId ||
+              entry.turnId !== msg.turnId,
+          ),
         )
         this.cancelTurn(msg.conversationId)
       }
       return
     }
-    this.outbox.push(msg)
+    this.outbox.push({ msg, bytes })
+    this.outboxBytes += bytes
   }
 }

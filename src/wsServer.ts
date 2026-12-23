@@ -72,10 +72,10 @@ export const createBrowserConn = (
   return {
     send: (msg: AnyMessage) => {
       if (ws.readyState !== WebSocket.OPEN) return false
-      if (ws.bufferedAmount > bufferLimitBytes) {
+      const overflow = (bytes: number) => {
         config.log?.(
           "WARN",
-          `outbound buffer overflow (${ws.bufferedAmount} bytes); terminating`,
+          `outbound buffer overflow (${bytes} bytes); terminating`,
         )
         try {
           ws.terminate()
@@ -84,7 +84,15 @@ export const createBrowserConn = (
         }
         return false
       }
-      ws.send(JSON.stringify(msg))
+      if (ws.bufferedAmount > bufferLimitBytes) {
+        return overflow(ws.bufferedAmount)
+      }
+      const payload = JSON.stringify(msg)
+      const projectedBytes = ws.bufferedAmount + Buffer.byteLength(payload)
+      if (projectedBytes > bufferLimitBytes) {
+        return overflow(projectedBytes)
+      }
+      ws.send(payload)
       return true
     },
     close: (code: number, reason: string) => {
