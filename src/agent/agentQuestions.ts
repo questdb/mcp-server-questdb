@@ -152,7 +152,8 @@ const fieldOf = (
 }
 
 // The fields the console shows for a form, or null for a form it cannot show
-// (a field type it does not know), which the agent is told was cancelled.
+// (no fields, or a field type it does not know), which the agent is told was
+// cancelled.
 export const questionFieldsOf = (
   schema: acp.ElicitationSchema,
 ): AgentQuestionField[] | null => {
@@ -166,7 +167,7 @@ export const questionFieldsOf = (
     if (!field) return null
     fields.push(field)
   }
-  return fields
+  return fields.length > 0 ? fields : null
 }
 
 // The user's answers as the form's content. Fields left empty are left out.
@@ -174,38 +175,41 @@ export const elicitationContentOf = (
   schema: acp.ElicitationSchema,
   answers: Record<string, string | string[]>,
 ): Record<string, acp.ElicitationContentValue> => {
-  const content: Record<string, acp.ElicitationContentValue> = {}
+  // Build in a Map so field IDs matching Object.prototype keys (such as
+  // "constructor", "toString", or "__proto__") never collide with inherited
+  // properties or the __proto__ setter.
+  const content = new Map<string, acp.ElicitationContentValue>()
   for (const [id, property] of propertiesOf(schema)) {
     const values = answerValues(answers, id)
     if (!values.length) continue
     switch (property.type) {
       case "array":
-        content[id] = values
+        content.set(id, values)
         break
       case "boolean": {
         const text = values[0].trim()
-        if (text === YES || text === NO) content[id] = text === YES
+        if (text === YES || text === NO) content.set(id, text === YES)
         break
       }
       case "number":
       case "integer": {
         const number = numericAnswer(property.type, values[0])
-        if (number !== null) content[id] = number
+        if (number !== null) content.set(id, number)
         break
       }
       default:
-        content[id] = values[0]
+        content.set(id, values[0])
     }
   }
   // An own answer to a choice whose agent marks it with an option of its own.
   const pairing = pairingOf(schema)
   for (const [choiceId, none] of pairing.noneOf) {
     const otherId = pairing.otherOf.get(choiceId)
-    if (otherId && content[otherId] !== undefined && !(choiceId in content)) {
-      content[choiceId] = none
+    if (otherId && content.has(otherId) && !content.has(choiceId)) {
+      content.set(choiceId, none)
     }
   }
-  return content
+  return Object.fromEntries(content)
 }
 
 // What the agent reads for each question the user skipped, where a skip has to
@@ -220,19 +224,19 @@ export const skippedContentOf = (
 ): Record<string, acp.ElicitationContentValue> => {
   const pairing = pairingOf(schema)
   const ownAnswerFields = new Set(pairing.otherOf.values())
-  const answers: Record<string, string> = {}
+  const answers = new Map<string, string>()
   for (const [id, property] of propertiesOf(schema)) {
     const own = pairing.otherOf.get(id)
     if (own) {
-      answers[own] = SKIPPED_ANSWER
+      answers.set(own, SKIPPED_ANSWER)
     } else if (
       !ownAnswerFields.has(id) &&
       property.type === "string" &&
       !property.enum?.length &&
       !property.oneOf?.length
     ) {
-      answers[id] = SKIPPED_ANSWER
+      answers.set(id, SKIPPED_ANSWER)
     }
   }
-  return elicitationContentOf(schema, answers)
+  return elicitationContentOf(schema, Object.fromEntries(answers))
 }
