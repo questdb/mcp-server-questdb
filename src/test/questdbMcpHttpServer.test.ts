@@ -204,6 +204,28 @@ describe("questdb MCP HTTP server", () => {
     expect(oversized.status).toBe(413)
   })
 
+  it("returns 401 without logging an error when a non-ASCII bearer token matches UTF-16 length", async () => {
+    // Given
+    const errors: string[] = []
+    const server = await startServer(undefined, (level, ...args) => {
+      if (level === "ERROR") errors.push(args.join(" "))
+    })
+    const nonAsciiToken = "\u00e9".repeat(TOKEN.length)
+    expect(nonAsciiToken.length).toBe(TOKEN.length)
+    expect(Buffer.byteLength(nonAsciiToken, "utf8")).not.toBe(
+      Buffer.byteLength(TOKEN, "utf8"),
+    )
+
+    // When
+    const response = await listTools(server.urlFor(ROUTE), {
+      authorization: `Bearer ${nonAsciiToken}`,
+    })
+
+    // Then
+    expect(response.status).toBe(401)
+    expect(errors).toEqual([])
+  })
+
   it("names the conversation of its route on the tool calls it forwards", async () => {
     // Given a paired console
     const session = new BridgeSession({
