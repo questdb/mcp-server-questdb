@@ -129,7 +129,8 @@ const cut = (text: string, limit: number): string =>
 
 // What the chat shows of a call's content: its text and its diffs. A
 // terminal's output lives in the agent, which runs its own commands. Null
-// when the update carries no content, which leaves what the call showed.
+// when the update carries no displayable content, which leaves what the
+// call showed.
 const toolContentOf = (
   content: acp.ToolCallContent[] | null | undefined,
 ): AgentToolContent[] | null => {
@@ -156,11 +157,11 @@ const toolContentOf = (
       )
     } else if (item.type === "content" && item.content.type === "text") {
       const text = unfenced(item.content.text.trim())
-      if (text)
+      if (text.trim())
         shown.push({ type: "text", text: cut(text, MAX_TOOL_OUTPUT_CHARS) })
     }
   }
-  return shown
+  return shown.length > 0 ? shown : null
 }
 
 const FAILURE_LIMIT = 500

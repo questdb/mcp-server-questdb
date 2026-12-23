@@ -1,3 +1,4 @@
+import type * as acp from "@agentclientprotocol/sdk"
 import { describe, expect, it } from "vitest"
 import {
   MAX_DIFF_CHARS,
@@ -138,6 +139,69 @@ describe("what a tool call shows", () => {
     })
     expect(statusOnly).toMatchObject({ content: null })
   })
+
+  it.each<{ label: string; content: acp.ToolCallContent[] }>([
+    { label: "an empty array", content: [] },
+    {
+      label: "whitespace-only text",
+      content: [{ type: "content", content: { type: "text", text: " \n\t " } }],
+    },
+    {
+      label: "empty fenced text",
+      content: [
+        { type: "content", content: { type: "text", text: "```sh\n\n```" } },
+      ],
+    },
+    {
+      label: "whitespace-only fenced text",
+      content: [
+        { type: "content", content: { type: "text", text: "```sh\n   \n```" } },
+      ],
+    },
+    {
+      label: "non-displayable items",
+      content: [
+        { type: "terminal", terminalId: "exec-1" },
+        {
+          type: "content",
+          content: { type: "image", data: "AA==", mimeType: "image/png" },
+        },
+        {
+          type: "content",
+          content: {
+            type: "resource_link",
+            name: "doc",
+            uri: "file:///tmp/doc",
+          },
+        },
+        { type: "session", sessionId: "session-1" },
+      ],
+    },
+  ])(
+    "returns null content when a tool update carries only $label",
+    ({ content }) => {
+      // Given
+      const update: acp.SessionUpdate = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-1",
+        status: "completed",
+        content,
+      }
+
+      // When
+      const result = toAgentUpdate(update)
+
+      // Then
+      expect(result).toEqual({
+        kind: "tool_call_update",
+        toolCallId: "call-1",
+        title: null,
+        status: "completed",
+        error: null,
+        content: null,
+      })
+    },
+  )
 })
 
 describe("a command's output", () => {
