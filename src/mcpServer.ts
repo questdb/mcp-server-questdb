@@ -18,6 +18,7 @@ import { BUNDLED_FUNCTIONAL_TOOLS } from "./bundledTools.js"
 import { MCP_BRIDGE_VERSION } from "./protocolVersion.js"
 import { openInBrowser } from "./openBrowser.js"
 import type { BridgeSession } from "./bridgeSession.js"
+import { createSkillCheck } from "./skillVersion.js"
 import type { Log, ToolResultPayload } from "./types.js"
 import { scopedToolContent, toolResultLogContent } from "./toolResults.js"
 
@@ -233,6 +234,7 @@ export const startMcpServer = async ({
     buildDeepLink: () => session.buildDeepLink(),
     getCredentials: () => session.getCredentials(),
     openBrowser: (url) => openInBrowser(url, log),
+    skillCheck: createSkillCheck(log),
     getPairingState: () => session.getPairingSnapshot(),
     waitForPair: (timeoutMs) => {
       return session.waitForPair(timeoutMs).then((snap) => {

@@ -52,6 +52,7 @@ const isolatedEnv = (home: string): NodeJS.ProcessEnv => ({
   HOME: home,
   USERPROFILE: home,
   CODEX_HOME: join(home, ".codex"),
+  QUESTDB_SKILL_CHECK: "0",
   PATH: isolatedBin,
   ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
   ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
