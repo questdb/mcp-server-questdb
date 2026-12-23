@@ -1,8 +1,20 @@
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
+import { AgentChat } from "../agent/agentChat.js"
+import { runConnect } from "../agent/connect.js"
+import * as mcpHttpServer from "../agent/questdbMcpHttpServer.js"
+import { Logger } from "../logger.js"
+import * as openBrowser from "../openBrowser.js"
+import * as sessionStore from "../sessionStore.js"
 import { createShutdownController } from "../shutdown.js"
+import * as wsServer from "../wsServer.js"
 
 afterEach(() => {
   vi.useRealTimers()
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
 })
 
 const defaults = {
@@ -191,5 +203,135 @@ describe("createShutdownController", () => {
       ],
       ["INFO", "exiting with code 0"],
     ])
+  })
+})
+
+describe("runConnect shutdown signals", () => {
+  it("registers termination handlers before chat.start and stops the agent during openInBrowser", async () => {
+    // Given runConnect with a real detached agent process and an in-flight openInBrowser
+    const dir = mkdtempSync(join(tmpdir(), "connect-shutdown-"))
+    const pidFile = join(dir, "agent.pid")
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", dir)
+    vi.stubEnv("LOG_PATH", join(dir, "logs"))
+
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const
+    const before = new Map(
+      signals.map((sig) => [sig, new Set(process.listeners(sig))]),
+    )
+    const added = (sig: (typeof signals)[number]) =>
+      process.listeners(sig).filter((fn) => !before.get(sig)!.has(fn))
+
+    const stopWs = vi.fn(() => Promise.resolve())
+    const stopMcpHttp = vi.fn(() => Promise.resolve())
+    vi.spyOn(sessionStore, "findFreePort").mockResolvedValue(43_210)
+    vi.spyOn(wsServer, "startWsServer").mockResolvedValue({ stop: stopWs })
+    vi.spyOn(mcpHttpServer, "startQuestdbMcpHttpServer").mockResolvedValue({
+      urlFor: (route: string) => `http://127.0.0.1:43211/${route}`,
+      stop: stopMcpHttp,
+    })
+
+    let onBrowserStart!: () => void
+    const browserStarted = new Promise<void>((r) => (onBrowserStart = r))
+    let finishBrowser!: () => void
+    const browserDone = new Promise<boolean>(
+      (r) => (finishBrowser = () => r(true)),
+    )
+    vi.spyOn(openBrowser, "openInBrowser").mockImplementation(() => {
+      onBrowserStart()
+      return browserDone
+    })
+
+    let resolveExit!: (code: number | undefined) => void
+    const exited = new Promise<number | undefined>((r) => (resolveExit = r))
+    const exitSpy = vi
+      .spyOn(process, "exit")
+      .mockImplementation(((code?: number) => resolveExit(code)) as never)
+
+    let signalsAtStart: Record<string, number> = {}
+    const origStart = Object.getOwnPropertyDescriptor(
+      AgentChat.prototype,
+      "start",
+    )?.value as (this: AgentChat) => void
+    vi.spyOn(AgentChat.prototype, "start").mockImplementation(function (
+      this: AgentChat,
+    ) {
+      signalsAtStart = Object.fromEntries(
+        signals.map((sig) => [sig, added(sig).length]),
+      )
+      origStart.call(this)
+    })
+
+    let agentPid: number | undefined
+    let connecting: Promise<void> | undefined
+    try {
+      connecting = runConnect(
+        {
+          agent: {
+            kind: "custom",
+            launch: {
+              id: "custom-test",
+              label: "Test Agent",
+              command: process.execPath,
+              args: [
+                "-e",
+                `require("node:fs").writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 10_000)`,
+                pidFile,
+              ],
+              env: {},
+            },
+          },
+          workspace: dir,
+          consoleOrigin: "http://localhost:9000",
+          consoleUrl: "http://localhost:9000",
+          pinnedPort: null,
+          openBrowser: true,
+        },
+        new Logger({ stderrLevel: "ERROR" }),
+      )
+
+      // When openInBrowser is in flight and the detached agent has spawned
+      await browserStarted
+      await vi.waitFor(() => {
+        const text = readFileSync(pidFile, "utf8").trim()
+        expect(text).not.toBe("")
+        agentPid = Number(text)
+      })
+
+      // Then all termination handlers were registered before chat.start()
+      expect(signalsAtStart).toEqual({ SIGINT: 1, SIGTERM: 1, SIGHUP: 1 })
+
+      // And SIGTERM during openInBrowser shuts down and stops the agent process
+      const sigterm = added("SIGTERM")
+      expect(sigterm).toHaveLength(1)
+      ;(sigterm[0] as () => void)()
+
+      await expect(exited).resolves.toBe(0)
+      expect(stopMcpHttp).toHaveBeenCalledTimes(1)
+      expect(stopWs).toHaveBeenCalledTimes(1)
+      expect(exitSpy).toHaveBeenCalledWith(0)
+      await vi.waitFor(() => {
+        expect(() => process.kill(agentPid!, 0)).toThrow()
+      })
+
+      finishBrowser()
+      await connecting
+    } finally {
+      finishBrowser()
+      await connecting?.catch(() => undefined)
+      for (const sig of signals) {
+        for (const fn of added(sig)) process.removeListener(sig, fn)
+      }
+      if (agentPid !== undefined) {
+        try {
+          process.kill(
+            process.platform === "win32" ? agentPid : -agentPid,
+            "SIGKILL",
+          )
+        } catch {
+          /* already exited */
+        }
+      }
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

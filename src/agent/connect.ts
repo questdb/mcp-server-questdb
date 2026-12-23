@@ -195,7 +195,7 @@ export const runConnect = async (
     log,
   })
 
-  chat = new AgentChat({
+  const activeChat = new AgentChat({
     info: { id: launch.id, label: launch.label, cwd: options.workspace },
     launch,
     questdbMcpServerFor: (route) => ({
@@ -208,9 +208,10 @@ export const runConnect = async (
     send: (msg) => session.sendToBrowser(msg),
     log,
   })
+  chat = activeChat
   const label = launch.label
   session.attachAgentChannel(
-    watchConsoleAgentChat(chat, (supported) =>
+    watchConsoleAgentChat(activeChat, (supported) =>
       printLines(
         supported
           ? [`Connected: ${label} works in the Web Console's AI Assistant.`]
@@ -221,7 +222,34 @@ export const runConnect = async (
       ),
     ),
   )
-  chat.start()
+
+  // Register termination handlers before starting the agent so a signal
+  // arriving during startup or browser launch stops its process group.
+  const { shutdown } = createShutdownController({
+    stopMcp: async () => {
+      try {
+        await activeChat.stop()
+      } finally {
+        await mcpHttp.stop()
+      }
+    },
+    settleWs: () => Promise.resolve(),
+    getStopWs: () => ws.stop,
+    exit: (code) => process.exit(code),
+    log,
+    stepBudgetMs: 2_000,
+    hardBudgetMs: 5_000,
+  })
+  process.on("SIGINT", () => void shutdown("received SIGINT"))
+  process.on("SIGTERM", () => void shutdown("received SIGTERM"))
+  // Without this the terminal closing would kill the bridge without stopping
+  // the agent, which runs in its own process group.
+  process.on(
+    "SIGHUP",
+    () => void shutdown("received SIGHUP: the terminal was closed"),
+  )
+
+  activeChat.start()
 
   const deepLink = session.buildDeepLink()
   printLines([
@@ -242,26 +270,4 @@ export const runConnect = async (
     "",
   ])
   if (options.openBrowser) await openInBrowser(deepLink, log)
-
-  const activeChat = chat
-  const { shutdown } = createShutdownController({
-    stopMcp: async () => {
-      await activeChat.stop()
-      await mcpHttp.stop()
-    },
-    settleWs: () => Promise.resolve(),
-    getStopWs: () => ws.stop,
-    exit: (code) => process.exit(code),
-    log,
-    stepBudgetMs: 2_000,
-    hardBudgetMs: 5_000,
-  })
-  process.on("SIGINT", () => void shutdown("received SIGINT"))
-  process.on("SIGTERM", () => void shutdown("received SIGTERM"))
-  // Without this the terminal closing would kill the bridge without stopping
-  // the agent, which runs in its own process group.
-  process.on(
-    "SIGHUP",
-    () => void shutdown("received SIGHUP: the terminal was closed"),
-  )
 }
