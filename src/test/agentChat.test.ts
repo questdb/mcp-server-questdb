@@ -1614,40 +1614,55 @@ describe("AgentChat restart", () => {
 })
 
 describe("AcpAgentProcess", () => {
-  it.skipIf(process.platform === "win32")(
-    "ends the processes a custom launcher started when the launcher exits with an error",
-    async () => {
+  const launchScript = (script: (pidFile: string) => string) => {
+    const folder = mkdtempSync(join(tmpdir(), "agent-launcher-"))
+    const pidFile = join(folder, "pids")
+    const agent = new AcpAgentProcess({
+      launch: {
+        id: "custom",
+        label: "Launcher",
+        command: "/bin/sh",
+        args: ["-c", script(pidFile)],
+        env: {},
+      },
+      cwd: folder,
+      handlers: {
+        onSessionUpdate: () => undefined,
+        requestPermission: () =>
+          Promise.resolve({ outcome: { outcome: "cancelled" } }),
+        elicit: () => Promise.resolve({ action: "cancel" }),
+        onElicitationComplete: () => undefined,
+        onExit: () => undefined,
+      },
+      log: () => undefined,
+    })
+    onTestFinished(async () => {
+      await agent.stop()
+      for (const pid of pidsIn(pidFile).filter(isRunning))
+        process.kill(pid, "SIGKILL")
+      rmSync(folder, { recursive: true, force: true })
+    })
+    return { agent, pidFile }
+  }
+
+  // The bridge can write to a launcher that ended before it learns of the exit.
+  it.skipIf(process.platform === "win32").each([
+    ["while the bridge starts it", 0],
+    ["before the bridge first writes to it", 300],
+  ])(
+    "ends the processes a custom launcher started when the launcher exits with an error %s",
+    async (_when, blockedMs) => {
       // Given a launcher that starts a helper, then fails
-      const folder = mkdtempSync(join(tmpdir(), "agent-launcher-"))
-      const pidFile = join(folder, "pids")
-      const agent = new AcpAgentProcess({
-        launch: {
-          id: "custom",
-          label: "Launcher",
-          command: "/bin/sh",
-          args: ["-c", `sleep 300 & echo $! > "${pidFile}"; exit 1`],
-          env: {},
-        },
-        cwd: folder,
-        handlers: {
-          onSessionUpdate: () => undefined,
-          requestPermission: () =>
-            Promise.resolve({ outcome: { outcome: "cancelled" } }),
-          elicit: () => Promise.resolve({ action: "cancel" }),
-          onElicitationComplete: () => undefined,
-          onExit: () => undefined,
-        },
-        log: () => undefined,
-      })
-      onTestFinished(async () => {
-        await agent.stop()
-        for (const pid of pidsIn(pidFile).filter(isRunning))
-          process.kill(pid, "SIGKILL")
-        rmSync(folder, { recursive: true, force: true })
-      })
+      const { agent, pidFile } = launchScript(
+        (path) => `sleep 300 & echo $! > "${path}"; exit 1`,
+      )
 
       // When it stops before answering
       const starting = agent.connection()
+      // Blocks the bridge itself, so that it has neither written nor seen the
+      // exit when the launcher ends.
+      if (blockedMs > 0)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, blockedMs)
 
       // Then the start fails, and the helper ends with it
       await expect(starting).rejects.toThrow("The coding agent stopped.")
@@ -1656,6 +1671,16 @@ describe("AcpAgentProcess", () => {
       await vi.waitFor(() => {
         if (isRunning(helper)) throw new Error("still running")
       })
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "says that the agent stopped when its output ends before it exits",
+    async () => {
+      const { agent } = launchScript(() => "exec 1>&-; cat > /dev/null")
+      await expect(agent.connection()).rejects.toThrow(
+        "The coding agent stopped.",
+      )
     },
   )
 })

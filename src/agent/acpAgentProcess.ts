@@ -82,6 +82,29 @@ export const spawnCommandOf = (
     ? `"${launch.command}"`
     : launch.command
 
+const agentStopped = (): Error => new Error("The coding agent stopped.")
+
+// An agent that ends can break its pipes before Node reports the exit. Without
+// this, the user would read "write EPIPE" or "ACP connection closed" then.
+const agentStreamOf = (stdin: Writable, stdout: Readable): acp.Stream => {
+  const writer = (
+    Writable.toWeb(stdin) as WritableStream<Uint8Array>
+  ).getWriter()
+  return acp.ndJsonStream(
+    new WritableStream<Uint8Array>({
+      write: (chunk) =>
+        writer.write(chunk).catch(() => {
+          throw agentStopped()
+        }),
+    }),
+    (Readable.toWeb(stdout) as ReadableStream<Uint8Array>).pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        flush: (controller) => controller.error(agentStopped()),
+      }),
+    ),
+  )
+}
+
 // The agent runs in its own process group, so stopping it also stops the
 // tools and sub-agents it started.
 const killProcessTree = (child: ChildProcess): void => {
@@ -200,10 +223,6 @@ export class AcpAgentProcess {
       log("DEBUG", `[agent] ${chunk.toString("utf8").trimEnd()}`)
     })
 
-    const stream = acp.ndJsonStream(
-      Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
-      Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
-    )
     const connection = acp
       .client({ name: BRIDGE_PACKAGE })
       .onNotification("session/update", ({ params }) =>
@@ -218,7 +237,7 @@ export class AcpAgentProcess {
       .onNotification("elicitation/complete", ({ params }) =>
         handlers.onElicitationComplete(params.elicitationId, generation),
       )
-      .connect(stream)
+      .connect(agentStreamOf(child.stdin, child.stdout))
 
     this.running = { child, close: () => connection.close() }
 
@@ -237,7 +256,7 @@ export class AcpAgentProcess {
       log("WARN", `agent process exited (code=${code}, signal=${signal})`)
       // An exit stop() caused already signalled the group.
       if (this.generation === generation) killOrphanedGroup(child.pid)
-      forget(new Error("The coding agent stopped."))
+      forget(agentStopped())
     })
 
     let initialized: acp.InitializeResponse
