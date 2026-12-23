@@ -121,11 +121,15 @@ const resolveAgentChoice = (
   agentName: string,
   workspace: string,
 ): AgentChoice | null | string => {
-  if (agentCommand) {
-    return {
-      kind: "custom",
-      launch: customAgentLaunch(agentCommand, agentName, workspace),
+  if (agent !== undefined && agentCommand !== undefined) {
+    return "use either --agent or --agent-command, not both"
+  }
+  if (agentCommand !== undefined) {
+    const launch = customAgentLaunch(agentCommand, agentName, workspace)
+    if (!launch.command.trim()) {
+      return "--agent-command must not be empty"
     }
+    return { kind: "custom", launch }
   }
   if (agent === undefined) return null
   const id = agent === AGENT_PRESETS.antigravity.cli ? "antigravity" : agent
