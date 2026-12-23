@@ -24,9 +24,15 @@ import {
   QUESTDB_MCP_SERVER_NAME,
   startQuestdbMcpHttpServer,
 } from "./questdbMcpHttpServer.js"
-import type { ResolvedConnectOptions } from "./connectOptions.js"
+import {
+  DEFAULT_AGENT_NAME,
+  type ResolvedConnectOptions,
+} from "./connectOptions.js"
 
 export { AgentNotRunnable }
+
+export const agentLabelOf = (label: string): string =>
+  label.trim() || DEFAULT_AGENT_NAME
 
 // The user cancelled connect at a question in the terminal.
 export class ConnectionCancelled extends Error {
@@ -169,12 +175,17 @@ export const runConnect = async (
   port = ws.port
 
   const logFile = logger.getFilePath()
-  const launch =
+  const resolvedLaunch =
     gemini ??
     (await resolveLaunch().catch(async (err: unknown) => {
       await ws.stop()
       throw err
     }))
+  const label = agentLabelOf(resolvedLaunch.label)
+  const launch =
+    label === resolvedLaunch.label
+      ? resolvedLaunch
+      : { ...resolvedLaunch, label }
   await onAgentResolved()
   if (!gemini) await mkdir(options.workspace, { recursive: true })
 
@@ -196,7 +207,7 @@ export const runConnect = async (
   })
 
   const activeChat = new AgentChat({
-    info: { id: launch.id, label: launch.label, cwd: options.workspace },
+    info: { id: launch.id, label, cwd: options.workspace },
     launch,
     questdbMcpServerFor: (route) => ({
       type: "http",
@@ -209,7 +220,6 @@ export const runConnect = async (
     log,
   })
   chat = activeChat
-  const label = launch.label
   session.attachAgentChannel(
     watchConsoleAgentChat(activeChat, (supported) =>
       printLines(
@@ -254,7 +264,7 @@ export const runConnect = async (
   const deepLink = session.buildDeepLink()
   printLines([
     "",
-    `Let ${launch.label} work in the QuestDB Web Console's AI Assistant`,
+    `Let ${label} work in the QuestDB Web Console's AI Assistant`,
     `  Workspace: ${options.workspace}`,
     `  Console:   ${options.consoleUrl}`,
     `  Version:   ${BRIDGE_PACKAGE} v${MCP_BRIDGE_VERSION}`,
@@ -262,7 +272,7 @@ export const runConnect = async (
     "",
     options.openBrowser
       ? "A Web Console tab should open. If it does not, open this link:"
-      : `Open this link to connect ${launch.label} to the Web Console:`,
+      : `Open this link to connect ${label} to the Web Console:`,
     `  ${deepLink}`,
     "",
     "Accept the connection there. This terminal tells you once it works in the AI Assistant.",

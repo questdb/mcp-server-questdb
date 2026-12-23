@@ -197,6 +197,25 @@ describe("winQuote", () => {
       "C:\\QuestDB\\mcp-server-questdb-0.4.0.mjs",
     )
   })
+
+  it("quotes arguments containing cmd.exe batch separators", () => {
+    expect(winQuote("CONSOLE_ORIGIN=http://127.0.0.1:9000")).toBe(
+      '"CONSOLE_ORIGIN=http://127.0.0.1:9000"',
+    )
+    expect(winQuote("a,b;c")).toBe('"a,b;c"')
+  })
+
+  it.each([
+    ["LF", "line1\nline2"],
+    ["CR", "line1\rline2"],
+    ["NUL", "a\0b"],
+    ["literal quote", 'a"b'],
+    ["backslash-quote", 'a\\"b'],
+    ["leading uneven quote", '"a'],
+    ["trailing uneven quote", 'a"'],
+  ])("rejects %s that cmd.exe cannot quote safely", (_label, value) => {
+    expect(() => winQuote(value)).toThrow()
+  })
 })
 
 describe("sameCodexEntry", () => {

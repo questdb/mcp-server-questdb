@@ -13,7 +13,7 @@ import {
 import { defaultAgentWorkspace } from "./bridgeHome.js"
 
 export const DEFAULT_CONSOLE_ORIGIN = "http://127.0.0.1:9000"
-const DEFAULT_AGENT_NAME = "Custom agent"
+export const DEFAULT_AGENT_NAME = "Custom agent"
 
 export type ConnectOptions = {
   // null: --agent was left out, so `connect` asks which agent to run.
@@ -149,7 +149,7 @@ export const parseConnectOptions = (
       options: {
         agent: { type: "string" },
         "agent-command": { type: "string" },
-        "agent-name": { type: "string", default: DEFAULT_AGENT_NAME },
+        "agent-name": { type: "string" },
         workspace: { type: "string" },
         port: { type: "string" },
         "no-open": { type: "boolean", default: false },
@@ -181,13 +181,23 @@ export const parseConnectOptions = (
         : { origin: DEFAULT_CONSOLE_ORIGIN, url: DEFAULT_CONSOLE_ORIGIN }
   if ("error" in consoleUrl) return { kind: "error", error: consoleUrl.error }
 
-  const workspace = values.workspace
-    ? resolve(cwd, values.workspace)
-    : defaultAgentWorkspace()
+  if (values.workspace !== undefined && !values.workspace.trim()) {
+    return { kind: "error", error: "--workspace must not be empty" }
+  }
+  const workspace =
+    values.workspace !== undefined
+      ? resolve(cwd, values.workspace)
+      : defaultAgentWorkspace()
+
+  if (values["agent-name"] !== undefined && !values["agent-name"].trim()) {
+    return { kind: "error", error: "--agent-name must not be empty" }
+  }
+  const agentName = values["agent-name"]?.trim() ?? DEFAULT_AGENT_NAME
+
   const agent = resolveAgentChoice(
     values.agent,
     values["agent-command"],
-    values["agent-name"],
+    agentName,
     workspace,
   )
   if (typeof agent === "string") return { kind: "error", error: agent }

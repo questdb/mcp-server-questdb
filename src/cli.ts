@@ -50,16 +50,22 @@ export const parseCli = (
 
 export type PortChoice = { auto: true } | { pinned: number } | { error: string }
 
-// Validate a port setting. Unset/empty → auto-allocate; a valid 1-65535 integer
-// → pinned; anything else → an error the caller turns into a fatal exit(2).
+// Validate a port setting. Unset (or empty MCP_BRIDGE_PORT) → auto-allocate;
+// a valid 1-65535 integer → pinned; anything else (including an empty --port)
+// → an error the caller turns into a fatal exit(2).
 // `source` names where the value came from, as the user wrote it.
 export const parsePort = (
   raw: string | undefined,
   source: "MCP_BRIDGE_PORT" | "--port" = "MCP_BRIDGE_PORT",
 ): PortChoice => {
-  if (raw === undefined || raw === "") return { auto: true }
+  if (raw === undefined) return { auto: true }
+  if (raw === "" && source === "MCP_BRIDGE_PORT") return { auto: true }
   const setting =
-    source === "--port" ? `--port ${raw}` : `MCP_BRIDGE_PORT=${raw}`
+    source === "--port"
+      ? raw.trim() === ""
+        ? "--port"
+        : `--port ${raw}`
+      : `MCP_BRIDGE_PORT=${raw}`
   if (!/^\d+$/.test(raw)) {
     return { error: `${setting} must be an integer` }
   }

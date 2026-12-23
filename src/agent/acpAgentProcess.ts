@@ -74,18 +74,29 @@ const isWindows = process.platform === "win32"
 
 // Windows .cmd/.bat shims cannot be spawned directly without a shell; with a
 // shell enabled, Node joins the command and args with spaces without quoting
-// them, so quote anything cmd.exe would mangle. Percent signs must be doubled
-// even inside quotes because cmd.exe expands %NAME% before launching the shim.
-// Parentheses are quoted too: legacy cmd shims expand their arguments inside
-// an IF (...) ELSE (...) block, where a bare ")" in a standalone bundle path
-// such as C:\QuestDB(test)\... would terminate the block.
-export const winQuote = (a: string): string =>
-  a === "" || /[\s"&|<>^%()]/.test(a)
-    ? `"${a
-        .replace(/%/g, "%%")
-        .replace(/(\\*)"/g, '$1$1\\"')
-        .replace(/(\\+)$/, "$1$1")}"`
+// them, so quote anything cmd.exe would mangle. cmd.exe terminates commands on
+// CR/LF even inside quotes and treats `"` (not `\"`) as toggling quote mode, so
+// line breaks, NUL bytes, and literal quotes cannot be forwarded safely through
+// a batch shim and are rejected up front. Percent signs are doubled even inside
+// quotes because cmd.exe expands %NAME% before launching the shim. Parentheses
+// and batch parameter separators (,;=!) are quoted too: legacy cmd shims expand
+// their arguments inside an IF (...) ELSE (...) block, where a bare ")" in a
+// standalone bundle path such as C:\QuestDB(test)\... would terminate the block.
+export const winQuote = (a: string): string => {
+  if (/[\r\n]/.test(a) || a.includes("\0")) {
+    throw new Error(
+      "Cannot pass newlines or NUL bytes to a Windows .cmd/.bat launcher",
+    )
+  }
+  if (a.includes('"')) {
+    throw new Error(
+      'Cannot pass double quotes (") to a Windows .cmd/.bat launcher',
+    )
+  }
+  return a === "" || /[\s&|<>^%()!;=,]/.test(a)
+    ? `"${a.replace(/%/g, "%%").replace(/(\\+)$/, "$1$1")}"`
     : a
+}
 
 // Windows batch launchers (.cmd/.bat, any case) require spawning through a
 // shell. Keep platform injectable so the Windows branch stays covered on every
@@ -102,7 +113,7 @@ export const spawnCommandOf = (
   launch: Pick<AgentLaunch, "command" | "shell">,
 ): string => {
   if (!launch.shell) return launch.command
-  const command = /^"[^"]*"$/.test(launch.command)
+  const command = /^"[^"]+"$/.test(launch.command)
     ? launch.command.slice(1, -1)
     : launch.command
   return winQuote(command)

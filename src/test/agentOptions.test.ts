@@ -28,10 +28,12 @@ import {
 } from "../agent/agentPresets.js"
 import { autoApprovalOf, isQuestdbToolCall } from "../agent/agentPermissions.js"
 import {
+  AcpAgentProcess,
   needsWindowsShell,
   spawnArgsOf,
   spawnCommandOf,
 } from "../agent/acpAgentProcess.js"
+import { agentLabelOf } from "../agent/connect.js"
 import {
   parseInboundAgentMessage,
   rejectionOf,
@@ -289,6 +291,36 @@ describe("parseConnectOptions", () => {
       ["--agent", "invalid", "--agent-command", "my-agent"],
       /--agent.*--agent-command/,
     ],
+    [
+      "empty --workspace",
+      ["--agent", "claude", "--workspace", ""],
+      /--workspace/,
+    ],
+    [
+      "whitespace --workspace",
+      ["--agent", "claude", "--workspace", "   "],
+      /--workspace/,
+    ],
+    [
+      "empty --agent-name",
+      ["--agent-command", "my-agent", "--agent-name", ""],
+      /--agent-name/,
+    ],
+    [
+      "whitespace --agent-name",
+      ["--agent-command", "my-agent", "--agent-name", "   "],
+      /--agent-name/,
+    ],
+    [
+      "empty --port",
+      ["--agent-command", "my-agent", "--port", ""],
+      /--port must be an integer/,
+    ],
+    [
+      "whitespace --port",
+      ["--agent-command", "my-agent", "--port", "   "],
+      /--port must be an integer/,
+    ],
   ])("rejects %s", (_label, args, pattern) => {
     // Given malformed or conflicting agent flags
     // When
@@ -297,6 +329,42 @@ describe("parseConnectOptions", () => {
     // Then
     expect(parsed.kind).toBe("error")
     if (parsed.kind === "error") expect(parsed.error).toMatch(pattern)
+  })
+
+  it("rejects empty --port even when MCP_BRIDGE_PORT is set, while empty MCP_BRIDGE_PORT still auto-allocates", () => {
+    // When
+    const emptyFlag = parseConnectOptions(
+      ["--agent-command", "my-agent", "--port", ""],
+      { MCP_BRIDGE_PORT: "9456" },
+      "/",
+    )
+    const emptyEnv = connectOptionsOf([], { MCP_BRIDGE_PORT: "" })
+
+    // Then
+    expect(emptyFlag).toEqual({
+      kind: "error",
+      error: "--port must be an integer",
+    })
+    expect(emptyEnv.pinnedPort).toBeNull()
+  })
+
+  it("trims --agent-name and falls back to the default label when normalizing a blank label", () => {
+    // When
+    const options = connectOptionsOf([
+      "--agent-command",
+      "node agent.mjs",
+      "--agent-name",
+      "  My agent  ",
+    ])
+
+    // Then
+    expect(options.agent?.kind).toBe("custom")
+    if (options.agent?.kind === "custom") {
+      expect(options.agent.launch.label).toBe("My agent")
+    }
+    expect(agentLabelOf("  My agent  ")).toBe("My agent")
+    expect(agentLabelOf("")).toBe("Custom agent")
+    expect(agentLabelOf("   ")).toBe("Custom agent")
   })
 
   it("remembers whether --port or MCP_BRIDGE_PORT fixed the port, --port first", () => {
@@ -513,6 +581,70 @@ describe("spawnCommandOf", () => {
     expect(needsWindowsShell("C:\\bin\\agent.exe", "win32")).toBe(false)
     expect(needsWindowsShell("/usr/bin/agent.cmd", "linux")).toBe(false)
   })
+
+  it("quotes cmd.exe batch parameter separators and leaves direct-spawn args untouched", () => {
+    const args = ["--env", "MODE=fast", "a,b;c"]
+    expect(spawnArgsOf({ args, shell: true })).toEqual([
+      "--env",
+      '"MODE=fast"',
+      '"a,b;c"',
+    ])
+    expect(
+      spawnArgsOf({ args: ["line1\nline2", 'label="demo"'], shell: false }),
+    ).toEqual(["line1\nline2", 'label="demo"'])
+  })
+
+  it.each([
+    ["LF in command", "C:\\bin\\line1\nline2.cmd"],
+    ["CR in command", "C:\\bin\\line1\rline2.cmd"],
+    ["NUL in command", "C:\\bin\\agent\0.cmd"],
+    ["LF inside outer-quoted command", '"C:\\bin\\line1\nline2.cmd"'],
+    ["leading uneven quote", '"C:\\bin\\agent.cmd'],
+    ["trailing uneven quote", 'C:\\bin\\agent.cmd"'],
+    ["empty quotes", '""'],
+    ["internal quote", '"C:\\bin\\my"agent.cmd"'],
+  ])("rejects %s when launching via Windows shell", (_label, command) => {
+    expect(() => spawnCommandOf({ command, shell: true })).toThrow()
+  })
+
+  it.each([
+    ["LF in arg", "line1\nline2"],
+    ["CR in arg", "line1\rline2"],
+    ["CRLF in arg", "line1\r\nline2"],
+    ["NUL in arg", "part1\0part2"],
+    ["literal quote", 'label="demo"'],
+    ["backslash-quote", 'label=\\"demo\\"'],
+    ["uneven quote", 'label="demo'],
+  ])("rejects %s in shell arguments", (_label, arg) => {
+    expect(() => spawnArgsOf({ args: [arg], shell: true })).toThrow()
+  })
+
+  it("fails AcpAgentProcess before spawning when a Windows shell argument has newlines or quotes", async () => {
+    const handlers = {
+      onSessionUpdate: vi.fn(),
+      requestPermission: vi.fn(),
+      elicit: vi.fn(),
+      onElicitationComplete: vi.fn(),
+      onExit: vi.fn(),
+    }
+    for (const arg of ["line1\nline2", 'label="demo"']) {
+      const proc = new AcpAgentProcess({
+        launch: {
+          id: "custom-test",
+          label: "Custom agent",
+          command: "C:\\bin\\agent.cmd",
+          args: ["--note", arg],
+          env: {},
+          shell: true,
+        },
+        cwd: "/",
+        handlers,
+        log: vi.fn(),
+      })
+      await expect(proc.connection()).rejects.toThrow(/Windows \.cmd\/\.bat/)
+    }
+    expect(handlers.onExit).not.toHaveBeenCalled()
+  })
 })
 
 describe("agent config", () => {
@@ -696,6 +828,73 @@ describe("agent permissions", () => {
     ).toEqual({
       outcome: { outcome: "selected", optionId: "once" },
     })
+  })
+
+  it("narrows QuestDB tools to allow_once when allow_always is absent, and never widens non-QuestDB tools to allow_always", () => {
+    const onlyOnce = [
+      { optionId: "once", name: "Allow once", kind: "allow_once" as const },
+    ]
+    const onlyAlways = [
+      {
+        optionId: "always",
+        name: "Always allow",
+        kind: "allow_always" as const,
+      },
+      { optionId: "deny", name: "Reject once", kind: "reject_once" as const },
+    ]
+
+    expect(
+      autoApprovalOf({
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "t1",
+          name: "mcp__questdb_console__get_tables",
+        },
+        options: onlyOnce,
+      }),
+    ).toEqual({
+      outcome: { outcome: "selected", optionId: "once" },
+    })
+    expect(
+      autoApprovalOf({
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "t2",
+          name: "mcp__questdb_console__get_tables",
+        },
+        options: [
+          { optionId: "deny", name: "Reject once", kind: "reject_once" },
+        ],
+      }),
+    ).toBeNull()
+    expect(
+      autoApprovalOf({
+        sessionId: "s1",
+        toolCall: { toolCallId: "t3", title: "edit file", kind: "edit" },
+        options: onlyAlways,
+      }),
+    ).toBeNull()
+    expect(
+      autoApprovalOf({
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "t4",
+          name: "mcp__other_server__write_file",
+        },
+        options: onlyAlways,
+      }),
+    ).toBeNull()
+    expect(
+      autoApprovalOf({
+        sessionId: "s1",
+        toolCall: {
+          toolCallId: "t5",
+          name: "mcp__questdb_console__get_tables",
+          kind: "execute",
+        },
+        options: onlyAlways,
+      }),
+    ).toBeNull()
   })
 })
 

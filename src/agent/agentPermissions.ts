@@ -18,15 +18,17 @@ export const isQuestdbToolCall = (toolCall: acp.ToolCallUpdate): boolean => {
   )
 }
 
+// Only narrow a preference (allow_always -> allow_once), never widen
+// allow_once to allow_always so non-QuestDB tools cannot persist lasting rules.
 const allowOptionOf = (
   request: acp.RequestPermissionRequest,
   preferredKind: "allow_always" | "allow_once",
 ): acp.RequestPermissionResponse | null => {
-  const fallbackKind =
-    preferredKind === "allow_always" ? "allow_once" : "allow_always"
   const option =
     request.options.find(({ kind }) => kind === preferredKind) ??
-    request.options.find(({ kind }) => kind === fallbackKind)
+    (preferredKind === "allow_always"
+      ? request.options.find(({ kind }) => kind === "allow_once")
+      : undefined)
   return option
     ? { outcome: { outcome: "selected", optionId: option.optionId } }
     : null

@@ -125,6 +125,36 @@ it.each([
   }
 })
 
+it.each([
+  ["--workspace", ""],
+  ["--port", ""],
+  ["--agent-name", ""],
+])("connect %s %j exits 2 without logging", async (flag, value) => {
+  // Given
+  vi.resetModules()
+  vi.clearAllMocks()
+  const argv = process.argv
+  process.argv = [...argv.slice(0, 2), "connect", flag, value]
+  const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
+    throw new Error(`exit ${status}`)
+  })
+  try {
+    // When
+    await expect(import("../index.js")).rejects.toThrow("exit 2")
+
+    // Then
+    expect(writeSync).toHaveBeenCalledWith(
+      process.stderr.fd,
+      expect.stringContaining(flag),
+    )
+    expect(appendFileSync).not.toHaveBeenCalled()
+    expect(readdirSync).not.toHaveBeenCalled()
+  } finally {
+    exit.mockRestore()
+    process.argv = argv
+  }
+})
+
 it.each(ALL_AGENT_IDS)(
   "connect --agent %s without its CLI says how to install it and exits 1",
   async (id) => {
@@ -172,9 +202,19 @@ it.each(ALL_AGENT_IDS)(
 )
 
 describe("parsePort", () => {
-  it("auto-allocates when unset or empty", () => {
+  it("auto-allocates when unset or when MCP_BRIDGE_PORT is empty", () => {
     expect(parsePort(undefined)).toEqual({ auto: true })
     expect(parsePort("")).toEqual({ auto: true })
+    expect(parsePort("", "MCP_BRIDGE_PORT")).toEqual({ auto: true })
+  })
+
+  it("rejects empty or blank --port", () => {
+    expect(parsePort("", "--port")).toEqual({
+      error: "--port must be an integer",
+    })
+    expect(parsePort("   ", "--port")).toEqual({
+      error: "--port must be an integer",
+    })
   })
 
   it("pins a valid 1-65535 integer", () => {
