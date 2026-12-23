@@ -2603,7 +2603,7 @@ describe("AgentChat with a process per conversation", () => {
     await waitFor(first.outbox, turnEnd("c1"))
     await first.chat.stop()
 
-    const pidFolder = mkdtempSync(join(tmpdir(), "agent-d5-pids-"))
+    const pidFolder = mkdtempSync(join(tmpdir(), "agent-chat-pids-"))
     folders.push(pidFolder)
     const pidFile = join(pidFolder, "pids")
     const offered: string[] = []
