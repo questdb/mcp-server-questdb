@@ -11,7 +11,11 @@ import {
 import { homedir } from "node:os"
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path"
 import type { Log } from "../types.js"
-import { spawnCommandOf } from "./acpAgentProcess.js"
+import {
+  needsWindowsShell,
+  spawnArgsOf,
+  spawnCommandOf,
+} from "./acpAgentProcess.js"
 import {
   agentInstallOf,
   ensureAgentInstalled,
@@ -31,7 +35,7 @@ export type AgentLaunch = {
   // Runs a separate agent process for each conversation, for agents that
   // share the MCP servers of all their sessions.
   processPerConversation?: boolean
-  // Runs the command through the shell, for Windows .cmd launchers.
+  // Runs the command through the shell, for Windows .cmd/.bat launchers.
   shell?: boolean
 }
 
@@ -241,10 +245,10 @@ const CHECK_TIMEOUT_MS = 15_000
 // agent's own start reports a real problem.
 const runCliCheck = (command: string, check: CliCheck, log: Log) =>
   new Promise<void>((resolve, reject) => {
-    const shell = isWindows && command.endsWith(".cmd")
+    const shell = needsWindowsShell(command)
     execFile(
       spawnCommandOf({ command, shell }),
-      check.args,
+      spawnArgsOf({ args: check.args, shell }),
       { timeout: CHECK_TIMEOUT_MS, shell, windowsHide: true },
       (err, stdout, stderr) => {
         if (err) {
@@ -306,7 +310,7 @@ export const resolveAgentLaunch = async (
       // A custom executable may share MCP registrations across sessions.
       // Never let a later conversation replace an earlier one's tool route.
       processPerConversation: true,
-      ...(isWindows && /\.(cmd|bat)$/i.test(found) && { shell: true }),
+      ...(needsWindowsShell(found) && { shell: true }),
     }
   }
   const preset: AgentPreset = AGENT_PRESETS[choice.id]
@@ -348,6 +352,6 @@ export const resolveAgentLaunch = async (
     env,
     ...(authMethodId && { authMethodId }),
     ...(preset.processPerConversation && { processPerConversation: true }),
-    ...(isWindows && /\.(cmd|bat)$/i.test(command) && { shell: true }),
+    ...(needsWindowsShell(command) && { shell: true }),
   }
 }

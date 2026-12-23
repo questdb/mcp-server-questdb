@@ -1,6 +1,14 @@
 import { execFile } from "node:child_process"
 import { delimiter, resolve } from "node:path"
+import {
+  needsWindowsShell,
+  spawnArgsOf,
+  spawnCommandOf,
+  winQuote,
+} from "../agent/acpAgentProcess.js"
 import { findAgentCli } from "../agent/agentPresets.js"
+
+export { winQuote }
 
 // Codex owns ~/.codex/config.toml — its schema, its formatting, its TOML
 // quirks. Instead of parsing and rewriting that file ourselves, we delegate to
@@ -11,18 +19,6 @@ import { findAgentCli } from "../agent/agentPresets.js"
 // of a corrupt write.
 
 const WINDOWS = process.platform === "win32"
-
-// codex installs as a .cmd shim on Windows, which Node refuses to execFile
-// without a shell; with a shell enabled, execFile does NOT quote args, so
-// quote anything the shell would mangle. Percent signs must be doubled even
-// inside quotes because cmd.exe expands %NAME% before launching the shim.
-// Parentheses are quoted too: legacy cmd shims expand their arguments inside
-// an IF (...) ELSE (...) block, where a bare ")" in a standalone bundle path
-// such as C:\QuestDB(test)\... would terminate the block.
-export const winQuote = (a: string): string =>
-  /[\s"&|<>^%()]/.test(a)
-    ? `"${a.replace(/%/g, "%%").replace(/"/g, '\\"')}"`
-    : a
 
 export type ExecResult = { code: number; stdout: string; stderr: string }
 // Injectable for tests; production always spawns the real `codex` binary with
@@ -76,10 +72,10 @@ export const execCodex: ExecFn = (args) =>
       reject(process.env.CODEX_PATH ? codexPathError() : codexNotFoundError())
       return
     }
-    const shell = WINDOWS && /\.(cmd|bat)$/i.test(cli)
+    const shell = needsWindowsShell(cli)
     execFile(
-      shell ? winQuote(cli) : cli,
-      shell ? args.map(winQuote) : args,
+      spawnCommandOf({ command: cli, shell }),
+      spawnArgsOf({ args, shell }),
       { shell, timeout: 30_000, windowsHide: true },
       (err, stdout, stderr) => {
         const e = err as (Error & { code?: number | string }) | null

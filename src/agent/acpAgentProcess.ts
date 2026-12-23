@@ -72,15 +72,45 @@ const withTimeout = async <T>(
 
 const isWindows = process.platform === "win32"
 
+// Windows .cmd/.bat shims cannot be spawned directly without a shell; with a
+// shell enabled, Node joins the command and args with spaces without quoting
+// them, so quote anything cmd.exe would mangle. Percent signs must be doubled
+// even inside quotes because cmd.exe expands %NAME% before launching the shim.
+// Parentheses are quoted too: legacy cmd shims expand their arguments inside
+// an IF (...) ELSE (...) block, where a bare ")" in a standalone bundle path
+// such as C:\QuestDB(test)\... would terminate the block.
+export const winQuote = (a: string): string =>
+  a === "" || /[\s"&|<>^%()]/.test(a)
+    ? `"${a
+        .replace(/%/g, "%%")
+        .replace(/(\\*)"/g, '$1$1\\"')
+        .replace(/(\\+)$/, "$1$1")}"`
+    : a
+
+// Windows batch launchers (.cmd/.bat, any case) require spawning through a
+// shell. Keep platform injectable so the Windows branch stays covered on every
+// CI host.
+export const needsWindowsShell = (
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean => platform === "win32" && /\.(cmd|bat)$/i.test(command)
+
 // The command to spawn. Through a shell, Node joins the command and its
-// arguments with spaces and cmd.exe splits them again, so a path with a space,
-// like C:\Users\John Doe\...\cursor-agent.cmd, is quoted to stay whole.
+// arguments with spaces and cmd.exe splits them again, so paths with spaces,
+// `%` references, or metacharacters are quoted and escaped to stay whole.
 export const spawnCommandOf = (
   launch: Pick<AgentLaunch, "command" | "shell">,
-): string =>
-  launch.shell && !/^".*"$/.test(launch.command)
-    ? `"${launch.command}"`
+): string => {
+  if (!launch.shell) return launch.command
+  const command = /^"[^"]*"$/.test(launch.command)
+    ? launch.command.slice(1, -1)
     : launch.command
+  return winQuote(command)
+}
+
+export const spawnArgsOf = (
+  launch: Pick<AgentLaunch, "args" | "shell">,
+): string[] => (launch.shell ? launch.args.map(winQuote) : launch.args)
 
 const agentStopped = (): Error => new Error("The coding agent stopped.")
 
@@ -211,7 +241,7 @@ export class AcpAgentProcess {
     log("INFO", `starting agent: ${launch.label}`)
     log("DEBUG", `agent command: ${launch.command} ${launch.args.join(" ")}`)
 
-    const child = spawn(spawnCommandOf(launch), launch.args, {
+    const child = spawn(spawnCommandOf(launch), spawnArgsOf(launch), {
       cwd,
       env: { ...process.env, ...launch.env },
       stdio: ["pipe", "pipe", "pipe"],
