@@ -1,0 +1,2300 @@
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { mkdtemp } from "node:fs/promises"
+import { createServer, type Server } from "node:http"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+import * as acp from "@agentclientprotocol/sdk"
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
+import type {
+  AgentOutboundMessage,
+  AgentQuestionMessage,
+  AgentStatusMessage,
+  AgentTurnEndMessage,
+} from "../agentProtocol.js"
+import { AcpAgentProcess } from "../agent/acpAgentProcess.js"
+import { AgentChat, DETACHED_GRACE_MS } from "../agent/agentChat.js"
+import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
+import {
+  customAgentLaunch,
+  resolveAgentLaunch,
+  type AgentLaunch,
+} from "../agent/agentPresets.js"
+import type { AnyMessage, Log } from "../types.js"
+import { BridgeSession } from "../bridgeSession.js"
+import { startQuestdbMcpHttpServer } from "../agent/questdbMcpHttpServer.js"
+import { MAX_CONVERSATION_PROCESSES } from "../agent/agentProcesses.js"
+import { AgentSessionStore } from "../agent/agentSessionStore.js"
+import { parseInboundAgentMessage } from "../agent/inboundMessages.js"
+
+const FAKE_AGENT = fileURLToPath(
+  new URL("./fixtures/fakeAgent.mjs", import.meta.url),
+)
+
+type Harness = {
+  chat: AgentChat
+  outbox: AgentOutboundMessage[]
+  store: AgentSessionStore
+  storePath: string
+}
+
+const chats: AgentChat[] = []
+const folders: string[] = []
+
+afterEach(async () => {
+  await Promise.all(chats.splice(0).map((chat) => chat.stop()))
+  for (const folder of folders.splice(0))
+    rmSync(folder, { recursive: true, force: true })
+})
+
+type ChatOptions = {
+  log?: Log
+  storePath?: string
+  launch?: Partial<AgentLaunch>
+  mcpUrl?: string | ((route: string) => string)
+  onMcpServerOffered?: (chat: AgentChat, route: string) => void
+  // Whether the console's socket takes a frame right now.
+  writable?: () => boolean
+}
+
+const startChat = async ({
+  log = () => undefined,
+  storePath,
+  launch,
+  mcpUrl = "http://127.0.0.1:1/mcp",
+  onMcpServerOffered,
+  writable = () => true,
+}: ChatOptions = {}): Promise<Harness> => {
+  const folder = await mkdtemp(join(tmpdir(), "agent-chat-test-"))
+  folders.push(folder)
+  const path = storePath ?? join(folder, "sessions.json")
+  const agent = {
+    id: "fake",
+    label: "Fake Agent",
+    command: process.execPath,
+    args: [FAKE_AGENT],
+    env: {},
+    ...launch,
+  }
+  const store = new AgentSessionStore(path, agent, "/tmp", log)
+  const outbox: AgentOutboundMessage[] = []
+  const chat = new AgentChat({
+    info: { id: "fake", label: "Fake Agent", cwd: folder },
+    launch: agent,
+    questdbMcpServerFor: (route) => {
+      onMcpServerOffered?.(chat, route)
+      return {
+        type: "http",
+        name: "questdb_console",
+        url: typeof mcpUrl === "string" ? `${mcpUrl}/${route}` : mcpUrl(route),
+        headers: [{ name: "Authorization", value: "Bearer test" }],
+      }
+    },
+    store,
+    send: (msg) => {
+      if (!writable()) return false
+      outbox.push(msg)
+      return true
+    },
+    log,
+  })
+  chats.push(chat)
+  chat.onBrowserAttached(false)
+  chat.start()
+  return { chat, outbox, store, storePath: path }
+}
+
+const createBridge = () => {
+  const session = new BridgeSession({
+    token: "test",
+    getPort: () => 1,
+    getDeadlineMs: () => 300_000,
+  })
+  const sent: AnyMessage[] = []
+  const attach = (lastSessionId?: string) => {
+    const conn = {
+      send: (message: AnyMessage) => {
+        sent.push(message)
+        return true
+      },
+      close: () => undefined,
+      terminate: () => undefined,
+    }
+    session.attachBrowser(conn, lastSessionId)
+    return () => session.handleSocketClose(conn)
+  }
+  const hello = () => {
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "hello",
+      token: "test",
+      userAgent: "test",
+      expectedBridgeVersion: MCP_BRIDGE_VERSION,
+      consoleOrigin: "http://127.0.0.1:9000",
+      tools: [],
+      permissions: { grantSchemaAccess: true, read: true, write: false },
+    })
+    const pairing = session.getPairingSnapshot()
+    if (!pairing.paired) throw new Error("expected paired")
+    return pairing.sessionId
+  }
+  return { session, sent, attach, hello }
+}
+
+const setEffort = (chat: AgentChat, effort: string | null = null) =>
+  chat.handleBrowserMessage({
+    v: MCP_BRIDGE_VERSION,
+    type: "agent_settings",
+    model: null,
+    effort,
+  })
+
+const prompt = (chat: AgentChat, conversationId: string, text: string) =>
+  chat.handleBrowserMessage({
+    v: MCP_BRIDGE_VERSION,
+    type: "agent_prompt",
+    conversationId,
+    turnId: `${conversationId}-${text}`,
+    prompt: [{ type: "text", text }],
+  })
+
+const waitFor = <T extends AgentOutboundMessage>(
+  outbox: AgentOutboundMessage[],
+  predicate: (msg: AgentOutboundMessage) => msg is T,
+): Promise<T> =>
+  vi.waitFor(
+    () => {
+      const found = outbox.find(predicate)
+      if (!found) throw new Error("not yet")
+      return found
+    },
+    { timeout: 10_000, interval: 20 },
+  )
+
+const turnEnd =
+  (conversationId: string) =>
+  (msg: AgentOutboundMessage): msg is AgentTurnEndMessage =>
+    msg.type === "agent_turn_end" && msg.conversationId === conversationId
+
+const noticesOf = (outbox: AgentOutboundMessage[], conversationId: string) =>
+  outbox.flatMap((msg) =>
+    msg.type === "agent_update" &&
+    msg.conversationId === conversationId &&
+    msg.update.kind === "notice"
+      ? [msg.update]
+      : [],
+  )
+
+const replyText = (outbox: AgentOutboundMessage[], conversationId: string) =>
+  outbox
+    .flatMap((msg) =>
+      msg.type === "agent_update" &&
+      msg.conversationId === conversationId &&
+      msg.update.kind === "message_chunk"
+        ? [msg.update.text]
+        : [],
+    )
+    .join("")
+
+describe("AgentChat", () => {
+  it("reports the agent ready with its models and effort levels before the first message", async () => {
+    // When
+    const { outbox } = await startChat()
+
+    // Then
+    const ready = await vi.waitFor(
+      () => {
+        const status = outbox.find(
+          (msg) => msg.type === "agent_status" && msg.state === "ready",
+        )
+        if (!status || status.type !== "agent_status")
+          throw new Error("not ready")
+        return status
+      },
+      { timeout: 10_000 },
+    )
+    expect(ready.config?.model?.choices.map((choice) => choice.value)).toEqual([
+      "fast",
+      "deep",
+    ])
+    expect(ready.config?.effort?.current).toBe("high")
+  })
+
+  it("answers a prompt in its conversation and applies the chosen effort first", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_settings",
+      model: "deep",
+      effort: "low",
+    })
+
+    // When
+    prompt(chat, "c1", "hello")
+
+    // Then
+    const end = await waitFor(outbox, turnEnd("c1"))
+    expect(end.result).toEqual({
+      outcome: "completed",
+      stopReason: "end_turn",
+      usage: { inputTokens: 3, outputTokens: 5 },
+      // The fixture keeps Fast even after a request for Deep.
+      modelName: "Fast",
+    })
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+    const lastStatus = outbox
+      .filter((msg) => msg.type === "agent_status")
+      .at(-1)
+    expect(
+      lastStatus?.type === "agent_status" && lastStatus.config?.effort?.current,
+    ).toBe("low")
+  })
+
+  it("publishes model and effort changes for the displayed session before the next prompt", async () => {
+    // Given an earlier conversation with its own model and effort
+    const { chat, outbox } = await startChat()
+    prompt(chat, "earlier", "hello")
+    await waitFor(outbox, turnEnd("earlier"))
+
+    // When the agent updates both sessions during the current reply
+    prompt(chat, "current", "refresh options")
+    const end = await waitFor(outbox, turnEnd("current"))
+
+    // Then the picker already has the new choices and the current selection
+    expect(end.result).toMatchObject({
+      outcome: "completed",
+      modelName: "Deep",
+    })
+    const config = outbox.filter(isReady).at(-1)?.config
+    expect(config?.model?.current).toBe("deep")
+    expect(config?.model?.choices.map(({ value }) => value)).toEqual([
+      "fast",
+      "deep",
+      "pro",
+    ])
+    expect(config?.effort?.current).toBe("low")
+    expect(config?.effort?.choices.map(({ value }) => value)).toEqual([
+      "low",
+      "high",
+      "max",
+    ])
+
+    // The background session's choices are kept until it is used again
+    outbox.length = 0
+    prompt(chat, "earlier", "again")
+    await waitFor(outbox, turnEnd("earlier"))
+    const earlier = outbox.filter(isReady).at(-1)?.config
+    expect(earlier?.model?.current).toBe("fast")
+    expect(earlier?.model?.choices).toEqual(config?.model?.choices)
+  })
+
+  it.each([
+    [["Recommended", "Models"], "Auto (Recommended)", "Auto (Models)"],
+    [["Models", " models "], "Auto (auto)", "Auto (agent-auto)"],
+    [null, "Auto (auto)", "Auto (agent-auto)"],
+  ] as const)(
+    "distinguishes replies from two Auto models with groups %j",
+    async (groups, first, second) => {
+      // Given an ACP agent that switches between two models named Auto
+      const choices = ["auto", "agent-auto"].map((value) => ({
+        value,
+        name: "Auto",
+      }))
+      const configOptions = (
+        currentValue: string,
+      ): acp.SessionConfigOption[] => [
+        {
+          id: "model",
+          name: "Model",
+          type: "select",
+          currentValue,
+          options: groups
+            ? choices.map((choice, i) => ({
+                group: choice.value,
+                name: groups[i],
+                options: [choice],
+              }))
+            : choices,
+        },
+      ]
+      const app = acp
+        .agent()
+        .onRequest("session/new", () => ({
+          sessionId: "s",
+          configOptions: configOptions("auto"),
+        }))
+        .onRequest("session/set_config_option", ({ params }) => ({
+          configOptions: configOptions(String(params.value)),
+        }))
+        .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
+      const client = acp.client().connect(app)
+      const connection = vi
+        .spyOn(AcpAgentProcess.prototype, "connection")
+        .mockResolvedValue({
+          generation: 1,
+          agent: client.agent,
+          capabilities: {},
+        })
+      onTestFinished(() => {
+        connection.mockRestore()
+        client.close()
+      })
+      const { chat, outbox } = await startChat()
+
+      // When the user switches to the other model and back
+      for (const [model, modelName] of [
+        ["agent-auto", second],
+        ["auto", first],
+      ]) {
+        outbox.length = 0
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_settings",
+          model,
+          effort: null,
+        })
+        prompt(chat, "c1", model)
+
+        // Then each completed reply carries the same caption as the picker
+        const end = await waitFor(outbox, turnEnd("c1"))
+        expect(end.result).toEqual({
+          outcome: "completed",
+          modelName,
+          stopReason: "end_turn",
+          usage: null,
+        })
+      }
+    },
+  )
+
+  it("approves the agent's own tools one call at a time, without asking the console", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+
+    // When
+    prompt(chat, "c1", "please approve")
+
+    // Then
+    await waitFor(outbox, turnEnd("c1"))
+    expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
+    expect(replyText(outbox, "c1")).toBe("permission:once")
+  })
+
+  it("asks the user to open the page the agent links to, and tells the agent they did", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+
+    // When
+    prompt(chat, "c1", "link")
+    const request = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_question_answer",
+      requestId: request.requestId,
+      answers: {},
+    })
+
+    // Then
+    await waitFor(outbox, turnEnd("c1"))
+    expect(request).toMatchObject({
+      conversationId: "c1",
+      message: "Sign in to Example Analytics so I can read your dashboards.",
+      url: "https://auth.example.com/authorize?client=questdb",
+      fields: [],
+    })
+    expect(replyText(outbox, "c1")).toBe("link:accept")
+  })
+
+  it("tells the console the agent's commands, and that it reads images", async () => {
+    // Given
+    const { outbox } = await startChat()
+
+    // When
+    const status = await waitFor(
+      outbox,
+      (msg): msg is AgentStatusMessage =>
+        msg.type === "agent_status" && (msg.commands?.length ?? 0) > 0,
+    )
+
+    // Then
+    expect(status.commands).toContainEqual({
+      name: "review",
+      description: "Review the current changes",
+      hint: "[focus]",
+    })
+    expect(status.commands).toContainEqual({
+      name: "compact",
+      description: "Summarize the conversation",
+      hint: null,
+    })
+    expect(status.acceptsImages).toBe(true)
+  })
+
+  it("sends the images the user attached to an agent that reads them", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+
+    // When
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_prompt",
+      conversationId: "c1",
+      turnId: "t1",
+      prompt: [
+        { type: "text", text: "What is this?" },
+        { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+      ],
+    })
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then
+    expect(replyText(outbox, "c1")).toBe("I see 1 image (image/png).")
+  })
+
+  it("shows the agent's question in the console and gives the agent the answers in the types it asked for", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+
+    // When
+    prompt(chat, "c1", "question")
+    const question = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_question_answer",
+      requestId: question.requestId,
+      answers: {
+        database: "questdb",
+        features: ["sql", "ilp"],
+        sure: "true",
+        replicas: "3",
+      },
+    })
+
+    // Then
+    await waitFor(outbox, turnEnd("c1"))
+    expect(question).toMatchObject({
+      conversationId: "c1",
+      message: "Which database should we use?",
+    })
+    expect(question.fields).toEqual([
+      {
+        id: "database",
+        kind: "choice",
+        title: "Database",
+        prompt: null,
+        options: [
+          { value: "questdb", label: "QuestDB", description: "Time series" },
+          { value: "postgres", label: "Postgres", description: null },
+        ],
+        multiple: false,
+        required: true,
+        otherFieldId: null,
+      },
+      {
+        id: "database_custom",
+        kind: "text",
+        title: "Other",
+        prompt: null,
+        required: false,
+      },
+      {
+        id: "features",
+        kind: "choice",
+        title: "Features",
+        prompt: null,
+        options: [
+          { value: "sql", label: "SQL", description: null },
+          { value: "ilp", label: "ILP", description: null },
+        ],
+        multiple: true,
+        required: false,
+        otherFieldId: null,
+      },
+      {
+        id: "sure",
+        kind: "choice",
+        title: "Are you sure?",
+        prompt: null,
+        options: [
+          { value: "true", label: "Yes", description: null },
+          { value: "false", label: "No", description: null },
+        ],
+        multiple: false,
+        required: false,
+        otherFieldId: null,
+      },
+      {
+        id: "replicas",
+        kind: "text",
+        numericType: "integer",
+        title: "Replicas",
+        prompt: null,
+        required: false,
+      },
+    ])
+    expect(JSON.parse(replyText(outbox, "c1").replace("answer:", ""))).toEqual({
+      action: "accept",
+      content: {
+        database: "questdb",
+        features: ["sql", "ilp"],
+        sure: true,
+        replicas: 3,
+      },
+    })
+  })
+
+  it.each([",", ", "])(
+    "returns the exact separator %j and literal text to the agent",
+    async (separator) => {
+      // Given an ACP form whose two choices differ only by a space
+      const separators = [
+        { const: ",", title: "Comma" },
+        { const: ", ", title: "Comma plus space" },
+      ]
+      let result: acp.CreateElicitationResponse | undefined
+      const app = acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+        }))
+        .onRequest("session/new", () => ({ sessionId: "s" }))
+        .onRequest("session/prompt", async ({ client, params }) => {
+          result = await client.request("elicitation/create", {
+            sessionId: params.sessionId,
+            mode: "form",
+            message: "Format",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                separator: { type: "string", oneOf: separators },
+                alternatives: { type: "array", items: { anyOf: separators } },
+                prefix: { type: "string" },
+                suffix: { type: "string" },
+                quote: { type: "boolean" },
+                scale: { type: "number" },
+              },
+              required: ["separator"],
+            },
+          })
+          return { stopReason: "end_turn" }
+        })
+      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+      transport.mockImplementation(function (this: acp.ClientApp) {
+        // Use the real client with the in-memory form in place of stdio.
+        transport.mockRestore()
+        return this.connect(app)
+      })
+      onTestFinished(() => transport.mockRestore())
+      const { chat, outbox } = await startChat()
+      setEffort(chat)
+      prompt(chat, "c1", "Format")
+      const { requestId } = await waitFor(
+        outbox,
+        (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+      )
+
+      // When the user selects the separator and leaves the suffix blank
+      const answer = parseInboundAgentMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_question_answer",
+        requestId,
+        answers: {
+          separator,
+          alternatives: [", ", ","],
+          prefix: "  Item:\n  Details: ",
+          suffix: " \t",
+          quote: " false ",
+          scale: " 1.5 ",
+        },
+      })
+      if (!answer) throw new Error("the answer was rejected")
+      chat.handleBrowserMessage(answer)
+
+      // Then whitespace matters for strings, not for blanks or typed values
+      await waitFor(outbox, turnEnd("c1"))
+      expect(result).toEqual({
+        action: "accept",
+        content: {
+          separator,
+          alternatives: [", ", ","],
+          prefix: "  Item:\n  Details: ",
+          quote: false,
+          scale: 1.5,
+        },
+      })
+    },
+  )
+
+  it("keeps the question open instead of sending a missing or rounded answer", async () => {
+    // Given a required choice and an optional integer
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+    prompt(chat, "c1", "question")
+    const { requestId } = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+    const answer = (answers: Record<string, string>) =>
+      chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_question_answer",
+        requestId,
+        answers,
+      })
+
+    // When the console sends incomplete or invalid answers, then corrects them
+    answer({ replicas: "3" })
+    answer({ database_custom: "SQLite" })
+    for (const replicas of ["three", "1.5", "9007199254740993"]) {
+      answer({ database: "questdb", replicas })
+    }
+    answer({ database: "questdb", replicas: "9007199254740991" })
+
+    // Then each invalid submission reopens the same question and only the last reaches the agent
+    await waitFor(outbox, turnEnd("c1"))
+    expect(
+      outbox.filter(
+        (msg) => msg.type === "agent_question" && msg.requestId === requestId,
+      ),
+    ).toHaveLength(6)
+    expect(JSON.parse(replyText(outbox, "c1").replace("answer:", ""))).toEqual({
+      action: "accept",
+      content: { database: "questdb", replicas: Number.MAX_SAFE_INTEGER },
+    })
+  })
+
+  it("tells the agent the user skipped its question, and closes a question when the turn is stopped", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+    prompt(chat, "c1", "question")
+    const skipped = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+
+    // When
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_question_answer",
+      requestId: skipped.requestId,
+      answers: null,
+    })
+    await waitFor(outbox, turnEnd("c1"))
+    prompt(chat, "c2", "question")
+    const stopped = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage =>
+        msg.type === "agent_question" && msg.conversationId === "c2",
+    )
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel",
+      conversationId: "c2",
+    })
+
+    // Then
+    expect(replyText(outbox, "c1")).toBe('answer:{"action":"decline"}')
+    await waitFor(outbox, turnEnd("c2"))
+    expect(
+      outbox.some(
+        (msg) =>
+          msg.type === "agent_question_closed" &&
+          msg.requestId === stopped.requestId,
+      ),
+    ).toBe(true)
+  })
+
+  it.each([
+    ["question", 'answer:{"action":"cancel"}'],
+    ["link", "link:cancel"],
+    ["please approve", "permission:cancelled"],
+  ])(
+    "cancels a %s request arriving after Stop without waiting for an answer",
+    async (request, reply) => {
+      // Given a Stop queued immediately after the prompt goes to the agent
+      let stop = true
+      const { chat, outbox } = await startChat({
+        log: (_, message) => {
+          if (message !== "sending prompt to agent" || !stop) return
+          stop = false
+          queueMicrotask(() =>
+            chat.handleBrowserMessage({
+              v: MCP_BRIDGE_VERSION,
+              type: "agent_cancel",
+              conversationId: "c1",
+            }),
+          )
+        },
+      })
+
+      // When the agent asks anyway
+      prompt(chat, "c1", request)
+      const first = await waitFor(
+        outbox,
+        (msg): msg is AgentQuestionMessage | AgentTurnEndMessage =>
+          msg.type === "agent_question" || msg.type === "agent_turn_end",
+      )
+
+      // Then no question blocks the turn and the next message gets an answer
+      expect(first.type).toBe("agent_turn_end")
+      expect(replyText(outbox, "c1")).toBe(reply)
+      prompt(chat, "c1", "hello")
+      await waitFor(
+        outbox,
+        (msg): msg is AgentTurnEndMessage =>
+          msg.type === "agent_turn_end" && msg.turnId === "c1-hello",
+      )
+      expect(replyText(outbox, "c1")).toBe(`${reply}echo:hello`)
+    },
+  )
+
+  it("tells an agent that keeps working while it asks that the user skipped, as an answer", async () => {
+    // Given a question asked the way Codex asks while it keeps working
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+    prompt(chat, "c1", "asyncask")
+    const question = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+
+    // When the user skips it
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_question_answer",
+      requestId: question.requestId,
+      answers: null,
+    })
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then the agent gets the skip as an answer, which it passes on, rather
+    // than a decline, which it drops
+    expect(JSON.parse(replyText(outbox, "c1").replace("answer:", ""))).toEqual({
+      action: "accept",
+      content: {
+        question_0: "None of the above",
+        question_0_note: "The user skipped this question without answering.",
+      },
+    })
+  })
+
+  it("distinguishes Stop during session setup from an agent cancelling a delivered prompt", async () => {
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+    prompt(chat, "c1", "not sent")
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel",
+      conversationId: "c1",
+    })
+
+    expect((await waitFor(outbox, turnEnd("c1"))).result).toMatchObject({
+      outcome: "completed",
+      stopReason: "cancelled",
+      dispatched: false,
+    })
+    expect(replyText(outbox, "c1")).toBe("")
+  })
+
+  it("cancels a running turn on request", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+    prompt(chat, "c1", "slow")
+    await vi.waitFor(() => {
+      if (replyText(outbox, "c1").length < 3)
+        throw new Error("not streaming yet")
+    })
+
+    // When
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel",
+      conversationId: "c1",
+    })
+
+    // Then
+    const end = await waitFor(outbox, turnEnd("c1"))
+    expect(end.result).toMatchObject({
+      outcome: "completed",
+      stopReason: "cancelled",
+    })
+  })
+
+  it("settles only the stopped turn's tools once while its agent waits on HTTP", async () => {
+    // Given two conversations waiting for the console, one with a second call
+    const { session, sent, attach, hello } = createBridge()
+    const http = await startQuestdbMcpHttpServer({
+      session,
+      token: "test",
+      routeOf: (route) => chat.routeOf(route),
+      log: () => undefined,
+    })
+    const { chat, outbox } = await startChat({ mcpUrl: http.urlFor })
+    session.attachAgentChannel(chat)
+    const disconnect = attach()
+    try {
+      hello()
+      await waitFor(outbox, isReady)
+      prompt(chat, "c1", "tool")
+      prompt(chat, "c2", "tool")
+      const calls = () => sent.filter((msg) => msg.type === "tool_call")
+      await vi.waitFor(() => expect(calls()).toHaveLength(2))
+      const query = (signal?: AbortSignal) =>
+        session.callBrowserTool("run_query", { sql: "select 1" }, signal, "c1")
+      const caller = new AbortController()
+      const running = query(caller.signal)
+      const interrupted = calls()
+        .filter((msg) => msg.conversationId === "c1")
+        .map(({ requestId }) => requestId)
+      const stop = () =>
+        session.handleMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_cancel",
+          conversationId: "c1",
+        })
+
+      // When Stop is replayed while the original requests are still open
+      stop()
+      stop()
+      const cancelled = () => sent.filter((msg) => msg.type === "cancel")
+      expect(cancelled()).toEqual(
+        interrupted.map((requestId) => ({
+          v: MCP_BRIDGE_VERSION,
+          type: "cancel",
+          requestId,
+        })),
+      )
+      const result = await running
+      expect(result.isError).toBe(true)
+      expect(result.content[0].text).toBe(
+        "CANCELLED: the turn was interrupted while the tool call was in progress. The call may have completed in the console. Verify current state first; do NOT retry a data-modifying call unless verification shows it did not apply.",
+      )
+      const late = await query()
+      expect(late.isError).toBe(true)
+      expect(late.content[0].text).toBe(
+        "CANCELLED: the user stopped this turn, so the call did not run.",
+      )
+      await waitFor(outbox, turnEnd("c1"))
+      expect(replyText(outbox, "c1")).toBe(`tables:${result.content[0].text}`)
+
+      // Then a new turn runs; even late results of the old calls cannot answer it
+      stop()
+      prompt(chat, "c1", "tool again")
+      await vi.waitFor(() => expect(calls()).toHaveLength(4))
+      caller.abort()
+      for (const { requestId, conversationId } of calls()) {
+        const text = interrupted.includes(requestId)
+          ? "late"
+          : String(conversationId)
+        session.handleMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "tool_result",
+          requestId,
+          content: [{ type: "text", text }],
+        })
+      }
+      await waitFor(outbox, turnEnd("c2"))
+      await waitFor(
+        outbox,
+        (msg): msg is AgentTurnEndMessage =>
+          msg.type === "agent_turn_end" && msg.turnId === "c1-tool again",
+      )
+      expect(replyText(outbox, "c2")).toBe("tables:c2")
+      expect(replyText(outbox, "c1")).toBe(
+        `tables:${result.content[0].text}tables:c1`,
+      )
+      expect(cancelled()).toHaveLength(2)
+    } finally {
+      disconnect()
+      await http.stop()
+    }
+  })
+
+  it("turns a sign-in failure into instructions instead of a protocol error", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+
+    // When
+    prompt(chat, "c1", "auth")
+
+    // Then
+    const end = await waitFor(outbox, turnEnd("c1"))
+    expect(end.result).toEqual({
+      outcome: "failed",
+      error: "Open Fake Agent in your terminal and sign in, then try again.",
+    })
+  })
+
+  it("holds turn updates while the console is away and delivers them on reconnect", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+    await vi.waitFor(() => {
+      if (
+        !outbox.some(
+          (msg) => msg.type === "agent_status" && msg.state === "ready",
+        )
+      ) {
+        throw new Error("not ready")
+      }
+    })
+    chat.onBrowserDetached()
+
+    // When
+    prompt(chat, "c1", "hello")
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const deliveredWhileAway = outbox.filter(turnEnd("c1")).length
+    chat.onBrowserAttached(true)
+
+    // Then
+    expect(deliveredWhileAway).toBe(0)
+    await waitFor(outbox, turnEnd("c1"))
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+  })
+
+  it("remembers each conversation's agent session across bridge restarts", async () => {
+    // Given
+    const first = await startChat()
+    setEffort(first.chat)
+    prompt(first.chat, "c1", "hello")
+    await waitFor(first.outbox, turnEnd("c1"))
+    const sessionId = (await first.store.get("c1"))?.sessionId
+    await first.chat.stop()
+
+    // When
+    const second = await startChat({ storePath: first.storePath })
+
+    setEffort(second.chat)
+    second.chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_prompt",
+      conversationId: "c1",
+      turnId: "again",
+      prompt: [{ type: "text", text: "again" }],
+      continuesSession: true,
+    })
+    await waitFor(second.outbox, turnEnd("c1"))
+
+    // Then the reopened session answers, without what the agent said while
+    // it was being reopened
+    expect(sessionId).toMatch(/^fake-/)
+    expect((await second.store.get("c1"))?.sessionId).toBe(sessionId)
+    expect(replyText(second.outbox, "c1")).toBe("echo:again")
+    expect(noticesOf(second.outbox, "c1")).toEqual([])
+  })
+
+  it("resumes the winning session on a prestarted bridge and after a restart", async () => {
+    // Given two bridges with distinct warm sessions and one shared store
+    const resumed: string[] = []
+    const prompted: [sessionId: string, blocks: number][] = []
+    let created = 0
+    const send = async ({ chat, outbox }: Harness, conversationId: string) => {
+      prompt(chat, conversationId, "hello")
+      const end = await waitFor(outbox, turnEnd(conversationId))
+      expect(end.result.outcome).toBe("completed")
+    }
+    const app = acp
+      .agent()
+      .onRequest("session/new", async () => {
+        const sessionId = `s${++created}`
+        // While the first bridge is opening s3, the other claims the chat.
+        if (sessionId === "s3") await send(second, "race")
+        return { sessionId }
+      })
+      .onRequest("session/resume", ({ params }) => {
+        resumed.push(params.sessionId)
+        return {}
+      })
+      .onRequest("session/prompt", ({ params }) => {
+        prompted.push([params.sessionId, params.prompt.length])
+        return { stopReason: "end_turn" }
+      })
+    const client = acp.client().connect(app)
+    const connection = vi
+      .spyOn(AcpAgentProcess.prototype, "connection")
+      .mockResolvedValue({
+        generation: 1,
+        agent: client.agent,
+        capabilities: { sessionCapabilities: { resume: {} } },
+      })
+    onTestFinished(() => {
+      connection.mockRestore()
+      client.close()
+    })
+    const first = await startChat()
+    await waitFor(first.outbox, isReady)
+    const second = await startChat({ storePath: first.storePath })
+    await waitFor(second.outbox, isReady)
+
+    // When the waiting bridge continues a saved chat, then wins a new one
+    await send(first, "saved")
+    await send(second, "saved")
+    await send(first, "race")
+    await first.chat.stop()
+    await second.chat.stop()
+    const third = await startChat({ storePath: first.storePath })
+    await send(third, "saved")
+    await send(third, "race")
+
+    // Then no prompt goes to s3. Only the first prompt of each winning
+    // session carries the extra instructions, even after both bridges stop.
+    expect(resumed).toEqual(["s1", "s2", "s1", "s2"])
+    expect(prompted).toEqual([
+      ["s1", 2],
+      ["s1", 1],
+      ["s2", 2],
+      ["s2", 1],
+      ["s1", 1],
+      ["s2", 1],
+    ])
+  })
+
+  it("requests missing history before dispatching to a replacement session", async () => {
+    const first = await startChat()
+    setEffort(first.chat)
+    prompt(first.chat, "c1", "Cobalt-917")
+    await waitFor(first.outbox, turnEnd("c1"))
+    await first.chat.stop()
+
+    const { chat, outbox } = await startChat({
+      storePath: first.storePath,
+      launch: { env: { FAKE_AGENT_REJECT_RESUME: "1" } },
+    })
+    setEffort(chat)
+    const followUp = parseInboundAgentMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_prompt",
+      conversationId: "c1",
+      turnId: "follow",
+      prompt: [{ type: "text", text: "which title?" }],
+      continuesSession: true,
+    })
+    if (followUp?.type !== "agent_prompt") throw new Error("Expected prompt")
+    chat.handleBrowserMessage(followUp)
+    expect((await waitFor(outbox, turnEnd("c1"))).result).toMatchObject({
+      outcome: "failed",
+      needsHistory: true,
+    })
+    expect(replyText(outbox, "c1")).toBe("")
+
+    prompt(chat, "c1", "Cobalt-917: which title?")
+    await vi.waitFor(() => expect(outbox.filter(turnEnd("c1"))).toHaveLength(2))
+    expect(replyText(outbox, "c1")).toBe("echo:Cobalt-917: which title?")
+    chat.handleBrowserMessage({ ...followUp, turnId: "more" })
+    await vi.waitFor(() => expect(outbox.filter(turnEnd("c1"))).toHaveLength(3))
+    expect(replyText(outbox, "c1")).toContain("echo:which title?")
+  })
+
+  it("blocks a Gemini prompt when the session never lists the QuestDB tools and recovers after retry", async () => {
+    let trusted = false
+    const { chat, outbox } = await startChat({
+      launch: { id: "gemini" },
+      onMcpServerOffered: (chat, route) => {
+        chat.routeOf(route)!.toolsListed = trusted
+      },
+    })
+    const failed = await waitFor(
+      outbox,
+      (msg): msg is AgentStatusMessage =>
+        msg.type === "agent_status" && msg.state === "error",
+    )
+    expect(failed.error).toContain("/permissions trust")
+    prompt(chat, "c1", "list tables")
+    const { result } = await waitFor(outbox, turnEnd("c1"))
+    expect(result.outcome).toBe("failed")
+    if (result.outcome === "failed")
+      expect(result.error).toContain("did not load the QuestDB tools")
+    expect(replyText(outbox, "c1")).toBe("")
+
+    trusted = true
+    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    await waitFor(outbox, isReady)
+    prompt(chat, "c2", "hello")
+    expect((await waitFor(outbox, turnEnd("c2"))).result.outcome).toBe(
+      "completed",
+    )
+  })
+
+  it("keeps Gemini's interrupted stream separate from the retried response", async () => {
+    const { chat, outbox } = await startChat({
+      launch: { id: "gemini" },
+      onMcpServerOffered: (chat, route) => {
+        chat.routeOf(route)!.toolsListed = true
+      },
+    })
+    prompt(chat, "c1", "retry")
+    await waitFor(outbox, turnEnd("c1"))
+    expect(
+      outbox.flatMap((msg) =>
+        msg.type === "agent_update" ? [msg.update] : [],
+      ),
+    ).toEqual([
+      { kind: "message_chunk", text: "Partial", messageId: null },
+      {
+        kind: "notice",
+        severity: "warning",
+        title: "Gemini CLI is retrying the response",
+        description: "The previous response was interrupted.",
+      },
+      { kind: "message_chunk", text: "New", messageId: "gemini-retry-1" },
+      { kind: "message_chunk", text: " response", messageId: "gemini-retry-1" },
+    ])
+  })
+
+  it("passes on what the agent notices during a turn, in place", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+
+    // When
+    prompt(chat, "c1", "notice")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then
+    const kinds = outbox.flatMap((msg) =>
+      msg.type === "agent_update" ? [msg.update.kind] : [],
+    )
+    expect(kinds).toEqual(["message_chunk", "notice", "message_chunk"])
+    expect(noticesOf(outbox, "c1")).toEqual([
+      {
+        kind: "notice",
+        severity: "warning",
+        title: "Rate limit close",
+        description: "Slow down.",
+      },
+    ])
+  })
+
+  it("shows an image, a file link and an embedded file the agent replies with", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+
+    // When
+    prompt(chat, "c1", "files")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then
+    const reply = replyText(outbox, "c1")
+    expect(reply).toContain(
+      "![Image from the agent](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAQCAIAAACDRijCAAAAK0lEQVR4nGPofvkXji66FcIRqeIMw9ggSjQjiw9ngwZfrA0+gwZfrA06gwBjBPrfuMvWDQAAAABJRU5ErkJggg==)",
+    )
+    expect(reply).toContain("`/tmp/notes.txt`")
+    expect(reply).toContain("```sql\nselect 1\n```")
+  })
+
+  it("writes in an image the agent saved and shows by its path", async () => {
+    // Given an image the agent saved on this machine
+    const folder = mkdtempSync(join(tmpdir(), "agent-image-"))
+    folders.push(folder)
+    const path = join(folder, "chart.png")
+    writeFileSync(path, Buffer.from("png bytes"))
+    const { chat, outbox } = await startChat({
+      launch: { env: { FAKE_AGENT_IMAGE_PATH: path } },
+    })
+    setEffort(chat)
+
+    // When its reply shows the image, split between pieces
+    prompt(chat, "c1", "mdimages")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then the console gets the image itself, and web images stay links
+    const reply = replyText(outbox, "c1")
+    expect(reply).toContain(
+      `Local: ![heat](data:image/png;base64,${Buffer.from("png bytes").toString("base64")})`,
+    )
+    expect(reply).toContain(
+      `![Open the chart](data:image/png;base64,${Buffer.from("png bytes").toString("base64")})`,
+    )
+    expect(reply).toContain("![logo](https://questdb.com/img/logo.png)")
+    expect(reply).toContain("[Open data-url.txt](/private/tmp/data-url.txt)")
+    expect(reply).not.toContain(path)
+  })
+
+  it("shows a message the agent sends twice in a row once", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+
+    // When
+    prompt(chat, "c1", "/review")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then the repeat is dropped, but what follows it and short messages
+    // that happen to match are kept
+    expect(replyText(outbox, "c1")).toBe(
+      "Review comment:\n\n- [P1] Close the string literal in trades.sql:3" +
+        "\n\nNo other issues.DoneDone",
+    )
+  })
+
+  it("says why a turn stopped short", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+
+    // When
+    prompt(chat, "c1", "limit")
+    const end = await waitFor(outbox, turnEnd("c1"))
+
+    // Then
+    expect(end.result).toMatchObject({
+      outcome: "completed",
+      stopReason: "max_tokens",
+    })
+  })
+
+  it("signs in with the agent's auth method before it opens a session", async () => {
+    // Given an agent that refuses sessions until the client authenticates
+    const env = { FAKE_AGENT_AUTH_METHOD: "fake_login" }
+    const signedIn = await startChat({
+      launch: { env, authMethodId: "fake_login" },
+    })
+    const notSignedIn = await startChat({ launch: { env } })
+    setEffort(signedIn.chat)
+
+    // When
+    prompt(signedIn.chat, "c1", "hello")
+
+    // Then
+    await waitFor(signedIn.outbox, turnEnd("c1"))
+    expect(replyText(signedIn.outbox, "c1")).toBe("echo:hello")
+    const failed = await waitFor(
+      notSignedIn.outbox,
+      (msg): msg is Extract<AgentOutboundMessage, { type: "agent_status" }> =>
+        msg.type === "agent_status" && msg.state === "error",
+    )
+    expect(failed.error).toMatch(/in your terminal and sign in/)
+  })
+
+  it("goes on once the user signs in, when the agent refused to open a session", async () => {
+    // Given an agent that reads its credentials once, at start, like Gemini
+    // CLI, and found none
+    const signInFile = join(mkdtempSync(join(tmpdir(), "sign-in-")), "creds")
+    const { chat, outbox } = await startChat({
+      launch: {
+        env: {
+          FAKE_AGENT_SIGN_IN_FILE: signInFile,
+          FAKE_AGENT_SIGN_IN_CHECK: "session",
+        },
+      },
+    })
+    const failed = await waitFor(
+      outbox,
+      (msg): msg is Extract<AgentOutboundMessage, { type: "agent_status" }> =>
+        msg.type === "agent_status" && msg.state === "error",
+    )
+    setEffort(chat)
+
+    // When the user signs in, then sends a message
+    writeFileSync(signInFile, "signed in")
+    prompt(chat, "c1", "hello")
+
+    // Then
+    expect(failed.error).toMatch(/in your terminal and sign in/)
+    await waitFor(outbox, turnEnd("c1"))
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+  })
+
+  it("goes on in the same conversation once the user signs in, when the agent refused a message", async () => {
+    // Given an agent that opens sessions but refuses messages until signed
+    // in, like Claude Code with an expired sign-in
+    const signInFile = join(mkdtempSync(join(tmpdir(), "sign-in-")), "creds")
+    const { chat, outbox } = await startChat({
+      launch: {
+        env: {
+          FAKE_AGENT_SIGN_IN_FILE: signInFile,
+          FAKE_AGENT_SIGN_IN_CHECK: "prompt",
+        },
+      },
+    })
+    setEffort(chat)
+    prompt(chat, "c1", "first")
+    const refused = await waitFor(outbox, turnEnd("c1"))
+
+    // When the user signs in, then sends the message again
+    writeFileSync(signInFile, "signed in")
+    const before = outbox.length
+    prompt(chat, "c1", "again")
+
+    // Then
+    expect(refused.result).toMatchObject({ outcome: "failed" })
+    await waitFor(
+      outbox,
+      (msg): msg is AgentTurnEndMessage =>
+        outbox.indexOf(msg) >= before && turnEnd("c1")(msg),
+    )
+    expect(replyText(outbox.slice(before), "c1")).toBe("echo:again")
+  })
+
+  it("offers the models an agent lists outside its config options, and switches between them", async () => {
+    // Given an agent that reports its models the way Gemini CLI does
+    const { chat, outbox } = await startChat({
+      launch: { env: { FAKE_AGENT_SESSION_MODELS: "1" } },
+    })
+    const ready = await waitFor(
+      outbox,
+      (msg): msg is Extract<AgentOutboundMessage, { type: "agent_status" }> =>
+        msg.type === "agent_status" && msg.state === "ready",
+    )
+
+    // When
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_settings",
+      model: "pro",
+      effort: null,
+    })
+    prompt(chat, "c1", "model")
+
+    // Then
+    expect(ready.config?.model?.current).toBe("auto")
+    expect(ready.config?.model?.choices.map((choice) => choice.name)).toEqual([
+      "Auto",
+      "Pro",
+    ])
+    await waitFor(outbox, turnEnd("c1"))
+    expect(replyText(outbox, "c1")).toBe("model:pro")
+  })
+
+  it("answers a message with the model it was sent with when another tab changes the model before its session is ready", async () => {
+    // Given a message sent with Auto
+    const { chat, outbox } = await startChat({
+      launch: { env: { FAKE_AGENT_SESSION_MODELS: "1" } },
+    })
+    const choose = (model: string) =>
+      chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_settings",
+        model,
+        effort: null,
+      })
+    choose("auto")
+    prompt(chat, "c1", "model")
+
+    // When another tab picks Pro while the session is still opening
+    choose("pro")
+    await waitFor(outbox, turnEnd("c1"))
+    const sentReply = replyText(outbox, "c1")
+    outbox.length = 0
+    prompt(chat, "c1", "model again")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then the sent message keeps Auto, and the next one uses Pro
+    expect(sentReply).toBe("model:auto")
+    expect(replyText(outbox, "c1")).toBe("model:pro")
+  })
+
+  it("keeps each conversation's QuestDB tools on its own route when the agent shares MCP servers between sessions", async () => {
+    // Given an agent like OpenCode, and conversations c1 and c2 that each
+    // registered their route, c2 last
+    const mcp = await startRouteEcho()
+    const shared = await startChat({
+      launch: { env: { FAKE_AGENT_SHARED_MCP: "1" } },
+      mcpUrl: mcp.url,
+    })
+    const isolated = await startChat({
+      launch: {
+        env: { FAKE_AGENT_SHARED_MCP: "1" },
+        processPerConversation: true,
+      },
+      mcpUrl: mcp.url,
+    })
+    const launch = await resolveAgentLaunch(
+      {
+        kind: "custom",
+        launch: customAgentLaunch(
+          `"${process.execPath}" "${FAKE_AGENT}"`,
+          "Custom",
+        ),
+      },
+      { log: vi.fn(), notify: vi.fn() },
+    )
+    const custom = await startChat({
+      launch: { ...launch, env: { FAKE_AGENT_SHARED_MCP: "1" } },
+      mcpUrl: mcp.url,
+    })
+    for (const { chat, outbox } of [shared, isolated, custom]) {
+      setEffort(chat)
+      prompt(chat, "c1", "hello")
+      await waitFor(outbox, turnEnd("c1"))
+      prompt(chat, "c2", "hello")
+      await waitFor(outbox, turnEnd("c2"))
+    }
+
+    // When c1 calls a QuestDB tool
+    for (const { chat } of [shared, isolated, custom])
+      prompt(chat, "c1", "tool")
+
+    // Then only the agent with a process per conversation reaches c1's route
+    const routeCalled = async ({ chat, outbox }: Harness) => {
+      await waitFor(
+        outbox,
+        (msg): msg is AgentTurnEndMessage =>
+          msg.type === "agent_turn_end" && msg.turnId === "c1-tool",
+      )
+      const route = replyText(outbox, "c1").split("tables:")[1] ?? ""
+      return chat.routeOf(route)?.conversationId
+    }
+    expect(await routeCalled(isolated)).toBe("c1")
+    expect(await routeCalled(custom)).toBe("c1")
+    expect(await routeCalled(shared)).toBe("c2")
+  })
+})
+
+describe("AgentChat instructions", () => {
+  it("gives a new session the console's instructions once, with its first message", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+
+    // When
+    prompt(chat, "c1", "blocks")
+    await waitFor(outbox, turnEnd("c1"))
+    prompt(chat, "c1", "blocks again")
+    await waitFor(
+      outbox,
+      (msg): msg is AgentTurnEndMessage =>
+        msg.type === "agent_turn_end" && msg.turnId === "c1-blocks again",
+    )
+
+    // Then
+    expect(replyText(outbox, "c1")).toBe(
+      "blocks:2:<questdb_console_instructions>blocks:1:blocks again",
+    )
+  })
+})
+
+describe("AgentChat commands", () => {
+  it("delivers deferred instructions once across restarts after a command", async () => {
+    // Given a session whose only prompt was a command
+    const first = await startChat()
+    setEffort(first.chat)
+    prompt(first.chat, "c1", "/blocks")
+    await waitFor(first.outbox, turnEnd("c1"))
+    await first.chat.stop()
+
+    // When the next two ordinary messages each resume the same session
+    const resume = async () => {
+      const { chat, outbox } = await startChat({ storePath: first.storePath })
+      setEffort(chat)
+      prompt(chat, "c1", "blocks")
+      await waitFor(outbox, turnEnd("c1"))
+      await chat.stop()
+      return replyText(outbox, "c1")
+    }
+
+    // Then only the first ordinary message includes the instructions
+    expect(await resume()).toBe("blocks:2:<questdb_console_instructions>")
+    expect(await resume()).toBe("blocks:1:blocks")
+  })
+
+  it("sends a command first, and the instructions with the next message", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+
+    // When
+    prompt(chat, "c1", "/blocks")
+    await waitFor(outbox, turnEnd("c1"))
+    prompt(chat, "c1", "blocks again")
+    await waitFor(
+      outbox,
+      (msg): msg is AgentTurnEndMessage =>
+        msg.type === "agent_turn_end" && msg.turnId === "c1-blocks again",
+    )
+
+    // Then
+    expect(replyText(outbox, "c1")).toBe(
+      "blocks:1:/blocksblocks:2:<questdb_console_instructions>",
+    )
+  })
+})
+
+const isRunning = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const pidsIn = (path: string): number[] =>
+  existsSync(path)
+    ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(Number)
+    : []
+
+const isReady = (msg: AgentOutboundMessage): msg is AgentStatusMessage =>
+  msg.type === "agent_status" && msg.state === "ready"
+
+describe("AgentChat restart", () => {
+  it("uses the signed-in process for the first prompt after a successful restart", async () => {
+    const folder = mkdtempSync(join(tmpdir(), "agent-chat-sign-in-"))
+    folders.push(folder)
+    const signInFile = join(folder, "creds")
+    const pidFile = join(folder, "pids")
+    const { chat, outbox } = await startChat({
+      launch: {
+        env: {
+          FAKE_AGENT_SIGN_IN_FILE: signInFile,
+          FAKE_AGENT_SIGN_IN_CHECK: "session",
+          FAKE_AGENT_PID_FILE: pidFile,
+        },
+      },
+    })
+    await waitFor(
+      outbox,
+      (msg): msg is AgentStatusMessage =>
+        msg.type === "agent_status" && msg.state === "error",
+    )
+
+    writeFileSync(signInFile, "signed in")
+    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+    expect(pidsIn(pidFile)).toHaveLength(2)
+  })
+
+  it("replaces an agent that is still starting with exactly one new process, and stops it", async () => {
+    // Given an agent that takes a moment to start
+    const folder = mkdtempSync(join(tmpdir(), "agent-chat-pids-"))
+    folders.push(folder)
+    const pidFile = join(folder, "pids")
+    const { chat, outbox } = await startChat({
+      launch: {
+        env: {
+          FAKE_AGENT_START_DELAY_MS: "1000",
+          FAKE_AGENT_PID_FILE: pidFile,
+        },
+      },
+    })
+    setEffort(chat)
+    await vi.waitFor(() => {
+      if (pidsIn(pidFile).length === 0) throw new Error("not spawned yet")
+    })
+
+    // When the console restarts it before it is ready, then sends a message
+    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then one process replaced the first, and stopping the chat ends it
+    const pids = pidsIn(pidFile)
+    expect(pids).toHaveLength(2)
+    await chat.stop()
+    await vi.waitFor(() => {
+      if (pids.some(isRunning)) throw new Error("still running")
+    })
+  })
+})
+
+describe("AcpAgentProcess", () => {
+  const launchScript = (script: (pidFile: string) => string) => {
+    const folder = mkdtempSync(join(tmpdir(), "agent-launcher-"))
+    const pidFile = join(folder, "pids")
+    const agent = new AcpAgentProcess({
+      launch: {
+        id: "custom",
+        label: "Launcher",
+        command: "/bin/sh",
+        args: ["-c", script(pidFile)],
+        env: {},
+      },
+      cwd: folder,
+      handlers: {
+        onSessionUpdate: () => undefined,
+        requestPermission: () =>
+          Promise.resolve({ outcome: { outcome: "cancelled" } }),
+        elicit: () => Promise.resolve({ action: "cancel" }),
+        onElicitationComplete: () => undefined,
+        onExit: () => undefined,
+      },
+      log: () => undefined,
+    })
+    onTestFinished(async () => {
+      await agent.stop()
+      for (const pid of pidsIn(pidFile).filter(isRunning))
+        process.kill(pid, "SIGKILL")
+      rmSync(folder, { recursive: true, force: true })
+    })
+    return { agent, pidFile }
+  }
+
+  // The bridge can write to a launcher that ended before it learns of the exit.
+  it.skipIf(process.platform === "win32").each([
+    ["while the bridge starts it", 0],
+    ["before the bridge first writes to it", 300],
+  ])(
+    "ends the processes a custom launcher started when the launcher exits with an error %s",
+    async (_when, blockedMs) => {
+      // Given a launcher that starts a helper, then fails
+      const { agent, pidFile } = launchScript(
+        (path) => `sleep 300 & echo $! > "${path}"; exit 1`,
+      )
+
+      // When it stops before answering
+      const starting = agent.connection()
+      // Blocks the bridge itself, so that it has neither written nor seen the
+      // exit when the launcher ends.
+      if (blockedMs > 0)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, blockedMs)
+
+      // Then the start fails, and the helper ends with it
+      await expect(starting).rejects.toThrow("The coding agent stopped.")
+      const [helper] = pidsIn(pidFile)
+      expect(helper).toBeGreaterThan(0)
+      await vi.waitFor(() => {
+        if (isRunning(helper)) throw new Error("still running")
+      })
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "says that the agent stopped when its output ends before it exits",
+    async () => {
+      const { agent } = launchScript(() => "exec 1>&-; cat > /dev/null")
+      await expect(agent.connection()).rejects.toThrow(
+        "The coding agent stopped.",
+      )
+    },
+  )
+})
+
+describe("AgentChat while the console is away", () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const startStreaming = async () => {
+    const harness = await startChat()
+    setEffort(harness.chat)
+    prompt(harness.chat, "c1", "slow")
+    await vi.waitFor(() => {
+      if (replyText(harness.outbox, "c1").length < 3)
+        throw new Error("not streaming yet")
+    })
+    return harness
+  }
+
+  it("tells a returning console when another pairing discarded its replay", async () => {
+    // Given a console that leaves and is replaced
+    const { chat } = await startChat()
+    const { session, sent, attach, hello } = createBridge()
+    session.attachAgentChannel(chat)
+    const leave = attach()
+    const id = hello()
+    leave()
+    const other = attach()
+    hello()
+    other()
+
+    // When the original console returns, then reconnects again
+    const close = attach(id)
+    const current = hello()
+    close()
+    const finish = attach(current)
+    hello()
+    finish()
+
+    // Then only the last connection can receive replay
+    expect(
+      sent.filter((msg) => msg.type === "hello_ack").map((msg) => msg.resumed),
+    ).toEqual([false, false, false, true])
+  })
+
+  it("replays an offline reply exactly once after a reconnect closes before hello", async () => {
+    // Given a reply that finishes after the paired socket closes
+    const log = vi.fn()
+    const { chat, outbox } = await startChat({ log })
+    const { session, attach, hello } = createBridge()
+    session.attachAgentChannel(chat)
+    const disconnect = attach()
+    const issued = hello()
+    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "hello")
+    disconnect()
+    await vi.waitFor(() =>
+      expect(log).toHaveBeenCalledWith("INFO", "agent turn finished: end_turn"),
+    )
+
+    // When one retry closes before hello and the next pairs with the original ID
+    const failedRetry = attach(issued)
+    failedRetry()
+    expect(outbox.filter(turnEnd("c1"))).toHaveLength(0)
+    const close = attach(issued)
+    const resumed = hello()
+
+    // Then the same conversation gets its reply, even across another reconnect
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+    expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
+    close()
+    const finish = attach(resumed)
+    hello()
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+    expect(outbox.filter(turnEnd("c1"))).toMatchObject([
+      {
+        turnId: "c1-hello",
+        result: { outcome: "completed", stopReason: "end_turn" },
+      },
+    ])
+    finish()
+  })
+
+  it("keeps expiry authoritative while saving the finished session", async () => {
+    // Given an offline reply whose final mapping write crosses the deadline
+    const { chat, outbox, store } = await startChat()
+    await waitFor(outbox, isReady)
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const save = store.compareAndSet.bind(store)
+    vi.spyOn(store, "compareAndSet").mockImplementation((id, before, next) => {
+      const writing = save(id, before, next)
+      if (before?.instructionsPending && !next?.instructionsPending) {
+        vi.advanceTimersByTime(DETACHED_GRACE_MS)
+        chat.onBrowserAttached(true)
+      }
+      return writing
+    })
+
+    // When the console returns before that write finishes
+    prompt(chat, "c1", "hello")
+    chat.onBrowserDetached()
+    const end = await waitFor(outbox, turnEnd("c1"))
+
+    // Then a discarded reply is not reported as complete
+    expect(replyText(outbox, "c1")).toBe("")
+    expect(end.result.outcome).toBe("failed")
+    if (end.result.outcome === "failed")
+      expect(end.result.error).toMatch(/expired/i)
+  })
+
+  it.each([5000, 5001])(
+    "settles %i buffered updates exactly once",
+    async (count) => {
+      // Given one full replay buffer, with or without a lost update
+      const log = vi.fn()
+      const { chat, outbox } = await startChat({ log })
+      await waitFor(outbox, isReady)
+      prompt(chat, "c1", `burst:${count}`)
+      chat.onBrowserDetached()
+      await vi.waitFor(
+        () =>
+          expect(log).toHaveBeenCalledWith(
+            "INFO",
+            "agent turn finished: end_turn",
+          ),
+        { timeout: 5000 },
+      )
+
+      // When the same console returns twice
+      chat.onBrowserAttached(true)
+      chat.onBrowserDetached()
+      chat.onBrowserAttached(true)
+
+      // Then it has a complete answer or an explicit failure, never a partial success
+      expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
+      const { result } = outbox.filter(turnEnd("c1"))[0]
+      expect(result.outcome).toBe(count === 5000 ? "completed" : "failed")
+      if (result.outcome === "failed") expect(result.error).toMatch(/retry/i)
+      expect(replyText(outbox, "c1")).toBe(
+        count === 5000 ? "x".repeat(count) : "",
+      )
+    },
+  )
+
+  it("reports an expired offline reply to the returning console exactly once", async () => {
+    // Given a prompt whose reply finishes while the console is away
+    const log = vi.fn()
+    const { chat, outbox } = await startChat({ log })
+    setEffort(chat)
+    await waitFor(outbox, isReady)
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    prompt(chat, "c1", "hello")
+    chat.onBrowserDetached()
+    await vi.waitFor(() =>
+      expect(log).toHaveBeenCalledWith("INFO", "agent turn finished: end_turn"),
+    )
+
+    // When the same console returns after replay has expired
+    vi.advanceTimersByTime(DETACHED_GRACE_MS + 1)
+    chat.onBrowserAttached(true)
+    chat.onBrowserDetached()
+    chat.onBrowserAttached(true)
+
+    // Then it can settle the original turn without showing a partial success
+    expect(replyText(outbox, "c1")).toBe("")
+    const ends = outbox.filter(turnEnd("c1"))
+    expect(ends).toHaveLength(1)
+    expect(ends[0].turnId).toBe("c1-hello")
+    const { result } = ends[0]
+    expect(result.outcome).toBe("failed")
+    if (result.outcome === "failed") expect(result.error).toMatch(/retry/i)
+  })
+
+  it("stops a running turn when the console stays away past the grace period", async () => {
+    // Given a turn that streams until it is stopped
+    const { chat, outbox } = await startStreaming()
+
+    // When the console leaves for the whole grace period, then comes back
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    chat.onBrowserDetached()
+    vi.advanceTimersByTime(DETACHED_GRACE_MS)
+    vi.useRealTimers()
+    chat.onBrowserAttached(true)
+
+    // Then the agent was told to stop, and the turn ends as expired, not as
+    // the user's Stop
+    const end = await waitFor(outbox, turnEnd("c1"))
+    expect(end.result.outcome).toBe("failed")
+    if (end.result.outcome === "failed")
+      expect(end.result.error).toMatch(/expired.*retry/i)
+  })
+
+  it("keeps a running turn when the console comes back within the grace period", async () => {
+    // Given a turn that streams until it is stopped
+    const { chat, outbox } = await startStreaming()
+
+    // When the console comes back just before the grace period ends
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    chat.onBrowserDetached()
+    vi.advanceTimersByTime(DETACHED_GRACE_MS - 1)
+    chat.onBrowserAttached(true)
+    vi.advanceTimersByTime(DETACHED_GRACE_MS)
+    vi.useRealTimers()
+
+    // Then the turn goes on streaming, with no end
+    const streamed = replyText(outbox, "c1").length
+    await vi.waitFor(() => {
+      if (replyText(outbox, "c1").length <= streamed)
+        throw new Error("not streaming")
+    })
+    expect(outbox.some(turnEnd("c1"))).toBe(false)
+  })
+
+  it("stops the running turns when a fresh console pairs, so a reloaded page can use its conversation again", async () => {
+    // Given a turn that streams until it is stopped
+    const { chat, outbox } = await startStreaming()
+
+    // When the page reloads: its socket closes and the new page pairs
+    chat.onBrowserDetached()
+    chat.onBrowserAttached(false)
+
+    // Then the old turn is stopped, and the conversation takes a new message
+    const stopped = await waitFor(outbox, turnEnd("c1"))
+    expect(stopped).toMatchObject({
+      turnId: "c1-slow",
+      result: { outcome: "completed", stopReason: "cancelled" },
+    })
+    prompt(chat, "c1", "hello")
+    const next = await waitFor(
+      outbox,
+      (msg): msg is AgentTurnEndMessage =>
+        msg.type === "agent_turn_end" && msg.turnId === "c1-hello",
+    )
+    expect(next.result).toMatchObject({ outcome: "completed" })
+  })
+
+  it("refuses a second message in a conversation while its turn runs", async () => {
+    // Given a turn that streams until it is stopped
+    const { chat, outbox } = await startStreaming()
+
+    // When the console sends another message in the same conversation
+    prompt(chat, "c1", "hello")
+
+    // Then that message fails, and the running turn goes on
+    const refused = await waitFor(
+      outbox,
+      (msg): msg is AgentTurnEndMessage =>
+        msg.type === "agent_turn_end" && msg.turnId === "c1-hello",
+    )
+    expect(refused.result).toEqual({
+      outcome: "failed",
+      error: "The agent is still answering the previous message.",
+    })
+    expect(
+      outbox.some(
+        (msg) => msg.type === "agent_turn_end" && msg.turnId === "c1-slow",
+      ),
+    ).toBe(false)
+  })
+})
+
+describe("AgentChat failures the console waits on", () => {
+  it("keeps the sign-in instructions when the agent refuses to authenticate, and ends its process", async () => {
+    // Given an agent whose own CLI is not signed in
+    const folder = mkdtempSync(join(tmpdir(), "agent-chat-pids-"))
+    folders.push(folder)
+    const pidFile = join(folder, "pids")
+    const { outbox } = await startChat({
+      launch: {
+        env: {
+          FAKE_AGENT_AUTH_METHOD: "fake_login",
+          FAKE_AGENT_AUTH_REJECTS: "1",
+          FAKE_AGENT_PID_FILE: pidFile,
+        },
+        authMethodId: "fake_login",
+      },
+    })
+
+    // When it fails to start, and its process has exited
+    await waitFor(
+      outbox,
+      (msg): msg is AgentStatusMessage =>
+        msg.type === "agent_status" && msg.state === "error",
+    )
+    const [pid] = pidsIn(pidFile)
+    await vi.waitFor(() => {
+      if (pid === undefined || isRunning(pid)) throw new Error("running")
+    })
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    // Then the last status still says how to sign in
+    const statuses = outbox.filter(
+      (msg): msg is AgentStatusMessage => msg.type === "agent_status",
+    )
+    expect(statuses.at(-1)?.error).toMatch(/in your terminal and sign in/)
+  })
+
+  it("ends a turn stopped before its message reached the agent at once, and answers the next message", async () => {
+    // Given an agent that is slow to start
+    const { chat, outbox } = await startChat({
+      launch: { env: { FAKE_AGENT_START_DELAY_MS: "1000" } },
+    })
+
+    // When a message is sent and stopped while the agent starts, then the
+    // next one is sent
+    prompt(chat, "c1", "hello")
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel",
+      conversationId: "c1",
+    })
+    const endAtStop = outbox.find(turnEnd("c1"))
+    prompt(chat, "c1", "again")
+
+    // Then the turn ends as stopped without waiting for the agent, which
+    // never answers it, and the next message is answered
+    expect(endAtStop).toMatchObject({
+      turnId: "c1-hello",
+      result: { outcome: "completed", stopReason: "cancelled" },
+    })
+    const next = await waitFor(
+      outbox,
+      (msg): msg is AgentTurnEndMessage =>
+        msg.type === "agent_turn_end" && msg.turnId === "c1-again",
+    )
+    expect(next.result).toMatchObject({ outcome: "completed" })
+    expect(replyText(outbox, "c1")).toBe("echo:again")
+  })
+
+  it("fails the turn of a message the bridge rejected", async () => {
+    // Given
+    const { chat, outbox } = await startChat()
+
+    // When
+    chat.handleRejectedMessage({
+      type: "agent_prompt",
+      conversationId: "c9",
+      turnId: "t9",
+      reason: "The message is too large.",
+    })
+
+    // Then
+    const end = await waitFor(outbox, turnEnd("c9"))
+    expect(end).toMatchObject({
+      turnId: "t9",
+      result: { outcome: "failed", error: "The message is too large." },
+    })
+  })
+
+  it("asks a question again when its answer was rejected, then takes a long answer", async () => {
+    // Given a question the agent waits on
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+    prompt(chat, "c1", "question")
+    const question = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+
+    // When an answer is rejected, then a long one is sent
+    chat.handleRejectedMessage({
+      type: "agent_question_answer",
+      requestId: question.requestId,
+      reason: "The answer is too large.",
+    })
+    const askedAgain = outbox.filter(
+      (msg) =>
+        msg.type === "agent_question" && msg.requestId === question.requestId,
+    ).length
+    const notice = outbox.find(
+      (msg) => msg.type === "agent_update" && msg.update.kind === "notice",
+    )
+    const longAnswer = "x".repeat(10_001)
+    const answer = parseInboundAgentMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_question_answer",
+      requestId: question.requestId,
+      answers: { database: "questdb", database_custom: longAnswer },
+    })
+    if (!answer) throw new Error("a 10,001 character answer was rejected")
+    chat.handleBrowserMessage(answer)
+
+    // Then the console was told and shown the question again, and the agent
+    // got the long answer
+    expect(askedAgain).toBe(2)
+    expect(notice).toMatchObject({
+      turnId: "c1-question",
+      update: {
+        kind: "notice",
+        severity: "error",
+        description: "The answer is too large. Answer the question again.",
+      },
+    })
+    await waitFor(outbox, turnEnd("c1"))
+    expect(replyText(outbox, "c1")).toContain(longAnswer)
+  })
+
+  it("replays a link closure before the next question in the same turn", async () => {
+    // Given the console disconnects after receiving the first request
+    const log = vi.fn<Log>((_, message) => {
+      if (message === "agent notice: Waiting for first report") {
+        chat.onBrowserDetached()
+      }
+    })
+    const { chat, outbox } = await startChat({ log })
+    prompt(chat, "c1", "two links")
+    const first = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+
+    // When the agent completes it offline and waits on another link
+    await vi.waitFor(() =>
+      expect(log).toHaveBeenCalledWith(
+        "INFO",
+        "agent notice: Waiting for second report",
+      ),
+    )
+    const questions = () =>
+      outbox.filter(
+        (msg) =>
+          msg.type === "agent_question" || msg.type === "agent_question_closed",
+      )
+    expect(questions()).toEqual([first])
+    chat.onBrowserAttached(true)
+
+    // Then the same console can show the new link without dismissing the old one
+    expect(replyText(outbox, "c1")).toBe("first:accept")
+    expect(questions()).toMatchObject([
+      { type: "agent_question", url: "https://example.test/first" },
+      { type: "agent_question_closed", requestId: first.requestId },
+      { type: "agent_question", url: "https://example.test/second" },
+    ])
+  })
+
+  it("shows a pending question again when the console comes back", async () => {
+    // Given a question the agent waits on
+    const { chat, outbox } = await startChat()
+    setEffort(chat)
+    prompt(chat, "c1", "question")
+    const question = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+
+    // When the console leaves and comes back
+    chat.onBrowserDetached()
+    chat.onBrowserAttached(true)
+
+    // Then it is shown the question again
+    expect(
+      outbox.filter(
+        (msg) =>
+          msg.type === "agent_question" && msg.requestId === question.requestId,
+      ),
+    ).toHaveLength(2)
+  })
+
+  it("keeps a turn's end the socket could not write, and delivers it when the console is back", async () => {
+    // Given a console whose socket stops taking frames as it closes
+    let writable = true
+    const { chat, outbox } = await startChat({ writable: () => writable })
+    setEffort(chat)
+    await waitFor(outbox, isReady)
+
+    // When a turn ends while the socket is closing, then the console is back
+    writable = false
+    prompt(chat, "c1", "hello")
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const deliveredWhileClosing = outbox.filter(turnEnd("c1")).length
+    writable = true
+    chat.onBrowserDetached()
+    chat.onBrowserAttached(true)
+
+    // Then
+    expect(deliveredWhileClosing).toBe(0)
+    await waitFor(outbox, turnEnd("c1"))
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+  })
+})
+
+describe("AgentChat with a process per conversation", () => {
+  it("advertises image support when a prompt recovers from a failed warm start", async () => {
+    // Given a failed initialization, then an image-capable process
+    const opening = vi
+      .spyOn(AcpAgentProcess.prototype, "connection")
+      .mockRejectedValueOnce(new Error("Initialization timed out"))
+    onTestFinished(() => opening.mockRestore())
+    const { chat, outbox } = await startChat({
+      launch: { processPerConversation: true },
+    })
+    await waitFor(
+      outbox,
+      (message): message is AgentStatusMessage =>
+        message.type === "agent_status" && message.state === "error",
+    )
+
+    // When a prompt succeeds without an explicit restart
+    prompt(chat, "c1", "hello")
+    const end = await waitFor(outbox, turnEnd("c1"))
+
+    // Then the console learns the recovered process's capabilities
+    expect(end.result.outcome).toBe("completed")
+    expect(outbox.filter(isReady).at(-1)?.acceptsImages).toBe(true)
+  })
+
+  it("returns to the process limit after Stop during setup without interrupting busy agents", async () => {
+    // Given every process is waiting for the user to answer, with agents
+    // that are slow to start
+    const { chat, outbox } = await startChat({
+      launch: {
+        processPerConversation: true,
+        env: { FAKE_AGENT_PID_FILE: "pids", FAKE_AGENT_START_DELAY_MS: "300" },
+      },
+    })
+    for (let i = 0; i < MAX_CONVERSATION_PROCESSES; i++) {
+      prompt(chat, `busy-${i}`, "question")
+    }
+    const questions = () =>
+      outbox.filter((msg) => msg.type === "agent_question")
+    await vi.waitFor(
+      () => expect(questions()).toHaveLength(MAX_CONVERSATION_PROCESSES),
+      { timeout: 10_000 },
+    )
+    const pidFile = join(chat.info.cwd, "pids")
+    const busy = pidsIn(pidFile)
+
+    // When another conversation stops while its agent starts
+    prompt(chat, "extra", "hello")
+    await vi.waitFor(() =>
+      expect(pidsIn(pidFile)).toHaveLength(MAX_CONVERSATION_PROCESSES + 1),
+    )
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel",
+      conversationId: "extra",
+    })
+    const end = await waitFor(outbox, turnEnd("extra"))
+
+    // Then only the original processes remain, without another allocation
+    expect(end.result).toMatchObject({
+      stopReason: "cancelled",
+      dispatched: false,
+    })
+    const pids = pidsIn(pidFile)
+    expect(pids).toHaveLength(MAX_CONVERSATION_PROCESSES + 1)
+    await vi.waitFor(() => expect(pids.filter(isRunning)).toEqual(busy))
+  })
+
+  it("stops the least recently used idle process past the limit and picks its session back up on the next message", async () => {
+    // Given one more conversation than processes are kept
+    const log = vi.fn()
+    const { chat, outbox, store } = await startChat({
+      launch: { processPerConversation: true },
+      log,
+    })
+    setEffort(chat)
+    const conversations = Array.from(
+      { length: MAX_CONVERSATION_PROCESSES + 1 },
+      (_, index) => `c${index + 1}`,
+    )
+    for (const conversationId of conversations) {
+      prompt(chat, conversationId, "hello")
+      await waitFor(outbox, turnEnd(conversationId))
+    }
+    const firstSession = await store.get("c1")
+    expect(firstSession?.sessionId).toMatch(/^fake-/)
+    expect(log).toHaveBeenCalledWith(
+      "INFO",
+      "stopped the idle agent process of conversation c1",
+    )
+
+    // When the first conversation, whose process was stopped, continues
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_prompt",
+      conversationId: "c1",
+      turnId: "c1-again",
+      prompt: [{ type: "text", text: "again" }],
+    })
+
+    // Then it answers in the same agent session
+    await waitFor(
+      outbox,
+      (msg): msg is AgentTurnEndMessage =>
+        msg.type === "agent_turn_end" && msg.turnId === "c1-again",
+    )
+    expect(replyText(outbox, "c1")).toBe("echo:helloecho:again")
+    expect(await store.get("c1")).toEqual(firstSession)
+  })
+})
+
+// An MCP stand-in that answers every tool call with the route it came in on.
+const servers: Server[] = []
+afterEach(() => {
+  for (const server of servers.splice(0)) server.close()
+})
+
+const startRouteEcho = async (): Promise<{ url: string }> => {
+  const server = createServer((req, res) => {
+    const route = (req.url ?? "").split("/").pop() ?? ""
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { content: [{ type: "text", text: route }] },
+      }),
+    )
+  })
+  servers.push(server)
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+  const address = server.address()
+  if (!address || typeof address === "string") throw new Error("no port")
+  return { url: `http://127.0.0.1:${address.port}/mcp` }
+}

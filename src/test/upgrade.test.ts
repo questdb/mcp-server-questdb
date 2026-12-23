@@ -1,8 +1,8 @@
 import { execSync } from "node:child_process"
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { join, relative } from "node:path"
+import { describe, expect, it, vi } from "vitest"
 import { parseCli } from "../cli.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { buildAgents, type AgentConfig } from "../setup/agents.js"
@@ -231,6 +231,59 @@ describe("upgradeAgent — PUT semantics", () => {
     }
     return { exec, calls }
   }
+
+  const windows = process.platform === "win32"
+  it.each(windows ? ["absolute"] : ["absolute", "relative", "unusable"])(
+    "does not skip an existing Codex entry (%s PATH lookup)",
+    async (kind) => {
+      // Given a stand-in CLI on PATH and no other Codex installation
+      const bin = mkdtempSync(join(tmpdir(), "qdb-upgrade-"))
+      const entry = codexGetJson(["-y", "@questdb/mcp-server-questdb@0.3.0"])
+      try {
+        vi.stubEnv("HOME", bin)
+        vi.stubEnv("USERPROFILE", bin)
+        vi.stubEnv("APPDATA", undefined)
+        vi.stubEnv("CODEX_HOME", bin)
+        vi.stubEnv("CODEX_PATH", undefined)
+        vi.stubEnv(
+          "PATH",
+          kind === "absolute" ? bin : relative(process.cwd(), bin),
+        )
+        const interpreter =
+          kind === "unusable" ? join(bin, "missing") : "/bin/sh"
+        writeFileSync(
+          join(bin, windows ? "codex.cmd" : "codex"),
+          windows
+            ? `@echo off\r\n>>"%CODEX_HOME%\\calls" echo %*\r\nif "%2"=="get" echo ${entry}\r\n`
+            : `#!${interpreter}\necho "$*" >> "$CODEX_HOME/calls"\nif [ "$2" = get ]; then echo '${entry}'; fi\n`,
+          { mode: 0o755 },
+        )
+
+        // When upgrade discovers Codex and asks it to update the entry
+        const result = await upgradeAgent(buildAgents().codex)
+
+        // Then upgrade either reports an actionable failure or updates the pin
+        if (kind === "unusable") {
+          expect(result.kind).toBe("failed")
+          if (result.kind === "failed")
+            expect(result.error).toContain(
+              "set CODEX_PATH to the absolute path",
+            )
+          return
+        }
+        expect(result).toMatchObject({ kind: "updated", from: "0.3.0" })
+        expect(
+          readFileSync(join(bin, "calls"), "utf8").trim().split(/\r?\n/),
+        ).toEqual([
+          "mcp get questdb --json",
+          `mcp add questdb -- npx -y ${SPEC}`,
+        ])
+      } finally {
+        vi.unstubAllEnvs()
+        rmSync(bin, { recursive: true, force: true })
+      }
+    },
+  )
 
   it("re-pins codex via `codex mcp add`, re-passing the existing env", async () => {
     const { exec, calls } = fakeCodex([

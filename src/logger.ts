@@ -27,11 +27,19 @@ const safeISOTimestamp = (): string => {
   }
 }
 
+export type LoggerOptions = {
+  // The most detailed level also written to stderr; the log file gets every
+  // enabled level. Without a log file, stderr gets every enabled level.
+  stderrLevel?: LogLevel
+}
+
 export class Logger {
   private filePath: string | null = null
   private levelThreshold: number = LOG_LEVEL_ORDER.INFO
+  private readonly stderrThreshold: number
 
-  constructor() {
+  constructor({ stderrLevel = "DEBUG" }: LoggerOptions = {}) {
+    this.stderrThreshold = LOG_LEVEL_ORDER[stderrLevel]
     this.initLevel()
     this.initFile()
   }
@@ -40,7 +48,8 @@ export class Logger {
     if (!this.isLevelEnabled(level)) return
     const body = args.map(this.formatArg).join(" ")
     const line = this.formatLine(level, body)
-    this.writeStderrSync(line)
+    const toStderr = LOG_LEVEL_ORDER[level] <= this.stderrThreshold
+    if (toStderr || !this.filePath) this.writeStderrSync(line)
     if (this.filePath) {
       try {
         appendFileSync(this.filePath, line)
@@ -55,6 +64,7 @@ export class Logger {
             }); disabled`,
           ),
         )
+        if (!toStderr) this.writeStderrSync(line)
       }
     }
   }
