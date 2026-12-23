@@ -1,5 +1,23 @@
-import { readFileSync, statSync } from "node:fs"
-import { extname, isAbsolute, resolve } from "node:path"
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import {
+  basename,
+  dirname,
+  extname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from "node:path"
 import { fileURLToPath } from "node:url"
 import { MAX_INLINE_IMAGE_CHARS } from "./agentContent.js"
 
@@ -18,12 +36,20 @@ const IMAGE_TYPES: Record<string, string> = {
 
 // Base64 grows a file by a third.
 const MAX_IMAGE_BYTES = Math.floor((MAX_INLINE_IMAGE_CHARS * 3) / 4)
+const READ_CHUNK_BYTES = 64 * 1024
+const OPEN_FLAGS =
+  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
 
-// What a reply's text is read as: an image or a link (agents link the image
-// files they save as often as they show them), a run of backticks that may
-// open or close inline code, or a line end.
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+const GIF87A_MAGIC = Buffer.from("GIF87a", "ascii")
+const GIF89A_MAGIC = Buffer.from("GIF89a", "ascii")
+const RIFF_MAGIC = Buffer.from("RIFF", "ascii")
+const WEBP_MAGIC = Buffer.from("WEBP", "ascii")
+
+// What a reply's text is read as: an explicit markdown image, a run of
+// backticks that may open or close inline code, or a line end.
 const TOKEN =
-  /(!?)\[([^[\]\n]*)\]\([ \t]*(<[^>\n]+>|[^)\s]+)([ \t]+"[^"\n]*")?[ \t]*\)|`+|\n/g
+  /!\[([^[\]\n]*)\]\([ \t]*(<[^>\n]+>|[^)\s]+)([ \t]+"[^"\n]*")?[ \t]*\)|`+|\n/g
 
 // A line that opens a fenced code block: three or more backticks or tildes,
 // indented any amount as in a list item; a backtick fence's info string has
@@ -56,9 +82,14 @@ const isNetworkPath = (path: string): boolean => /^[\\/]{2}/.test(path)
 // reads like a URL scheme.
 const isDrivePath = (ref: string): boolean => /^[a-z]:[\\/]/i.test(ref)
 
-// The file a markdown image or link points at on this machine; null for a web,
-// an inline or a network one.
-const localPathOf = (target: string, cwd: string): string | null => {
+type LocalTarget = {
+  path: string
+  relativeToCwd: boolean
+}
+
+// The file a markdown image points at on this machine; null for a web, an
+// inline or a network one.
+const localPathOf = (target: string, cwd: string): LocalTarget | null => {
   const ref = target.startsWith("<") ? target.slice(1, -1) : target
   if (/^(https?|data):/i.test(ref)) return null
   if (/^file:/i.test(ref)) {
@@ -66,7 +97,7 @@ const localPathOf = (target: string, cwd: string): string | null => {
       const url = new URL(ref)
       if (url.hostname !== "" && url.hostname !== "localhost") return null
       const path = fileURLToPath(url)
-      return isNetworkPath(path) ? null : path
+      return isNetworkPath(path) ? null : { path, relativeToCwd: false }
     } catch {
       return null
     }
@@ -77,59 +108,150 @@ const localPathOf = (target: string, cwd: string): string | null => {
   try {
     const path = decodeURIComponent(ref)
     if (isNetworkPath(path)) return null
-    return isAbsolute(path) ? path : resolve(cwd, path)
+    return isAbsolute(path)
+      ? { path, relativeToCwd: false }
+      : { path: resolve(cwd, path), relativeToCwd: true }
   } catch {
     return null
   }
 }
 
-// The image a local file holds, as a data URL; null when it is missing, too
-// large or not an image. Only a regular file is read: a FIFO or a device
-// would block the bridge or never end.
-const imageDataOf = (path: string): string | null => {
+const canonicalRoot = (dir: string): string | null => {
+  if (!dir) return null
+  try {
+    return realpathSync(dir)
+  } catch {
+    return null
+  }
+}
+
+const isWithinRoot = (candidate: string, root: string): boolean => {
+  const rel = relative(root, candidate)
+  if (rel === "") return true
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+const allowedRootsFor = (cwd: string, relativeToCwd: boolean): string[] => {
+  const roots: string[] = []
+  const canonicalCwd = canonicalRoot(cwd)
+  if (canonicalCwd) roots.push(canonicalCwd)
+  if (!relativeToCwd) {
+    const canonicalTmp = canonicalRoot(tmpdir())
+    if (canonicalTmp && !roots.includes(canonicalTmp)) roots.push(canonicalTmp)
+  }
+  return roots
+}
+
+const readBounded = (fd: number, maxBytes: number): Buffer | null => {
+  const chunks: Buffer[] = []
+  let total = 0
+  const limit = maxBytes + 1
+  while (total < limit) {
+    const want = Math.min(READ_CHUNK_BYTES, limit - total)
+    const chunk = Buffer.allocUnsafe(want)
+    const bytesRead = readSync(fd, chunk, 0, want, total)
+    if (bytesRead <= 0) break
+    total += bytesRead
+    if (total > maxBytes) return null
+    chunks.push(bytesRead === want ? chunk : chunk.subarray(0, bytesRead))
+  }
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total)
+}
+
+const matchesImageMagic = (type: string, bytes: Buffer): boolean => {
+  switch (type) {
+    case "image/png":
+      return bytes.length >= 8 && bytes.subarray(0, 8).equals(PNG_MAGIC)
+    case "image/jpeg":
+      return (
+        bytes.length >= 3 &&
+        bytes[0] === 0xff &&
+        bytes[1] === 0xd8 &&
+        bytes[2] === 0xff
+      )
+    case "image/gif":
+      return (
+        bytes.length >= 6 &&
+        (bytes.subarray(0, 6).equals(GIF87A_MAGIC) ||
+          bytes.subarray(0, 6).equals(GIF89A_MAGIC))
+      )
+    case "image/webp":
+      return (
+        bytes.length >= 12 &&
+        bytes.subarray(0, 4).equals(RIFF_MAGIC) &&
+        bytes.subarray(8, 12).equals(WEBP_MAGIC)
+      )
+    default:
+      return false
+  }
+}
+
+// The image a local file holds, as a data URL; null when it is outside the
+// allowed roots, a symlink, missing, too large, or its bytes do not match its
+// declared image type. Only a regular file is read via a bounded fd read.
+const imageDataOf = (target: LocalTarget, cwd: string): string | null => {
+  const { path, relativeToCwd } = target
+  if (/[\\/]$/.test(path)) return null
   const type = IMAGE_TYPES[extname(path).toLowerCase()]
   if (!type) return null
+  const roots = allowedRootsFor(cwd, relativeToCwd)
+  if (roots.length === 0) return null
+  let fd: number | null = null
   try {
-    const stats = statSync(path)
+    const canonicalParent = realpathSync(dirname(path))
+    if (!roots.some((root) => isWithinRoot(canonicalParent, root))) return null
+    const canonicalPath = join(canonicalParent, basename(path))
+    const lstat = lstatSync(canonicalPath)
+    if (lstat.isSymbolicLink() || !lstat.isFile()) return null
+    fd = openSync(canonicalPath, OPEN_FLAGS)
+    const stats = fstatSync(fd)
     if (!stats.isFile() || stats.size > MAX_IMAGE_BYTES) return null
-    return `data:${type};base64,${readFileSync(path).toString("base64")}`
+    const bytes = readBounded(fd, MAX_IMAGE_BYTES)
+    if (!bytes || !matchesImageMagic(type, bytes)) return null
+    return `data:${type};base64,${bytes.toString("base64")}`
   } catch {
     return null
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // Ignore close errors.
+      }
+    }
   }
 }
 
-// An image the reply shows or links, written in as data; one that is missing,
-// too large or not an image stays as the agent wrote it.
+// An image the reply shows, written in as data; one that is outside allowed
+// roots, missing, too large or not an image stays as the agent wrote it.
 const inlineImage = (
   whole: string,
   label: string,
   target: string,
   cwd: string,
 ): string => {
-  const path = localPathOf(target, cwd)
-  const data = path ? imageDataOf(path) : null
+  const resolved = localPathOf(target, cwd)
+  const data = resolved ? imageDataOf(resolved, cwd) : null
   return data ? `![${label}](${data})` : whole
 }
 
-// How much of a reply's tail may wait for the rest of an image, a link, a
-// line or inline code.
+// How much of a reply's tail may wait for the rest of an image, a line or
+// inline code.
 const MAX_HELD_CHARS = 4_000
 
-// Whether the tail of a reply from its last "[" may still become an image or
-// a link; one that is complete, or cannot be one, need not wait.
-const mayBecomeLink = (tail: string): boolean =>
+// Whether the tail of a reply from its last "![" may still become an image;
+// one that is complete, or cannot be one, need not wait.
+const mayBecomeImage = (tail: string): boolean =>
   tail.length < MAX_HELD_CHARS &&
-  !/^!?\[[^\]\n]*\]\([^)\n]*\)/.test(tail) &&
-  !/^!?\[[^\]\n]*(\n|\][^(]|\]\([^)]*\n)/.test(tail)
+  !/^!\[[^\]\n]*\]\([^)\n]*\)/.test(tail) &&
+  !/^!\[[^\]\n]*(\n|\][^(]|\]\([^)]*\n)/.test(tail)
 
-// Where an unfinished image or link may start in the text from `from` to
-// `to`; -1 when none may. A lone "!" at the end may start an image.
-const unfinishedLinkAt = (all: string, from: number, to: number): number => {
-  const found = all.slice(from, to).lastIndexOf("[")
-  const bracket = found < 0 ? -1 : from + found
-  const start =
-    bracket > from && all[bracket - 1] === "!" ? bracket - 1 : bracket
-  if (start >= 0 && mayBecomeLink(all.slice(start))) return start
+// Where an unfinished image may start in the text from `from` to `to`; -1
+// when none may. A lone "!" at the end may start an image.
+const unfinishedImageAt = (all: string, from: number, to: number): number => {
+  const found = all.slice(from, to).lastIndexOf("![")
+  const start = found < 0 ? -1 : from + found
+  if (start >= 0 && mayBecomeImage(all.slice(start))) return start
   return to === all.length && to > from && all.endsWith("!") ? to - 1 : -1
 }
 
@@ -207,10 +329,10 @@ const inlineOutsideCode = (
     TOKEN.lastIndex = i
     const token = TOKEN.exec(all)
     const at = token ? token.index : all.length
-    const link = final ? -1 : unfinishedLinkAt(all, i, at)
-    if (link >= 0) {
-      text += all.slice(i, link)
-      return holdFrom(link)
+    const image = final ? -1 : unfinishedImageAt(all, i, at)
+    if (image >= 0) {
+      text += all.slice(i, image)
+      return holdFrom(image)
     }
     text += all.slice(i, at)
     if (!token) {
@@ -237,14 +359,14 @@ const inlineOutsideCode = (
       lineStart = false
       continue
     }
-    text += inlineImage(token[0], token[2], token[3], cwd)
+    text += inlineImage(token[0], token[1], token[2], cwd)
     i = end
     lineStart = false
   }
   return { text, rest: "", position: { fence, lineStart } }
 }
 
-// The reply with each local image it shows or links written in as data.
+// The reply with each local image it shows written in as data.
 export const inlineLocalImages = (text: string, cwd: string): string =>
   inlineOutsideCode(text, REPLY_START, cwd, true).text
 

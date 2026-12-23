@@ -1,14 +1,24 @@
 import { execFileSync, spawn } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { MAX_INLINE_IMAGE_CHARS } from "../agent/agentContent.js"
 import { inlineLocalImages, LocalImageStream } from "../agent/localImages.js"
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 const PNG_DATA = `data:image/png;base64,${PNG.toString("base64")}`
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0])
+const GIF87A = Buffer.from("GIF87a\x01\x00", "binary")
+const GIF89A = Buffer.from("GIF89a\x01\x00", "binary")
+const WEBP = Buffer.from("RIFF\x04\x00\x00\x00WEBP", "ascii")
 
 describe("inlineLocalImages", () => {
   let dir: string
@@ -20,7 +30,10 @@ describe("inlineLocalImages", () => {
     writeFileSync(join(dir, "notes.txt"), "not an image")
   })
 
-  afterEach(() => rmSync(dir, { recursive: true, force: true }))
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    rmSync(dir, { recursive: true, force: true })
+  })
 
   it("writes in an image the reply shows by its path", () => {
     // Given
@@ -47,15 +60,15 @@ describe("inlineLocalImages", () => {
     expect(text).toBe(`![a](${PNG_DATA}) ![b](${PNG_DATA}) ![c](${PNG_DATA})`)
   })
 
-  it("shows an image the reply links to", () => {
+  it("leaves plain markdown links to local images as written", () => {
     // Given
     const path = join(dir, "out", "chart.png")
 
     // When
-    const text = inlineLocalImages(`[Open the chart](${path})`, "/")
+    const text = inlineLocalImages(`[Open the chart](${path})`, dir)
 
     // Then
-    expect(text).toBe(`![Open the chart](${PNG_DATA})`)
+    expect(text).toBe(`[Open the chart](${path})`)
   })
 
   it.skipIf(process.platform === "win32")(
@@ -98,16 +111,90 @@ describe("inlineLocalImages", () => {
 
   it("leaves an image too large to keep with the conversation", () => {
     // Given
-    writeFileSync(
-      join(dir, "big.png"),
-      Buffer.alloc(Math.ceil(MAX_INLINE_IMAGE_CHARS * 0.75) + 1),
-    )
+    const oversize = Buffer.alloc(Math.ceil(MAX_INLINE_IMAGE_CHARS * 0.75) + 1)
+    PNG.copy(oversize)
+    writeFileSync(join(dir, "big.png"), oversize)
 
     // When
     const text = inlineLocalImages("![big](big.png)", dir)
 
     // Then
     expect(text).toBe("![big](big.png)")
+  })
+
+  it("confines images to cwd and tmpdir, rejects symlinks, and validates magic bytes", () => {
+    // Given workspace, tmpdir, and outside directories plus invalid/symlinked files
+    const workspace = join(dir, "workspace")
+    const tempRoot = join(dir, "tmp-real")
+    const outside = join(dir, "outside")
+    mkdirSync(workspace)
+    mkdirSync(tempRoot)
+    mkdirSync(outside)
+    const tempEnv =
+      process.platform === "win32" ? tempRoot : join(dir, "tmp-link")
+    if (process.platform !== "win32") symlinkSync(tempRoot, tempEnv)
+    vi.stubEnv("TMPDIR", tempEnv)
+    vi.stubEnv("TMP", tempEnv)
+    vi.stubEnv("TEMP", tempEnv)
+
+    writeFileSync(join(workspace, "a.png"), PNG)
+    writeFileSync(join(workspace, "b.jpg"), JPEG)
+    writeFileSync(join(workspace, "c.gif"), GIF87A)
+    writeFileSync(join(workspace, "d.gif"), GIF89A)
+    writeFileSync(join(workspace, "e.webp"), WEBP)
+    writeFileSync(join(tempRoot, "tmp.png"), PNG)
+    writeFileSync(join(outside, "secret.png"), PNG)
+    writeFileSync(join(workspace, "fake.png"), "SYNTHETIC_NON_IMAGE_DATA")
+    writeFileSync(join(workspace, "wrong.png"), JPEG)
+    writeFileSync(join(workspace, "audio.webp"), "RIFF\x04\x00\x00\x00WAVE")
+    if (process.platform !== "win32") {
+      symlinkSync(join(outside, "secret.png"), join(workspace, "link-out.png"))
+      symlinkSync(join(workspace, "a.png"), join(workspace, "link-in.png"))
+      symlinkSync(outside, join(workspace, "dir-out"))
+    }
+
+    const valid = [
+      "![png](a.png)",
+      "![jpg](b.jpg)",
+      "![gif87](c.gif)",
+      "![gif89](d.gif)",
+      "![webp](e.webp)",
+      `![tmp](${join(tempEnv, "tmp.png")})`,
+    ].join("\n")
+    const rejected = [
+      "[plain](a.png)",
+      "![traverse](../outside/secret.png)",
+      `![outside](${join(outside, "secret.png")})`,
+      `![outside-url](${pathToFileURL(join(outside, "secret.png")).href})`,
+      "![fake](fake.png)",
+      "![wrong](wrong.png)",
+      "![wav](audio.webp)",
+      ...(process.platform === "win32"
+        ? []
+        : [
+            "![link-out](link-out.png)",
+            "![link-in](link-in.png)",
+            "![dir-out](dir-out/secret.png)",
+          ]),
+    ].join("\n")
+
+    // When inlining valid and rejected image references
+    const validOut = inlineLocalImages(valid, workspace)
+    const rejectedOut = inlineLocalImages(rejected, workspace)
+
+    // Then valid images inside workspace or tmpdir are inlined with matching MIME types
+    expect(validOut).toBe(
+      [
+        `![png](${PNG_DATA})`,
+        `![jpg](data:image/jpeg;base64,${JPEG.toString("base64")})`,
+        `![gif87](data:image/gif;base64,${GIF87A.toString("base64")})`,
+        `![gif89](data:image/gif;base64,${GIF89A.toString("base64")})`,
+        `![webp](data:image/webp;base64,${WEBP.toString("base64")})`,
+        `![tmp](${PNG_DATA})`,
+      ].join("\n"),
+    )
+    // And plain links, out-of-root paths, symlinks, and non-matching bytes stay literal
+    expect(rejectedOut).toBe(rejected)
   })
 })
 
@@ -119,7 +206,10 @@ describe("LocalImageStream", () => {
     writeFileSync(join(dir, "chart.png"), PNG)
   })
 
-  afterEach(() => rmSync(dir, { recursive: true, force: true }))
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    rmSync(dir, { recursive: true, force: true })
+  })
 
   it("holds an image split between pieces until it is complete", () => {
     // Given
@@ -150,7 +240,7 @@ describe("LocalImageStream", () => {
     expect(rest).toBe("![half](chart")
   })
 
-  it("holds a link split between pieces until it is complete", () => {
+  it("leaves a split plain markdown link as written", () => {
     // Given
     const stream = new LocalImageStream(dir)
 
@@ -160,7 +250,8 @@ describe("LocalImageStream", () => {
     )
 
     // Then
-    expect(pieces).toEqual(["Saved: ", "", `![the chart](${PNG_DATA}).`])
+    expect(pieces).toEqual(["Saved: [the ch", "art](chart.png", ")."])
+    expect(stream.flush()).toBe("")
   })
 
   it.each([
@@ -202,22 +293,22 @@ describe("LocalImageStream", () => {
     expect(streamed).toBe(whole)
   })
 
-  it("does not hold text after a bracket that is not an image or a link", () => {
+  it("does not hold text after a bracket that is not an image", () => {
     // Given
     const stream = new LocalImageStream(dir)
 
     // When
-    const pieces = ["Wow![not an image] and ", "rows[0", "] more\n", "[x"].map(
+    const pieces = ["Wow![not an image] and ", "rows[0", "] more\n", "![x"].map(
       (piece) => stream.push(piece),
     )
 
     // Then
     expect(pieces).toEqual([
       "Wow![not an image] and ",
-      "rows",
-      "[0] more\n",
+      "rows[0",
+      "] more\n",
       "",
     ])
-    expect(stream.flush()).toBe("[x")
+    expect(stream.flush()).toBe("![x")
   })
 })

@@ -1208,7 +1208,10 @@ describe("AgentChat", () => {
     const folder = mkdtempSync(join(tmpdir(), "agent-image-"))
     folders.push(folder)
     const path = join(folder, "chart.png")
-    writeFileSync(path, Buffer.from("png bytes"))
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ])
+    writeFileSync(path, pngBytes)
     const { chat, outbox } = await startChat({
       launch: { env: { FAKE_AGENT_IMAGE_PATH: path } },
     })
@@ -1218,17 +1221,15 @@ describe("AgentChat", () => {
     prompt(chat, "c1", "mdimages")
     await waitFor(outbox, turnEnd("c1"))
 
-    // Then the console gets the image itself, and web images stay links
+    // Then explicit markdown images are inlined while plain links and web images stay links
     const reply = replyText(outbox, "c1")
     expect(reply).toContain(
-      `Local: ![heat](data:image/png;base64,${Buffer.from("png bytes").toString("base64")})`,
+      `Local: ![heat](data:image/png;base64,${pngBytes.toString("base64")})`,
     )
-    expect(reply).toContain(
-      `![Open the chart](data:image/png;base64,${Buffer.from("png bytes").toString("base64")})`,
-    )
+    expect(reply).toContain(`[Open the chart](${path})`)
+    expect(reply).not.toContain("![Open the chart]")
     expect(reply).toContain("![logo](https://questdb.com/img/logo.png)")
     expect(reply).toContain("[Open data-url.txt](/private/tmp/data-url.txt)")
-    expect(reply).not.toContain(path)
   })
 
   it("shows a message the agent sends twice in a row once", async () => {
@@ -1253,7 +1254,9 @@ describe("AgentChat", () => {
     const folder = mkdtempSync(join(tmpdir(), "agent-fence-image-"))
     folders.push(folder)
     const imagePath = join(folder, "chart.png")
-    const pngBytes = Buffer.from("png bytes")
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ])
     writeFileSync(imagePath, pngBytes)
     const app = acp
       .agent()
