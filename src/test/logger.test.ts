@@ -1,4 +1,12 @@
-import { mkdtempSync, readFileSync, rmSync, writeSync } from "node:fs"
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
@@ -51,5 +59,31 @@ it.each([
     expect(readFileSync(join(dir, "bridge.log"), "utf8")).toMatch(
       /\[INFO\] paired\n.*\[WARN\] slow\n$/,
     )
+  },
+)
+
+it.skipIf(process.platform === "win32")(
+  "creates log directories with 0o700 and log files with 0o600",
+  () => {
+    // Given a nested log directory that does not exist yet and a pre-existing loose file
+    const nestedDir = join(dir, "restricted")
+    const logFile = join(nestedDir, "bridge.log")
+    vi.stubEnv("LOG_PATH", logFile)
+
+    // When the logger initializes and writes a log entry
+    const logger = new Logger()
+    logger.log("INFO", "started")
+
+    // Then the created directory is 0o700 and the log file is 0o600
+    expect(statSync(nestedDir).mode & 0o777).toBe(0o700)
+    expect(statSync(logFile).mode & 0o777).toBe(0o600)
+
+    // And a pre-existing world-readable log file is tightened to 0o600
+    const existing = join(dir, "existing.log")
+    writeFileSync(existing, "")
+    chmodSync(existing, 0o644)
+    vi.stubEnv("LOG_PATH", existing)
+    new Logger()
+    expect(statSync(existing).mode & 0o777).toBe(0o600)
   },
 )

@@ -1,5 +1,7 @@
 import {
   appendFileSync,
+  chmodSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   statSync,
@@ -10,6 +12,8 @@ import { dirname, join as joinPath } from "node:path"
 import type { Log, LogLevel } from "./types.js"
 
 const DEFAULT_LOG_DIR = "/tmp/questdb-mcp-bridge"
+const LOG_DIR_MODE = 0o700
+const LOG_FILE_MODE = 0o600
 const MAX_LOG_FILES = 10
 
 const LOG_LEVEL_ORDER: Record<LogLevel, number> = {
@@ -52,7 +56,7 @@ export class Logger {
     if (toStderr || !this.filePath) this.writeStderrSync(line)
     if (this.filePath) {
       try {
-        appendFileSync(this.filePath, line)
+        appendFileSync(this.filePath, line, { mode: LOG_FILE_MODE })
       } catch (err) {
         const failedPath = this.filePath
         this.filePath = null
@@ -74,7 +78,7 @@ export class Logger {
     this.writeStderrSync(line)
     if (this.filePath) {
       try {
-        appendFileSync(this.filePath, line)
+        appendFileSync(this.filePath, line, { mode: LOG_FILE_MODE })
       } catch (err) {
         void err
       }
@@ -140,19 +144,32 @@ export class Logger {
   }
 
   private buildDefaultPath(): string {
-    return joinPath(
-      DEFAULT_LOG_DIR,
-      `${safeISOTimestamp()}-${process.pid}.log`,
-    )
+    return joinPath(DEFAULT_LOG_DIR, `${safeISOTimestamp()}-${process.pid}.log`)
   }
 
   private tryOpenFile(path: string): Error | null {
     try {
-      mkdirSync(dirname(path), { recursive: true })
-      appendFileSync(path, "")
+      const dir = dirname(path)
+      mkdirSync(dir, { recursive: true, mode: LOG_DIR_MODE })
+      if (dir === DEFAULT_LOG_DIR) {
+        this.tightenMode(dir, LOG_DIR_MODE, "dir")
+      }
+      appendFileSync(path, "", { mode: LOG_FILE_MODE })
+      this.tightenMode(path, LOG_FILE_MODE, "file")
       return null
     } catch (err) {
       return err instanceof Error ? err : new Error(String(err))
+    }
+  }
+
+  private tightenMode(path: string, mode: number, kind: "dir" | "file"): void {
+    if (process.platform === "win32") return
+    try {
+      const stats = lstatSync(path)
+      if (kind === "dir" ? !stats.isDirectory() : !stats.isFile()) return
+      chmodSync(path, mode)
+    } catch {
+      // Ignore permission tightening failures on unsupported filesystems.
     }
   }
 

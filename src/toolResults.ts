@@ -67,7 +67,7 @@ export const toolResultLogContent = (
   if (name === "get_pairing_credentials")
     return safePairingCredentialsSummary(content)
   return JSON.stringify(
-    content.map((item) => {
+    scopedToolContent(name, content).map((item) => {
       if (item.type === "image") {
         return {
           type: item.type,

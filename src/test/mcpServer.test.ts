@@ -3,6 +3,7 @@ import { dispatchToolCall } from "../mcpServer.js"
 import {
   safePairingCredentialsSummary,
   scopedToolContent,
+  toolResultLogContent,
   withoutQueryRows,
 } from "../toolResults.js"
 import type { Log, ToolResultPayload } from "../types.js"
@@ -361,5 +362,31 @@ describe("dispatchToolCall — request handler", () => {
       expect(scopedToolContent(name, content)).toEqual(content)
     }
     expect(scopedToolContent("get_tables", content)).toEqual([])
+  })
+
+  it("redacts run_query rows in toolResultLogContent even with a trailing workspace digest", () => {
+    // Given raw browser run_query content with rows and an unstripped <since_last_check> block
+    const metadata = {
+      type: "dql",
+      columns: [{ name: "symbol", type: "SYMBOL" }],
+      returned_count: 1,
+    }
+    const body = JSON.stringify({ ...metadata, rows: [["PRIVATE_SYMBOL"]] })
+    const notice =
+      "[Permissions updated since last call: read=true, write=false.]"
+    const digest =
+      "<since_last_check>\n  active_buffer: PRIVATE_NOTEBOOK\n</since_last_check>"
+    const raw = okText(`${notice}\n\n${body}\n\n${digest}`).content
+
+    // When formatting the tool result for DEBUG logs directly
+    const logged = toolResultLogContent("run_query", raw)
+
+    // Then both rows and the trailing digest are omitted while metadata remains
+    expect(logged).toBe(
+      JSON.stringify(
+        okText(`${notice}\n\n${JSON.stringify(metadata)}`).content,
+      ),
+    )
+    expect(logged).not.toMatch(/PRIVATE_SYMBOL|PRIVATE_NOTEBOOK/)
   })
 })
