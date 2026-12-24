@@ -1,10 +1,13 @@
+import { createHash } from "node:crypto"
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -24,7 +27,13 @@ import {
 import { questionAnswerError } from "../agentProtocol.js"
 import { describeAgentError } from "../agent/agentErrors.js"
 import {
+  agentInstallOf,
+  isAgentInstalled,
+  type AgentInstall,
+} from "../agent/agentInstaller.js"
+import {
   agentFlag,
+  AgentNotRunnable,
   ALL_AGENT_IDS,
   resolveAgentLaunch,
   type AgentLaunch,
@@ -1634,6 +1643,317 @@ describe("the Cursor preset", () => {
 
     // Then
     await expect(resolving).rejects.toThrow(/Could not find Cursor/)
+  })
+})
+
+describe("the Pi preset", () => {
+  const PI_PACKAGE = join("@earendil-works", "pi-coding-agent")
+  const originalNodeVersion = Object.getOwnPropertyDescriptor(
+    process.versions,
+    "node",
+  )
+  const folders: string[] = []
+
+  afterEach(() => {
+    if (originalNodeVersion) {
+      Object.defineProperty(process.versions, "node", originalNodeVersion)
+    }
+    vi.unstubAllEnvs()
+    for (const folder of folders.splice(0)) {
+      rmSync(folder, { recursive: true, force: true })
+    }
+  })
+
+  const tempDir = (prefix: string): string => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)))
+    folders.push(dir)
+    return dir
+  }
+
+  const stubNodeVersion = (version: string): void => {
+    Object.defineProperty(process.versions, "node", {
+      value: version,
+      writable: false,
+      enumerable: true,
+      configurable: true,
+    })
+  }
+
+  const canonicalJson = (value: unknown): string =>
+    JSON.stringify(value, (_key, v: unknown) => {
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        const record = v as Record<string, unknown>
+        return Object.fromEntries(
+          Object.keys(record)
+            .sort()
+            .map((k) => [k, record[k]]),
+        )
+      }
+      return v
+    })
+
+  const adapterCacheKey = (install: AgentInstall): string => {
+    const digest = createHash("sha256")
+      .update(
+        canonicalJson({
+          package: install.package,
+          version: install.version,
+          packageJson: install.packageJson,
+          packageLock: install.packageLock,
+        }),
+      )
+      .digest("hex")
+      .slice(0, 12)
+    return `${install.version}-${digest}`
+  }
+
+  // Pre-seed the pinned Pi ACP adapter under a temp QUESTDB_MCP_SERVER_HOME so
+  // resolveAgentLaunch exercises the full Pi launch path completely offline.
+  const setupPiEnvironment = (nodeVersion = "22.19.0") => {
+    const home = tempDir("pi-home-")
+    const serverHome = tempDir("pi-server-home-")
+    const root = tempDir("pi-root-")
+    const bin = join(root, "bin")
+    mkdirSync(bin, { recursive: true })
+    const cli = join(bin, process.platform === "win32" ? "pi.exe" : "pi")
+    writeFileSync(cli, "", { mode: 0o755 })
+    if (process.platform !== "win32") chmodSync(cli, 0o755)
+
+    vi.stubEnv("HOME", home)
+    vi.stubEnv("USERPROFILE", home)
+    vi.stubEnv("APPDATA", "")
+    vi.stubEnv("PI_CODING_AGENT_DIR", "")
+    vi.stubEnv("PI_ACP_PI_PACKAGE_DIR", undefined)
+    vi.stubEnv("PATH", bin)
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", serverHome)
+    stubNodeVersion(nodeVersion)
+
+    const install = agentInstallOf("pi")
+    const key = adapterCacheKey(install)
+    const adapterRoot = join(serverHome, "agents", `pi-${key}`)
+    const pkgDir = join(adapterRoot, "node_modules", install.package)
+    const adapterEntry = join(pkgDir, "dist", "index.js")
+    mkdirSync(join(pkgDir, "dist"), { recursive: true })
+    writeFileSync(
+      join(pkgDir, "package.json"),
+      JSON.stringify({ bin: { "pi-acp": "dist/index.js" } }),
+    )
+    writeFileSync(adapterEntry, "")
+    writeFileSync(join(adapterRoot, ".installed"), key)
+    expect(isAgentInstalled("pi", install)).toBe(true)
+
+    return { root, bin, cli, adapterEntry }
+  }
+
+  const writePackageMarker = (pkgDir: string): string => {
+    mkdirSync(pkgDir, { recursive: true })
+    writeFileSync(join(pkgDir, "package.json"), "{}")
+    return pkgDir
+  }
+
+  const resolvePi = (notify = vi.fn()) =>
+    resolveAgentLaunch({ kind: "preset", id: "pi" }, { log: vi.fn(), notify })
+
+  it.each(["21.9.0", "21.20.0", "22.18.0"])(
+    "rejects Node.js %s with AgentNotRunnable before starting the Pi adapter",
+    async (version) => {
+      // Given a runnable Pi CLI on a Node.js version below 22.19
+      setupPiEnvironment(version)
+      const notify = vi.fn()
+
+      // When resolving the Pi preset
+      const error = await resolvePi(notify).catch((err: unknown) => err)
+
+      // Then it fails with AgentNotRunnable and does not invoke adapter installation
+      expect(error).toBeInstanceOf(AgentNotRunnable)
+      expect(error instanceof Error ? error.message : "").toBe(
+        "The Pi ACP adapter requires Node.js 22.19 or later. Update Node.js, then run connect again.",
+      )
+      expect(notify).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(["22.19.0", "24.0.0"])(
+    "accepts Node.js %s and launches the preinstalled Pi adapter",
+    async (version) => {
+      // Given a runnable Pi CLI on a supported Node.js release without a standalone or beside-bin SDK layout
+      const { cli, adapterEntry } = setupPiEnvironment(version)
+      const notify = vi.fn()
+
+      // When resolving the Pi preset
+      const launch = await resolvePi(notify)
+
+      // Then Node runs the pinned adapter and falls back to the CLI path for PI_ACP_PI_PACKAGE_DIR
+      expect(launch).toEqual({
+        id: "pi",
+        label: "Pi",
+        command: process.execPath,
+        args: [adapterEntry],
+        env: {
+          PI_ACP_PI_PACKAGE_DIR: cli,
+          PI_ACP_QUIET_STARTUP: "1",
+        },
+      })
+      expect(notify).not.toHaveBeenCalled()
+    },
+  )
+
+  it("resolves PI_ACP_PI_PACKAGE_DIR from a standalone Pi install layout", async () => {
+    // Given a standalone Pi layout (<root>/bin/pi + <root>/install/current-version + releases/<ver>/...)
+    const { root, bin, adapterEntry } = setupPiEnvironment()
+    const version = "1.2.3-rc.1+build_2"
+    const installs = join(root, "install")
+    mkdirSync(installs, { recursive: true })
+    writeFileSync(join(installs, "current-version"), `  ${version}\n`)
+    const standalonePkg = writePackageMarker(
+      join(installs, "releases", version, "node_modules", PI_PACKAGE),
+    )
+    // Also place a beside-bin package to verify the standalone release takes precedence
+    writePackageMarker(join(bin, "node_modules", PI_PACKAGE))
+    const notify = vi.fn()
+
+    // When resolving the Pi preset
+    const launch = await resolvePi(notify)
+
+    // Then PI_ACP_PI_PACKAGE_DIR points to the standalone release SDK directory
+    expect(launch).toEqual({
+      id: "pi",
+      label: "Pi",
+      command: process.execPath,
+      args: [adapterEntry],
+      env: {
+        PI_ACP_PI_PACKAGE_DIR: standalonePkg,
+        PI_ACP_QUIET_STARTUP: "1",
+      },
+    })
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it.skipIf(process.platform === "win32")(
+    "follows a symlinked Pi launcher when locating the standalone release SDK",
+    async () => {
+      // Given a standalone Pi layout whose launcher is invoked through a symlink on PATH
+      const { root, cli } = setupPiEnvironment()
+      const pathBin = tempDir("pi-symlink-bin-")
+      symlinkSync(cli, join(pathBin, "pi"))
+      vi.stubEnv("PATH", pathBin)
+      const installs = join(root, "install")
+      mkdirSync(installs, { recursive: true })
+      writeFileSync(join(installs, "current-version"), "2.0.0\n")
+      const standalonePkg = writePackageMarker(
+        join(installs, "releases", "2.0.0", "node_modules", PI_PACKAGE),
+      )
+
+      // When resolving the Pi preset
+      const launch = await resolvePi()
+
+      // Then realpathSync resolves the standalone install relative to the link target
+      expect(launch.env.PI_ACP_PI_PACKAGE_DIR).toBe(standalonePkg)
+    },
+  )
+
+  it.each([
+    ["parent directory segment", ".."],
+    ["parent traversal segment", "../other-release"],
+    ["forward slash separator", "nested/1.0.0"],
+    ["backslash separator", "nested\\1.0.0"],
+    ["leading dot", ".1.0.0"],
+    ["whitespace in version", "1.0.0 beta"],
+    ["empty version", "   \n"],
+  ] as const)(
+    "ignores invalid standalone current-version (%s) and never resolves outside install/releases",
+    async (_label, rawVersion) => {
+      // Given an invalid current-version value outside /^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/
+      // with a benign package fixture at the location an unguarded join would resolve to
+      const { root, cli } = setupPiEnvironment()
+      const installs = join(root, "install")
+      const releases = join(installs, "releases")
+      mkdirSync(releases, { recursive: true })
+      writeFileSync(join(installs, "current-version"), `${rawVersion}\n`)
+      const unguardedTarget = writePackageMarker(
+        join(releases, rawVersion.trim(), "node_modules", PI_PACKAGE),
+      )
+
+      // When resolving the Pi preset
+      const launch = await resolvePi()
+
+      // Then the invalid current-version is ignored and never resolves the unguarded target
+      expect(launch.env.PI_ACP_PI_PACKAGE_DIR).not.toBe(unguardedTarget)
+      expect(launch.env.PI_ACP_PI_PACKAGE_DIR).toBe(cli)
+    },
+  )
+
+  it("falls back when the standalone current-version release lacks package.json", async () => {
+    // Given a valid current-version whose release directory is missing package.json
+    const { root, bin, cli } = setupPiEnvironment()
+    const installs = join(root, "install")
+    mkdirSync(join(installs, "releases", "1.0.0", "node_modules", PI_PACKAGE), {
+      recursive: true,
+    })
+    writeFileSync(join(installs, "current-version"), "1.0.0\n")
+
+    // When neither standalone package.json nor beside-bin package exists
+    const withoutBesideBin = await resolvePi()
+    expect(withoutBesideBin.env.PI_ACP_PI_PACKAGE_DIR).toBe(cli)
+
+    // And when a beside-bin npm package exists
+    const npmPkg = writePackageMarker(join(bin, "node_modules", PI_PACKAGE))
+    const withBesideBin = await resolvePi()
+    expect(withBesideBin.env.PI_ACP_PI_PACKAGE_DIR).toBe(npmPkg)
+  })
+
+  it("resolves PI_ACP_PI_PACKAGE_DIR from a beside-bin npm layout", async () => {
+    // Given a Pi CLI with @earendil-works/pi-coding-agent installed beside bin (Windows npm layout)
+    const { bin, adapterEntry } = setupPiEnvironment()
+    const npmPkg = writePackageMarker(join(bin, "node_modules", PI_PACKAGE))
+    const notify = vi.fn()
+
+    // When resolving the Pi preset
+    const launch = await resolvePi(notify)
+
+    // Then PI_ACP_PI_PACKAGE_DIR points to the beside-bin package directory
+    expect(launch).toEqual({
+      id: "pi",
+      label: "Pi",
+      command: process.execPath,
+      args: [adapterEntry],
+      env: {
+        PI_ACP_PI_PACKAGE_DIR: npmPkg,
+        PI_ACP_QUIET_STARTUP: "1",
+      },
+    })
+    expect(notify).not.toHaveBeenCalled()
+  })
+
+  it("lets an explicit PI_ACP_PI_PACKAGE_DIR override take precedence over discovered layouts", async () => {
+    // Given both standalone and beside-bin Pi SDK layouts alongside an explicit env override
+    const { root, bin, adapterEntry } = setupPiEnvironment()
+    const installs = join(root, "install")
+    mkdirSync(installs, { recursive: true })
+    writeFileSync(join(installs, "current-version"), "1.0.0\n")
+    writePackageMarker(
+      join(installs, "releases", "1.0.0", "node_modules", PI_PACKAGE),
+    )
+    writePackageMarker(join(bin, "node_modules", PI_PACKAGE))
+    const overrideDir = join(root, "custom-pi-package")
+    vi.stubEnv("PI_ACP_PI_PACKAGE_DIR", overrideDir)
+    const notify = vi.fn()
+
+    // When resolving the Pi preset
+    const launch = await resolvePi(notify)
+
+    // Then the explicit override wins without interfering with Pi CLI discovery
+    expect(launch).toEqual({
+      id: "pi",
+      label: "Pi",
+      command: process.execPath,
+      args: [adapterEntry],
+      env: {
+        PI_ACP_PI_PACKAGE_DIR: overrideDir,
+        PI_ACP_QUIET_STARTUP: "1",
+      },
+    })
+    expect(notify).not.toHaveBeenCalled()
   })
 })
 
