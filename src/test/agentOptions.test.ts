@@ -122,6 +122,61 @@ describe("parseConnectOptions", () => {
     })
   })
 
+  it.each([
+    [
+      "username and password in argument",
+      ["https://user:pass@localhost:9000"],
+      {},
+      "The console URL must not include credentials.",
+    ],
+    [
+      "username only in argument",
+      ["https://user@localhost:9000"],
+      {},
+      "The console URL must not include credentials.",
+    ],
+    [
+      "password only in argument",
+      ["https://:pass@localhost:9000"],
+      {},
+      "The console URL must not include credentials.",
+    ],
+    [
+      "credentials with non-http scheme in argument",
+      ["ftp://user:pass@localhost:9000"],
+      {},
+      "The console URL must not include credentials.",
+    ],
+    [
+      "username and password in CONSOLE_ORIGIN",
+      [],
+      { CONSOLE_ORIGIN: "https://user:pass@localhost:9000" },
+      "CONSOLE_ORIGIN must not include credentials.",
+    ],
+    [
+      "username only in CONSOLE_ORIGIN",
+      [],
+      { CONSOLE_ORIGIN: "https://user@localhost:9000" },
+      "CONSOLE_ORIGIN must not include credentials.",
+    ],
+  ])(
+    "rejects a console URL with %s without echoing credentials",
+    (_label, args, env, expectedError) => {
+      // When
+      const parsed = parseConnectOptions(args, env, "/")
+
+      // Then
+      expect(parsed).toEqual({
+        kind: "error",
+        error: expectedError,
+      })
+      if (parsed.kind === "error") {
+        expect(parsed.error).not.toContain("user")
+        expect(parsed.error).not.toContain("pass")
+      }
+    },
+  )
+
   it("runs a custom command under the name it is given, in the workspace it is given", () => {
     // When
     const options = connectOptionsOf(

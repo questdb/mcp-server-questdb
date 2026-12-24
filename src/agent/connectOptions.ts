@@ -3,6 +3,7 @@ import { resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { ENV_PORT_PIN, type PortPin } from "../bindWithRetry.js"
 import { parsePort } from "../cli.js"
+import { InvalidConsoleOriginError, parseConsoleUrl } from "../consoleOrigin.js"
 import {
   AGENT_FLAGS,
   AGENT_PRESETS,
@@ -93,6 +94,26 @@ The agent's own tools, like file edits and commands, run without asking.
 Questions the agent asks you appear in the Web Console's AI Assistant.
 `
 
+const consoleUrlErrorOf = (
+  raw: string,
+  source: string,
+  err: InvalidConsoleOriginError,
+): string => {
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    return `${source} '${raw}' is not a URL. Use the Web Console's address, like https://questdb.example.com.`
+  }
+  if (parsed.username || parsed.password) {
+    return `${source} must not include credentials.`
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return `${source} '${raw}' must start with http:// or https://.`
+  }
+  return `${source}: ${err.message}`
+}
+
 // The Web Console's address from the URL the user gave, without its query,
 // fragment or trailing slash; `source` names where it came from, for the
 // error. A console can be served under a path, like https://host/questdb.
@@ -102,14 +123,12 @@ const consoleUrlOf = (
 ): { origin: string; url: string } | { error: string } => {
   let url: URL
   try {
-    url = new URL(raw)
-  } catch {
-    return {
-      error: `${source} '${raw}' is not a URL. Use the Web Console's address, like https://questdb.example.com.`,
+    url = parseConsoleUrl(raw)
+  } catch (err) {
+    if (err instanceof InvalidConsoleOriginError) {
+      return { error: consoleUrlErrorOf(raw, source, err) }
     }
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return { error: `${source} '${raw}' must start with http:// or https://.` }
+    throw err
   }
   const path = url.pathname.replace(/\/(index\.html)?$/, "")
   return { origin: url.origin, url: `${url.origin}${path}` }
