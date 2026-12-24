@@ -62,8 +62,36 @@ export const agentInstallOf = (id: string): AgentInstall => {
   return install
 }
 
+const canonicalJson = (value: unknown): string =>
+  JSON.stringify(value, (_key, v: unknown) => {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const record = v as Record<string, unknown>
+      return Object.fromEntries(
+        Object.keys(record)
+          .sort()
+          .map((k) => [k, record[k]]),
+      )
+    }
+    return v
+  })
+
+const installKey = (install: AgentInstall): string => {
+  const digest = createHash("sha256")
+    .update(
+      canonicalJson({
+        package: install.package,
+        version: install.version,
+        packageJson: install.packageJson,
+        packageLock: install.packageLock,
+      }),
+    )
+    .digest("hex")
+    .slice(0, 12)
+  return `${install.version}-${digest}`
+}
+
 const installRoot = (id: string, install: AgentInstall): string =>
-  join(agentInstallsDir(), `${id}-${install.version}`)
+  join(agentInstallsDir(), `${id}-${installKey(install)}`)
 
 export const NPM_MISSING =
   "npm was not found. It comes with Node.js: install Node.js from " +
@@ -112,8 +140,9 @@ const runNpm = (args: string[], cwd: string, log: Log): Promise<void> =>
       if (code === 0) return resolve()
       const text = output.join("")
       log("ERROR", `npm ${args[0] ?? ""} failed:\n${text}`)
-      // cmd.exe, not npm, answers when npm.cmd is missing.
-      if (isWindows && /is not recognized/i.test(text)) {
+      // cmd.exe, not npm, answers when npm.cmd is missing: exit code 9009
+      // across all Windows locales, or the English "is not recognized" text.
+      if (isWindows && (code === 9009 || /is not recognized/i.test(text))) {
         return reject(new Error(NPM_MISSING))
       }
       reject(new NpmCommandError(text))
@@ -253,8 +282,11 @@ export const packageBinPath = async (
   return existsSync(entry) ? entry : null
 }
 
+const hasInstalledMarker = (root: string): boolean =>
+  existsSync(join(root, INSTALLED_MARKER))
+
 export const isAgentInstalled = (id: string, install: AgentInstall): boolean =>
-  existsSync(join(installRoot(id, install), INSTALLED_MARKER))
+  hasInstalledMarker(installRoot(id, install))
 
 const STAGING_PID = /\.staging-(\d+)-\d+$/
 
@@ -329,11 +361,11 @@ const isInUse = async (
   }
 }
 
-// Removes the agent's installs of other versions, left by earlier pins,
+// Removes the agent's other installs, left by earlier pins,
 // unless a running MCP server still uses one.
 const removeOtherVersions = async (
   id: string,
-  version: string,
+  currentKey: string,
   log: Log,
 ): Promise<void> => {
   const dir = agentInstallsDir()
@@ -345,9 +377,9 @@ const removeOtherVersions = async (
     return
   }
   for (const name of names) {
-    const other = name.startsWith(`${id}-`) ? name.slice(id.length + 1) : ""
-    if (other === version || !INSTALL_VERSION.test(other)) continue
     if (STAGING_PID.test(name) || name.endsWith(".lock")) continue
+    const other = name.startsWith(`${id}-`) ? name.slice(id.length + 1) : ""
+    if (other === currentKey || !INSTALL_VERSION.test(other)) continue
     const folder = join(dir, name)
     if (await isInUse(folder)) continue
     await rm(folder, { recursive: true, force: true }).catch((err: unknown) => {
@@ -361,20 +393,21 @@ const isAlreadyThere = (err: unknown): boolean => {
   return code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM"
 }
 
-// Installs the pinned package once per version and returns its folder.
-// Installs of the same version are serialized with a lockfile so concurrent
-// bridges do not race or delete an active adapter underneath one another.
-// Each install builds into a staging folder and moves it into place. With
-// `replace`, an install whose files are damaged is installed again unless
-// another running bridge still uses it. Once the pinned version is in place,
-// the agent's other versions are removed.
+// Installs the pinned package once per version and lockfile, returning its
+// folder. Installs of the same key are serialized with a lockfile so
+// concurrent bridges do not race or delete an active adapter underneath one
+// another. Each install builds into a staging folder and moves it into place.
+// With `replace`, an install whose files are damaged is installed again unless
+// another running bridge still uses it. Once the pinned install is in place,
+// the agent's other installs are removed.
 export const ensureAgentInstalled = async (
   id: string,
   install: AgentInstall,
   log: Log,
   { replace = false }: { replace?: boolean } = {},
 ): Promise<string> => {
-  const root = installRoot(id, install)
+  const key = installKey(install)
+  const root = join(agentInstallsDir(), `${id}-${key}`)
   await mkdir(agentInstallsDir(), { recursive: true })
   await removeAbandonedStaging(log)
   const release = await lockfile.lock(root, {
@@ -388,11 +421,11 @@ export const ensureAgentInstalled = async (
     },
   })
   try {
-    if (replace || !isAgentInstalled(id, install)) {
+    if (replace || !hasInstalledMarker(root)) {
       if (await isInUse(root, process.pid)) {
         log(
           "WARN",
-          `skipping reinstall of ${id}-${install.version}: in use by another running process`,
+          `skipping reinstall of ${id}-${key}: in use by another running process`,
         )
       } else {
         const staging = `${root}.staging-${process.pid}-${Date.now()}`
@@ -408,16 +441,15 @@ export const ensureAgentInstalled = async (
           )
           if (id === "codex") await installCodexAdapter(staging, install, log)
           else await runNpmCi(staging, log)
-          await writeFile(join(staging, INSTALLED_MARKER), install.version)
+          await writeFile(join(staging, INSTALLED_MARKER), key)
           if (
-            (replace || !isAgentInstalled(id, install)) &&
+            (replace || !hasInstalledMarker(root)) &&
             !(await isInUse(root, process.pid))
           ) {
             // A root without the marker is an interrupted install; replace it.
             await rm(root, { recursive: true, force: true })
             await rename(staging, root).catch((err: unknown) => {
-              if (!isAlreadyThere(err) || !isAgentInstalled(id, install))
-                throw err
+              if (!isAlreadyThere(err) || !hasInstalledMarker(root)) throw err
             })
           }
         } finally {
@@ -429,6 +461,6 @@ export const ensureAgentInstalled = async (
   } finally {
     await release()
   }
-  await removeOtherVersions(id, install.version, log)
+  await removeOtherVersions(id, key, log)
   return root
 }

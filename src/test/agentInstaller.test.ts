@@ -1,10 +1,12 @@
 import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
+import { EventEmitter } from "node:events"
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -15,6 +17,32 @@ import { basename, delimiter, dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { build as esbuild } from "esbuild"
 import { afterEach, describe, expect, it, vi } from "vitest"
+
+type SpawnOverride = (
+  command: string,
+  args: readonly string[],
+  options: Record<string, unknown>,
+) => unknown
+
+let spawnOverride: SpawnOverride | null = null
+
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>()
+  return {
+    ...actual,
+    spawn: (...callArgs: Parameters<typeof actual.spawn>) => {
+      if (spawnOverride) {
+        return spawnOverride(
+          callArgs[0],
+          callArgs[1],
+          callArgs[2] as Record<string, unknown>,
+        ) as ReturnType<typeof actual.spawn>
+      }
+      return actual.spawn(...callArgs)
+    },
+  }
+})
+
 import {
   agentInstallOf,
   ensureAgentInstalled,
@@ -32,6 +60,7 @@ import {
 const folders: string[] = []
 
 afterEach(() => {
+  spawnOverride = null
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
   for (const folder of folders.splice(0)) {
@@ -273,6 +302,89 @@ it.each(
   )
 })
 
+const fakeSpawnChild = (exitCode: number, stderrText: string) => {
+  const child = new EventEmitter() as EventEmitter & {
+    stdout: EventEmitter
+    stderr: EventEmitter
+  }
+  child.stdout = new EventEmitter()
+  child.stderr = new EventEmitter()
+  queueMicrotask(() => {
+    if (stderrText) {
+      child.stderr.emit("data", Buffer.from(stderrText, "utf8"))
+    }
+    child.emit("close", exitCode)
+  })
+  return child
+}
+
+describe("Windows npm detection", () => {
+  it.each([
+    [
+      "claude",
+      'Der Befehl "npm.cmd" ist entweder falsch geschrieben oder\r\nkonnte nicht gefunden werden.\r\n',
+    ],
+    [
+      "codex",
+      "'npm.cmd' n'est pas reconnu en tant que commande interne\r\nou externe, un programme exécutable ou un fichier de commandes.\r\n",
+    ],
+    [
+      "pi",
+      "'npm.cmd' は、内部コマンドまたは外部コマンド、\r\n操作可能なプログラムまたはバッチ ファイルとして認識されていません。\r\n",
+    ],
+  ] as const)(
+    "reports missing npm for %s when Windows cmd.exe exits with 9009 and localized stderr",
+    async (id, localizedStderr) => {
+      // Given a non-English Windows host where cmd.exe exits 9009 for missing npm.cmd
+      vi.stubEnv("HOME", tempFolder())
+      vi.stubEnv("QUESTDB_MCP_SERVER_HOME", tempFolder())
+      vi.spyOn(process, "platform", "get").mockReturnValue("win32")
+      const observed: Array<{
+        command: string
+        args: readonly string[]
+        shell: unknown
+      }> = []
+      spawnOverride = (command, args, options) => {
+        observed.push({ command, args, shell: options.shell })
+        return fakeSpawnChild(9009, localizedStderr)
+      }
+
+      // When
+      const installing = ensureAgentInstalled(
+        id,
+        agentInstallOf(id),
+        () => undefined,
+      )
+
+      // Then
+      await expect(installing).rejects.toThrow(NPM_MISSING)
+      expect(observed).toHaveLength(1)
+      expect(observed[0]).toMatchObject({ command: "npm.cmd", shell: true })
+    },
+  )
+
+  it("does not misclassify non-9009 Windows npm failures as missing npm", async () => {
+    // Given Windows where npm.cmd runs and exits 1 with a registry failure
+    vi.stubEnv("HOME", tempFolder())
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", tempFolder())
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32")
+    spawnOverride = () =>
+      fakeSpawnChild(1, "npm error EAI_AGAIN registry.npmjs.org\n")
+
+    // When / Then
+    await expect(
+      ensureAgentInstalled("codex", agentInstallOf("codex"), () => undefined),
+    ).rejects.toThrow(
+      "Could not download the Codex ACP adapter. Check your npm registry connection and try again.",
+    )
+    await expect(
+      ensureAgentInstalled("claude", agentInstallOf("claude"), () => undefined),
+    ).rejects.toThrow(
+      "npm could not install the ACP adapter: EAI_AGAIN registry.npmjs.org",
+    )
+  })
+})
+
 describe.skipIf(process.platform === "win32")("agent installs", () => {
   it("says that npm is missing, and where to get it", async () => {
     // Given a PATH without npm
@@ -363,6 +475,105 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     // Then
     expect(existsSync(dirname(abandoned))).toBe(false)
     expect(existsSync(installing)).toBe(true)
+  })
+
+  it.each(["packageJson", "packageLock"] as const)(
+    "reinstalls and prunes the old cache dir when %s changes under the same version",
+    async (changedField) => {
+      // Given an already-installed adapter whose prior process has exited, plus
+      // a legacy unhashed cache directory for the same version
+      const npm = fakeNpm("mkdir -p node_modules")
+      const release1 = structuredClone(agentInstallOf("pi"))
+      const root1 = await ensureAgentInstalled("pi", release1, () => undefined)
+      const escapedVersion = release1.version.replaceAll(".", "\\.")
+      expect(basename(root1)).toMatch(
+        new RegExp(`^pi-${escapedVersion}-[0-9a-f]{12}$`),
+      )
+      expect(npm.calls()).toHaveLength(1)
+      expectNpmCiCall(npm.calls()[0])
+
+      // Reordering object keys without changing values reuses the same cache key
+      const reorderedDeps = Object.fromEntries(
+        Object.entries(
+          release1.packageJson.dependencies as Record<string, string>,
+        ).reverse(),
+      )
+      expect(
+        isAgentInstalled("pi", {
+          ...release1,
+          packageJson: { ...release1.packageJson, dependencies: reorderedDeps },
+        }),
+      ).toBe(true)
+
+      // Prior process exited, releasing its in-use marker
+      rmSync(join(root1, `.in-use-${process.pid}`))
+      const legacyDir = join(dirname(root1), `pi-${release1.version}`)
+      mkdirSync(legacyDir, { recursive: true })
+      writeFileSync(join(legacyDir, ".installed"), release1.version)
+
+      // When packageJson or packageLock changes while install.version stays identical
+      const release2 = structuredClone(release1)
+      if (changedField === "packageJson") {
+        ;(release2.packageJson.dependencies as Record<string, string>).zod =
+          "9.9.9"
+      } else {
+        const packages = release2.packageLock.packages as Record<
+          string,
+          Record<string, unknown>
+        >
+        packages["node_modules/@agentclientprotocol/sdk"] = {
+          ...packages["node_modules/@agentclientprotocol/sdk"],
+          version: "9.9.9",
+          integrity: "sha512-updated-transitive-dep==",
+        }
+      }
+
+      expect(isAgentInstalled("pi", release2)).toBe(false)
+      const root2 = await ensureAgentInstalled("pi", release2, () => undefined)
+
+      // Then a fresh install runs in a new cache directory and old dirs are pruned
+      expect(root2).not.toBe(root1)
+      expect(basename(root2)).toMatch(
+        new RegExp(`^pi-${escapedVersion}-[0-9a-f]{12}$`),
+      )
+      expect(npm.calls()).toHaveLength(2)
+      expectNpmCiCall(npm.calls()[1])
+      expect(isAgentInstalled("pi", release2)).toBe(true)
+      expect(existsSync(root2)).toBe(true)
+      expect(existsSync(root1)).toBe(false)
+      expect(existsSync(legacyDir)).toBe(false)
+      expect(
+        JSON.parse(readFileSync(join(root2, "package.json"), "utf8")),
+      ).toEqual(release2.packageJson)
+      expect(
+        JSON.parse(readFileSync(join(root2, "package-lock.json"), "utf8")),
+      ).toEqual(release2.packageLock)
+    },
+  )
+
+  it("keeps an in-use cache dir intact when installing an updated lockfile under the same version", async () => {
+    // Given an installed adapter still marked in use by a running process
+    const npm = fakeNpm("mkdir -p node_modules")
+    const release1 = structuredClone(agentInstallOf("pi"))
+    const root1 = await ensureAgentInstalled("pi", release1, () => undefined)
+
+    // When a lockfile update arrives under the same version
+    const release2 = structuredClone(release1)
+    const packages = release2.packageLock.packages as Record<
+      string,
+      Record<string, unknown>
+    >
+    packages["node_modules/semver"] = {
+      ...packages["node_modules/semver"],
+      version: "9.9.9",
+    }
+    const root2 = await ensureAgentInstalled("pi", release2, () => undefined)
+
+    // Then the updated spec installs freshly while the live install stays intact
+    expect(root2).not.toBe(root1)
+    expect(npm.calls()).toHaveLength(2)
+    expect(existsSync(root1)).toBe(true)
+    expect(existsSync(root2)).toBe(true)
   })
 
   it("removes the agent's other versions after installing, except those a running connect uses", async () => {
@@ -540,7 +751,7 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     )
     expect(basename(tarCwd)).toMatch(
       new RegExp(
-        `^codex-${install.version.replaceAll(".", "\\.")}\\.staging-\\d+-\\d+$`,
+        `^codex-${install.version.replaceAll(".", "\\.")}-[0-9a-f]{12}\\.staging-\\d+-\\d+$`,
       ),
     )
     expect(tarArgs).toEqual([
@@ -602,16 +813,12 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     expectCodexPackCall(npm.calls()[0], mismatchedInstall)
     expect(existsSync(tarCalledFile)).toBe(false)
     expect(isAgentInstalled("codex", mismatchedInstall)).toBe(false)
+    const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
     expect(
-      existsSync(
-        join(
-          process.env.QUESTDB_MCP_SERVER_HOME!,
-          "agents",
-          `codex-${mismatchedInstall.version}`,
-          ".installed",
-        ),
-      ),
-    ).toBe(false)
+      existsSync(agentsDir)
+        ? readdirSync(agentsDir).filter((name) => name.startsWith("codex-"))
+        : [],
+    ).toEqual([])
   })
 
   it("logs tar stderr and preserves error cause when unpacking the Codex adapter fails", async () => {
