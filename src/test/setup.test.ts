@@ -5,10 +5,7 @@ import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { parseCli } from "../cli.js"
 import { ALL_AGENT_IDS } from "../agent/agentPresets.js"
-import {
-  buildAgents,
-  BRIDGE_PACKAGE_SPEC,
-} from "../setup/agents.js"
+import { buildAgents, BRIDGE_PACKAGE_SPEC } from "../setup/agents.js"
 import { applyAgentConfig, resolveConfigPath } from "../setup/applyConfig.js"
 import { agentFlagOf } from "../setup/runSetup.js"
 import type { ExecFn, ExecResult } from "../setup/codexCli.js"
@@ -54,7 +51,13 @@ describe("agents — buildEntry", () => {
 
     // When building each entry
     // Then no env block is attached and the bridge spec is version-pinned
-    for (const id of ["claude", "cursor", "antigravity", "pi", "gemini"] as const) {
+    for (const id of [
+      "claude",
+      "cursor",
+      "antigravity",
+      "pi",
+      "gemini",
+    ] as const) {
       expect(agents[id].buildEntry({})).toEqual({
         command: "npx",
         args: ["-y", BRIDGE_PACKAGE_SPEC],
@@ -280,12 +283,17 @@ describe("buildBridgeEnv", () => {
 
   it("preserves an explicitly chosen localhost URL", () => {
     const answers = { ...defaults, consoleOrigin: "http://127.0.0.1:9000/" }
-    expect(buildBridgeEnv(answers)).toEqual({ CONSOLE_ORIGIN: "http://127.0.0.1:9000" })
+    expect(buildBridgeEnv(answers)).toEqual({
+      CONSOLE_ORIGIN: "http://127.0.0.1:9000",
+    })
   })
 
   it("emits each changed var, normalizing the origin and port", () => {
     // Given overridden answers
-    const answers = { consoleOrigin: "https://q.example.com:9000", port: "9123" }
+    const answers = {
+      consoleOrigin: "https://q.example.com:9000",
+      port: "9123",
+    }
 
     // When building the env
     const env = buildBridgeEnv(answers)
@@ -302,23 +310,36 @@ describe("upsertJsonServer", () => {
   it("creates the section on an empty file", () => {
     // Given an empty file
     // When upserting our server
-    const { content, alreadyExists } = upsertJsonServer("", "mcpServers", "questdb", {
-      command: "npx",
-    })
+    const { content, alreadyExists } = upsertJsonServer(
+      "",
+      "mcpServers",
+      "questdb",
+      {
+        command: "npx",
+      },
+    )
 
     // Then a fresh section is written
     expect(alreadyExists).toBe(false)
-    expect(JSON.parse(content)).toEqual({ mcpServers: { questdb: { command: "npx" } } })
+    expect(JSON.parse(content)).toEqual({
+      mcpServers: { questdb: { command: "npx" } },
+    })
   })
 
   it("preserves sibling servers and other top-level keys", () => {
     // Given a config with another server and an unrelated key
-    const existing = '{ "$schema": "x", "mcpServers": { "other": { "command": "other" } } }'
+    const existing =
+      '{ "$schema": "x", "mcpServers": { "other": { "command": "other" } } }'
 
     // When upserting our server
-    const { content, alreadyExists } = upsertJsonServer(existing, "mcpServers", "questdb", {
-      command: "npx",
-    })
+    const { content, alreadyExists } = upsertJsonServer(
+      existing,
+      "mcpServers",
+      "questdb",
+      {
+        command: "npx",
+      },
+    )
 
     // Then the sibling and the key survive alongside ours
     expect(alreadyExists).toBe(false)
@@ -357,7 +378,12 @@ describe("upsertJsonServer", () => {
     const first = upsertJsonServer("", "mcpServers", "questdb", entry)
 
     // When upserting the same entry again
-    const second = upsertJsonServer(first.content, "mcpServers", "questdb", entry)
+    const second = upsertJsonServer(
+      first.content,
+      "mcpServers",
+      "questdb",
+      entry,
+    )
 
     // Then it reports a reconfigure and the config is unchanged
     expect(second.alreadyExists).toBe(true)
@@ -377,13 +403,16 @@ describe("upsertJsonServer", () => {
 
   it("accepts valid JSONC with comments and trailing commas", () => {
     // Given a valid JSONC file (comment + trailing comma)
-    const jsonc = '{\n  // c\n  "mcpServers": {\n    "other": { "command": "x" },\n  }\n}'
+    const jsonc =
+      '{\n  // c\n  "mcpServers": {\n    "other": { "command": "x" },\n  }\n}'
 
     // When upserting our server
     // Then it does not abort, and adds our server
     let content = ""
     expect(() => {
-      content = upsertJsonServer(jsonc, "mcpServers", "questdb", { command: "npx" }).content
+      content = upsertJsonServer(jsonc, "mcpServers", "questdb", {
+        command: "npx",
+      }).content
     }).not.toThrow()
     expect(content).toContain('"questdb"')
   })
