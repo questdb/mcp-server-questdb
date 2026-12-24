@@ -12,7 +12,7 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, win32 } from "node:path"
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   configChanges,
   SESSION_MODEL_ID,
@@ -35,6 +35,7 @@ import {
   agentFlag,
   AgentNotRunnable,
   ALL_AGENT_IDS,
+  resolveAgentIdFromFlag,
   resolveAgentLaunch,
   type AgentLaunch,
 } from "../agent/agentPresets.js"
@@ -55,9 +56,11 @@ import {
 import {
   connectUsage,
   parseConnectOptions,
+  tildePath,
   type ConnectOptions,
 } from "../agent/connectOptions.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
+import { toolDeadlineMs } from "../toolDeadlines.js"
 
 // The options of a `connect` command line that parsed.
 const connectOptionsOf = (
@@ -71,6 +74,13 @@ const connectOptionsOf = (
 }
 
 describe("parseConnectOptions", () => {
+  beforeEach(() => {
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", undefined)
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
   it("leaves the agent to ask for, in the MCP server's own workspace, for the local console by default", () => {
     // When
     const options = connectOptionsOf([], {}, "/home/me/project")
@@ -80,7 +90,7 @@ describe("parseConnectOptions", () => {
     expect(options.workspace).toMatch(
       /[/\\]\.questdb[/\\]mcp-server[/\\]workspace$/,
     )
-    expect(options.consoleOrigin).toBe("http://127.0.0.1:9000")
+    expect(options.consoleUrl).toBe("http://127.0.0.1:9000")
     expect(options.openBrowser).toBe(true)
   })
 
@@ -95,9 +105,7 @@ describe("parseConnectOptions", () => {
     })
 
     // Then
-    expect(fromArgument.consoleOrigin).toBe("https://questdb.acme.io")
     expect(fromArgument.consoleUrl).toBe("https://questdb.acme.io/console")
-    expect(fromEnv.consoleOrigin).toBe("http://localhost:9000")
     expect(fromEnv.consoleUrl).toBe("http://localhost:9000")
   })
 
@@ -290,13 +298,7 @@ describe("parseConnectOptions", () => {
     ],
   ])(
     "rejects a console URL with %s without echoing credentials",
-    (
-      _label,
-      args,
-      env: NodeJS.ProcessEnv,
-      expectedError,
-      redactedTokens,
-    ) => {
+    (_label, args, env: NodeJS.ProcessEnv, expectedError, redactedTokens) => {
       // Given
       const rawInput = args[0] ?? env.CONSOLE_ORIGIN ?? ""
 
@@ -311,6 +313,65 @@ describe("parseConnectOptions", () => {
       if (parsed.kind === "error") {
         for (const token of redactedTokens) {
           expect(rawInput).toContain(token)
+          expect(parsed.error).not.toContain(token)
+        }
+      }
+    },
+  )
+
+  it.each([
+    [
+      "credentialed URL followed by an extra positional argument",
+      ["https://user:pass@localhost:9000", "claude"],
+      ["user", "pass"],
+    ],
+    [
+      "extra positional argument followed by a credentialed URL",
+      ["claude", "https://user:pass@localhost:9000"],
+      ["user", "pass"],
+    ],
+    [
+      "schemeless credentialed URL with a second positional argument",
+      ["user:pass@localhost:9000", "https://b.example"],
+      ["user", "pass"],
+    ],
+    [
+      "credentialed URL split across whitespace inside the password",
+      ["https://user:part1", "part2@localhost:9000"],
+      ["user", "part1", "part2"],
+    ],
+    [
+      "credentialed URL split across whitespace inside the username",
+      ["https://user", "name:pass@localhost:9000"],
+      ["user", "name", "pass"],
+    ],
+    [
+      "credentialed URL split across whitespace before @",
+      ["https://user:pass", "@localhost:9000"],
+      ["user", "pass"],
+    ],
+    [
+      "credentialed URL split across whitespace with a scheme-like second part",
+      ["https://user:first", "ftp://second@localhost:9000"],
+      ["user", "first", "second"],
+    ],
+  ])(
+    "redacts extra-positional errors for %s",
+    (_label, args, redactedTokens) => {
+      // Given
+      const rawJoined = args.join(" ")
+
+      // When
+      const parsed = parseConnectOptions(args, {}, "/")
+
+      // Then
+      expect(parsed).toEqual({
+        kind: "error",
+        error: `connect takes one Web Console URL, but got ${args.length}: [redacted arguments]`,
+      })
+      if (parsed.kind === "error") {
+        for (const token of redactedTokens) {
+          expect(rawJoined).toContain(token)
           expect(parsed.error).not.toContain(token)
         }
       }
@@ -454,6 +515,17 @@ describe("parseConnectOptions", () => {
       })
     },
   )
+
+  it("resolves every preset id and CLI flag alias from a single table and rejects prototype keys", () => {
+    for (const id of ALL_AGENT_IDS) {
+      expect(resolveAgentIdFromFlag(id)).toBe(id)
+      expect(resolveAgentIdFromFlag(agentFlag(id))).toBe(id)
+    }
+    expect(resolveAgentIdFromFlag("cursor-agent")).toBeUndefined()
+    expect(resolveAgentIdFromFlag("toString")).toBeUndefined()
+    expect(resolveAgentIdFromFlag("constructor")).toBeUndefined()
+    expect(resolveAgentIdFromFlag("__proto__")).toBeUndefined()
+  })
 
   it("rejects an unknown agent with the list of known ones", () => {
     // When
@@ -648,6 +720,13 @@ describe("parseConnectOptions", () => {
 })
 
 describe("connectUsage", () => {
+  beforeEach(() => {
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", undefined)
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
   it("lists every argument of connect, with its default", () => {
     // When
     const usage = connectUsage("npx @questdb/mcp-server-questdb")
@@ -672,6 +751,77 @@ describe("connectUsage", () => {
     for (const line of usage.split("\n")) {
       expect(line.length).toBeLessThanOrEqual(80)
     }
+  })
+
+  it("shortens Windows and POSIX home paths cleanly without matching adjacent prefixes", () => {
+    const winHome = "C:\\Users\\Alex"
+    const winWorkspace = win32.join(
+      winHome,
+      ".questdb",
+      "mcp-server",
+      "workspace",
+    )
+    const shortenedWin = tildePath(winWorkspace, winHome, "\\")
+    expect(shortenedWin).toBe("~\\.questdb\\mcp-server\\workspace")
+    expect(
+      `                             Default: ${shortenedWin}`.length,
+    ).toBeLessThanOrEqual(80)
+    expect(tildePath(winHome, winHome, "\\")).toBe("~")
+    expect(
+      tildePath(
+        "C:\\Users\\Alexander\\.questdb\\mcp-server\\workspace",
+        winHome,
+        "\\",
+      ),
+    ).toBe("C:\\Users\\Alexander\\.questdb\\mcp-server\\workspace")
+    expect(tildePath(winWorkspace, `${winHome}\\`, "\\")).toBe(
+      "~\\.questdb\\mcp-server\\workspace",
+    )
+    expect(tildePath("C:\\.questdb\\mcp-server\\workspace", "C:\\", "\\")).toBe(
+      "~\\.questdb\\mcp-server\\workspace",
+    )
+    expect(tildePath("C:\\", "C:\\", "\\")).toBe("~")
+
+    expect(
+      tildePath(
+        "/Users/alex/.questdb/mcp-server/workspace",
+        "/Users/alex",
+        "/",
+      ),
+    ).toBe("~/.questdb/mcp-server/workspace")
+    expect(tildePath("/Users/alex", "/Users/alex", "/")).toBe("~")
+    expect(
+      tildePath(
+        "/Users/alexander/.questdb/mcp-server/workspace",
+        "/Users/alex",
+        "/",
+      ),
+    ).toBe("/Users/alexander/.questdb/mcp-server/workspace")
+    expect(
+      tildePath(
+        "/Users/alex/.questdb/mcp-server/workspace",
+        "/Users/alex/",
+        "/",
+      ),
+    ).toBe("~/.questdb/mcp-server/workspace")
+    expect(tildePath("/.questdb/mcp-server/workspace", "/", "/")).toBe(
+      "~/.questdb/mcp-server/workspace",
+    )
+    expect(tildePath("/", "/", "/")).toBe("~")
+  })
+})
+
+describe("toolDeadlineMs", () => {
+  it("returns extended deadlines only for long-running tools and defaults safely for others and prototype keys", () => {
+    expect(toolDeadlineMs("run_cell")).toBe(300_000)
+    expect(toolDeadlineMs("run_query")).toBe(300_000)
+    expect(toolDeadlineMs("apply_notebook_state")).toBe(300_000)
+    expect(toolDeadlineMs("list_cells")).toBe(15_000)
+    expect(toolDeadlineMs("get_notebook_state")).toBe(15_000)
+    expect(toolDeadlineMs("unknown_tool")).toBe(15_000)
+    expect(toolDeadlineMs("toString")).toBe(15_000)
+    expect(toolDeadlineMs("constructor")).toBe(15_000)
+    expect(toolDeadlineMs("__proto__")).toBe(15_000)
   })
 })
 

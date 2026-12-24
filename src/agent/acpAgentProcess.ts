@@ -44,8 +44,6 @@ type AcpAgentProcessConfig = {
   stopGraceMs?: number
 }
 
-type LiveAgent = AcpAgentConnection
-
 const INITIALIZE_TIMEOUT_MS = 60_000
 const AUTHENTICATE_TIMEOUT_MS = 60_000
 // Time given to a stopped agent process group to exit cleanly on SIGTERM before
@@ -374,7 +372,7 @@ const authenticateWith = async (
 }
 
 export class AcpAgentProcess {
-  private live: Promise<LiveAgent> | null = null
+  private live: Promise<AcpAgentConnection> | null = null
   private generation = ++lastGeneration
   private disposed = false
   // The running process, known from the moment it spawns, so stop() and a
@@ -403,7 +401,7 @@ export class AcpAgentProcess {
     if (!this.live) {
       // A start that fails after stop() must not drop the process started
       // since: only the failed start clears its own promise.
-      const live: Promise<LiveAgent> = this.spawnAndInitialize().catch(
+      const live: Promise<AcpAgentConnection> = this.spawnAndInitialize().catch(
         (err: unknown) => {
           if (this.live === live) this.live = null
           throw err
@@ -445,7 +443,7 @@ export class AcpAgentProcess {
     return this.trackStop(killProcessTree(running.child, this.stopGraceMs))
   }
 
-  private async spawnAndInitialize(): Promise<LiveAgent> {
+  private async spawnAndInitialize(): Promise<AcpAgentConnection> {
     if (this.disposed) throw agentStopped()
     const { launch, cwd, handlers, log } = this.config
     const generation = (this.generation = ++lastGeneration)

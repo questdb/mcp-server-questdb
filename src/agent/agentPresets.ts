@@ -103,6 +103,22 @@ export const agentFlag = (id: AgentPresetId): string =>
 export const ALL_AGENT_IDS = Object.keys(AGENT_PRESETS) as AgentPresetId[]
 export const AGENT_FLAGS = ALL_AGENT_IDS.map(agentFlag)
 
+const AGENT_ID_BY_FLAG: ReadonlyMap<string, AgentPresetId> = new Map(
+  ALL_AGENT_IDS.flatMap((id): [string, AgentPresetId][] => {
+    const flag = agentFlag(id)
+    return flag === id
+      ? [[id, id]]
+      : [
+          [id, id],
+          [flag, id],
+        ]
+  }),
+)
+
+export const resolveAgentIdFromFlag = (
+  value: string,
+): AgentPresetId | undefined => AGENT_ID_BY_FLAG.get(value)
+
 export const installedFirst = (
   found: ReadonlySet<AgentPresetId>,
 ): AgentPresetId[] => [

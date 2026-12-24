@@ -1,5 +1,5 @@
 import { homedir } from "node:os"
-import { resolve } from "node:path"
+import { resolve, sep } from "node:path"
 import { parseArgs } from "node:util"
 import { ENV_PORT_PIN, type PortPin } from "../bindWithRetry.js"
 import { parsePort } from "../cli.js"
@@ -7,12 +7,12 @@ import {
   InvalidConsoleOriginError,
   inspectUrlCredentials,
   parseConsoleUrl,
+  redactUrlCredentials,
 } from "../consoleOrigin.js"
 import {
   AGENT_FLAGS,
-  AGENT_PRESETS,
   customAgentLaunch,
-  isAgentPresetId,
+  resolveAgentIdFromFlag,
   type AgentChoice,
 } from "./agentPresets.js"
 import { defaultAgentWorkspace } from "./bridgeHome.js"
@@ -24,7 +24,6 @@ export type ConnectOptions = {
   // null: --agent was left out, so `connect` asks which agent to run.
   agent: AgentChoice | null
   workspace: string
-  consoleOrigin: string
   // The console's address: its origin, and the path it is served under.
   consoleUrl: string
   // The fixed port, and the option or variable that fixed it.
@@ -43,10 +42,25 @@ export type ConnectOptionsResult =
 const PORT_OPTION_PIN: PortPin = { name: "--port", unpin: "leave out --port" }
 
 // A path under the home folder, written the short way.
-const tildePath = (path: string): string => {
-  const home = homedir()
-  return path === home || path.startsWith(`${home}/`)
-    ? `~${path.slice(home.length)}`
+export const tildePath = (
+  path: string,
+  home = homedir(),
+  separator: string = sep,
+): string => {
+  if (!home) return path
+  const stripped = home.replace(separator === "\\" ? /\\+$/ : /\/+$/, "")
+  const isRoot =
+    stripped === "" || (separator === "\\" && /^[A-Za-z]:\\+$/.test(home))
+  if (isRoot) {
+    const root = `${stripped}${separator}`
+    if (path === root) return "~"
+    return path.startsWith(root)
+      ? `~${separator}${path.slice(root.length)}`
+      : path
+  }
+  if (path === stripped) return "~"
+  return path.startsWith(`${stripped}${separator}`)
+    ? `~${path.slice(stripped.length)}`
     : path
 }
 
@@ -127,7 +141,7 @@ const consoleUrlErrorOf = (
 const consoleUrlOf = (
   raw: string,
   source: string,
-): { origin: string; url: string } | { error: string } => {
+): { url: string } | { error: string } => {
   let url: URL
   try {
     url = parseConsoleUrl(raw)
@@ -138,7 +152,7 @@ const consoleUrlOf = (
     throw err
   }
   const path = url.pathname.replace(/\/(index\.html)?$/, "")
-  return { origin: url.origin, url: `${url.origin}${path}` }
+  return { url: `${url.origin}${path}` }
 }
 
 const resolveAgentChoice = (
@@ -165,8 +179,8 @@ const resolveAgentChoice = (
     return "--agent-name can only be used with --agent-command"
   }
   if (agent === undefined) return null
-  const id = agent === AGENT_PRESETS.antigravity.cli ? "antigravity" : agent
-  if (isAgentPresetId(id)) return { kind: "preset", id }
+  const id = resolveAgentIdFromFlag(agent)
+  if (id) return { kind: "preset", id }
   return `unknown agent '${agent}'. Use one of: ${AGENT_FLAGS.join(", ")}`
 }
 
@@ -201,9 +215,17 @@ export const parseConnectOptions = (
   if (values.help) return { kind: "help" }
 
   if (positionals.length > 1) {
+    const joined = positionals.join(" ")
+    const display =
+      inspectUrlCredentials(joined).mayContainCredentials ||
+      positionals.some(
+        (arg) => inspectUrlCredentials(arg).mayContainCredentials,
+      )
+        ? "[redacted arguments]"
+        : positionals.map(redactUrlCredentials).join(" ")
     return {
       kind: "error",
-      error: `connect takes one Web Console URL, but got ${positionals.length}: ${positionals.join(" ")}`,
+      error: `connect takes one Web Console URL, but got ${positionals.length}: ${display}`,
     }
   }
   const consoleUrl =
@@ -211,7 +233,7 @@ export const parseConnectOptions = (
       ? consoleUrlOf(positionals[0], "The console URL")
       : env.CONSOLE_ORIGIN !== undefined
         ? consoleUrlOf(env.CONSOLE_ORIGIN, "CONSOLE_ORIGIN")
-        : { origin: DEFAULT_CONSOLE_ORIGIN, url: DEFAULT_CONSOLE_ORIGIN }
+        : { url: DEFAULT_CONSOLE_ORIGIN }
   if ("error" in consoleUrl) return { kind: "error", error: consoleUrl.error }
 
   if (values.workspace !== undefined && !values.workspace.trim()) {
@@ -246,7 +268,6 @@ export const parseConnectOptions = (
     options: {
       agent,
       workspace,
-      consoleOrigin: consoleUrl.origin,
       consoleUrl: consoleUrl.url,
       pinnedPort:
         "pinned" in port

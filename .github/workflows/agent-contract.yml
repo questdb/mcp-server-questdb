@@ -9,7 +9,11 @@ on:
   pull_request:
     paths:
       - "src/consts/agent-installs.json"
+      - "src/consts/shared-definitions.json"
       - "src/agent/**"
+      - "src/agentProtocol.ts"
+      - "src/bridgeSession.ts"
+      - "src/bundledTools.ts"
       - "src/test/contract/**"
       - "vitest.contract.config.ts"
       - "package.json"
@@ -30,6 +34,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Cursor and Antigravity (`agy`) are excluded from the CI matrix:
+        # neither publishes a pinned npm CLI package that ubuntu-latest can
+        # install here (both run the user's own local CLI; Antigravity can
+        # still be run locally via CONTRACT_AGENT=antigravity yarn test:contract).
         agent: [claude, codex, gemini, copilot, opencode, pi]
     steps:
       - uses: actions/checkout@v5
