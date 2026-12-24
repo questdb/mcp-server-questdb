@@ -199,6 +199,24 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     expect(stderr).toBe("")
   })
 
+  it("tree-shakes relative consts requires out of the standalone bundle", () => {
+    const source = readFileSync(bundlePath, "utf8")
+    const nonBannerLines = source
+      .split("\n")
+      .filter(
+        (line) =>
+          !line.includes('import{createRequire as __cr}from"node:module"'),
+      )
+      .join("\n")
+
+    expect(source).not.toContain("agent-installs.json")
+    expect(source).not.toContain("shared-definitions.json")
+    expect(source).not.toMatch(/consts\/[\w.-]+\.json/)
+    expect(source).not.toMatch(/\bloadNpmAgentInstalls\s*=/)
+    expect(source).not.toMatch(/\bloadNpmSharedDefinitions\s*=/)
+    expect(nonBannerLines).not.toContain("createRequire")
+  })
+
   it("--help renders standalone (node, not npx) usage", async () => {
     const { stdout } = await execFileP(process.execPath, [bundlePath, "--help"])
     expect(stdout).toContain(`node ${commandArg(bundlePath)} setup`)
@@ -381,7 +399,10 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
       name: "get_pairing_credentials",
       arguments: {},
     })
-    const issue = JSON.parse(missing.result!.content![0].text) as Record<string, unknown>
+    const issue = JSON.parse(missing.result!.content![0].text) as Record<
+      string,
+      unknown
+    >
     expect(Object.keys(issue).sort()).toEqual(["reason", "userMessage"])
     expect(issue.reason).toBe("console_origin_required")
     expect(issue.userMessage).toContain("URL")
@@ -402,7 +423,12 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     // The console names the agent from its MCP clientInfo.
     expect(new URL(deepLink!).searchParams.get("mcp-client")).toBe("e2e")
 
-    expect(await wsAttempt(`${wsUrl}/?token=${encodeURIComponent(token!)}`, "http://127.0.0.1:9000")).toContain("403")
+    expect(
+      await wsAttempt(
+        `${wsUrl}/?token=${encodeURIComponent(token!)}`,
+        "http://127.0.0.1:9000",
+      ),
+    ).toContain("403")
     expect(await wsAttempt(`${wsUrl}/?token=wrong`, origin)).toContain("401")
     expect(
       await wsAttempt(`${wsUrl}/?token=${encodeURIComponent(token!)}`, origin),

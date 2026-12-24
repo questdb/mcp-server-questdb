@@ -18,6 +18,9 @@ import { agentInstallsDir } from "./bridgeHome.js"
 
 // The standalone build replaces this identifier with the parsed manifest.
 declare const __BUNDLED_AGENT_INSTALLS__: unknown
+// esbuild --define replaces this with "standalone" in the bundle. Its absence
+// (the tsc/npm build) means "npm".
+declare const __BRIDGE_DISTRIBUTION__: string | undefined
 
 export type AgentInstall = {
   package: string
@@ -30,8 +33,10 @@ type AgentInstalls = Record<string, AgentInstall>
 
 const INSTALLED_MARKER = ".installed"
 
-// Same split as bundledTools: the standalone bundle inlines the manifest, the
-// npm build reads it from beside the compiled module.
+// Same split as bundledTools: a relative require from beside a downloaded
+// single-file bundle is a supply-chain hazard, so isolate it in its own
+// binding reached only on the npm channel. The standalone distribution guard
+// folds in esbuild and tree-shakes the require out of the bundle completely.
 const loadNpmAgentInstalls = (): unknown =>
   createRequire(import.meta.url)("../consts/agent-installs.json")
 
@@ -43,7 +48,14 @@ export const agentInstallOf = (id: string): AgentInstall => {
   agentInstalls ??= (
     typeof __BUNDLED_AGENT_INSTALLS__ !== "undefined"
       ? __BUNDLED_AGENT_INSTALLS__
-      : loadNpmAgentInstalls()
+      : typeof __BRIDGE_DISTRIBUTION__ !== "undefined" &&
+          __BRIDGE_DISTRIBUTION__ === "standalone"
+        ? (() => {
+            throw new Error(
+              "standalone bundle is missing its inlined agent installs",
+            )
+          })()
+        : loadNpmAgentInstalls()
   ) as AgentInstalls
   const install = agentInstalls[id]
   if (!install) throw new Error(`no pinned install for agent '${id}'`)

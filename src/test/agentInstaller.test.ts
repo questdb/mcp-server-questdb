@@ -12,6 +12,8 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, join } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { build as esbuild } from "esbuild"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   agentInstallOf,
@@ -163,6 +165,50 @@ describe("npmFailureReason", () => {
 
   it("falls back to the last line of output", () => {
     expect(npmFailureReason("something\nwent wrong\n")).toBe("went wrong")
+  })
+})
+
+describe("agentInstallOf standalone guard", () => {
+  const AGENT_INSTALLER_ENTRY = fileURLToPath(
+    new URL("../agent/agentInstaller.ts", import.meta.url),
+  )
+
+  it("tree-shakes relative agent-installs require and fails closed when inlined manifest is missing", async () => {
+    // Given a standalone esbuild bundle built without __BUNDLED_AGENT_INSTALLS__
+    const banner =
+      'import{createRequire as __cr}from"node:module";const require=__cr(import.meta.url);'
+    const result = await esbuild({
+      entryPoints: [AGENT_INSTALLER_ENTRY],
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      target: "node22",
+      write: false,
+      define: {
+        __BRIDGE_DISTRIBUTION__: JSON.stringify("standalone"),
+      },
+      banner: { js: banner },
+    })
+    const code = result.outputFiles[0].text
+    const body = code
+      .split("\n")
+      .filter((line) => line !== banner)
+      .join("\n")
+
+    // Then the npm relative require is tree-shaken out of the bundle
+    expect(code).not.toContain("agent-installs.json")
+    expect(code).not.toMatch(/\bloadNpmAgentInstalls\s*=/)
+    expect(body).not.toContain("createRequire")
+
+    // And resolving an agent install fails closed instead of reading beside the bundle
+    const outFile = join(tempFolder(), "agentInstaller.mjs")
+    writeFileSync(outFile, code)
+    const mod = (await import(pathToFileURL(outFile).href)) as {
+      agentInstallOf: (id: string) => AgentInstall
+    }
+    expect(() => mod.agentInstallOf("claude")).toThrow(
+      "standalone bundle is missing its inlined agent installs",
+    )
   })
 })
 
