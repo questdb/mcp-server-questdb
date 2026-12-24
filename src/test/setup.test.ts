@@ -1,8 +1,8 @@
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { access } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { parseCli } from "../cli.js"
 import { ALL_AGENT_IDS } from "../agent/agentPresets.js"
 import {
@@ -18,6 +18,21 @@ import {
   validatePort,
 } from "../setup/env.js"
 import { upsertJsonServer } from "../setup/configWriter.js"
+
+const tempDirs: string[] = []
+
+const makeTempDir = (): string => {
+  const dir = mkdtempSync(join(tmpdir(), "qdb-setup-"))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs()
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 describe("parseCli", () => {
   it("routes the setup command to the setup outcome", () => {
@@ -137,6 +152,7 @@ describe("setup agent registry", () => {
   })
 
   it("writes the global Antigravity and Copilot stdio formats", () => {
+    vi.stubEnv("COPILOT_HOME", undefined)
     const { antigravity, copilot } = buildAgents()
     const env = { MCP_BRIDGE_PORT: "9123" }
     const launch = { command: "npx", args: ["-y", BRIDGE_PACKAGE_SPEC], env }
@@ -144,19 +160,34 @@ describe("setup agent registry", () => {
       join(homedir(), ".gemini", "config", "mcp_config.json"),
     ])
     expect(copilot.configPaths).toEqual([
-      join(process.env.COPILOT_HOME || join(homedir(), ".copilot"), "mcp-config.json"),
+      join(homedir(), ".copilot", "mcp-config.json"),
     ])
+    expect(copilot.detectPaths).toEqual([join(homedir(), ".copilot")])
     expect(antigravity.configKey).toBe("mcpServers")
     expect(copilot.configKey).toBe("mcpServers")
     expect(antigravity.buildEntry(env)).toEqual(launch)
-    expect(copilot.buildEntry(env)).toEqual({ ...launch, type: "local", tools: ["*"] })
+    expect(copilot.buildEntry(env)).toEqual({
+      ...launch,
+      type: "local",
+      tools: ["*"],
+    })
+  })
+
+  it("honors COPILOT_HOME for Copilot config and detection paths", () => {
+    const customCopilotHome = join(tmpdir(), "custom-copilot-home")
+    vi.stubEnv("COPILOT_HOME", customCopilotHome)
+    const { copilot } = buildAgents()
+    expect(copilot.configPaths).toEqual([
+      join(customCopilotHome, "mcp-config.json"),
+    ])
+    expect(copilot.detectPaths).toEqual([customCopilotHome])
   })
 })
 
 describe("resolveConfigPath", () => {
   it("targets the first candidate that already exists", async () => {
     // Given two candidates where only the second exists on disk
-    const dir = mkdtempSync(join(tmpdir(), "qdb-setup-"))
+    const dir = makeTempDir()
     const canonical = join(dir, "opencode.json")
     const existing = join(dir, "opencode.jsonc")
     writeFileSync(existing, "{}")
@@ -170,7 +201,7 @@ describe("resolveConfigPath", () => {
 
   it("falls back to the canonical candidate when none exist", async () => {
     // Given two candidates, neither on disk
-    const dir = mkdtempSync(join(tmpdir(), "qdb-setup-"))
+    const dir = makeTempDir()
     const canonical = join(dir, "opencode.json")
     const variant = join(dir, "opencode.jsonc")
 
@@ -393,19 +424,17 @@ describe("applyAgentConfig — codex CLI delegation", () => {
   }
 
   it("creates a fresh custom CODEX_HOME before invoking Codex", async () => {
-    const dir = join(mkdtempSync(join(tmpdir(), "qdb-setup-")), "codex")
+    const dir = join(makeTempDir(), "codex")
     vi.stubEnv("CODEX_HOME", dir)
-    try {
-      const exec: ExecFn = async (args) => {
-        await access(dir)
-        return args[1] === "get"
-          ? { code: 1, stdout: "", stderr: "No MCP server named questdb" }
-          : { code: 0, stdout: "", stderr: "" }
-      }
-      expect((await applyAgentConfig(buildAgents().codex, {}, exec)).status).toBe("configured")
-    } finally {
-      vi.unstubAllEnvs()
+    const exec: ExecFn = async (args) => {
+      await access(dir)
+      return args[1] === "get"
+        ? { code: 1, stdout: "", stderr: "No MCP server named questdb" }
+        : { code: 0, stdout: "", stderr: "" }
     }
+    expect((await applyAgentConfig(buildAgents().codex, {}, exec)).status).toBe(
+      "configured",
+    )
   })
 
   it("PUTs via `codex mcp add` and reports configured on a fresh setup", async () => {

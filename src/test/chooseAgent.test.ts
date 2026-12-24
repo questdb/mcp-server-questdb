@@ -1,9 +1,15 @@
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { select } from "@inquirer/prompts"
 import { render } from "@inquirer/testing"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it } from "vitest"
 import {
   agentOptionsOf,
   agentQuestionOf,
@@ -12,12 +18,21 @@ import {
   writeLastAgent,
 } from "../agent/chooseAgent.js"
 
+const tempDirs: string[] = []
+
 const homeWith = (...folders: string[]): string => {
   const home = mkdtempSync(join(tmpdir(), "choose-agent-"))
+  tempDirs.push(home)
   for (const folder of folders)
     mkdirSync(join(home, folder), { recursive: true })
   return home
 }
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 describe("choosing the agent connect runs", () => {
   it("finds runnable CLIs on PATH or in a user bin directory, including fresh installs", () => {

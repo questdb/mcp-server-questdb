@@ -12,7 +12,7 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 import WebSocket from "ws"
 import { BUNDLED_TOOL_NAMES } from "../bundledTools.js"
 import { bundleFileName, commandArg } from "../distribution.js"
@@ -63,18 +63,109 @@ const isolatedEnv = (home: string): NodeJS.ProcessEnv => ({
   ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
 })
 
+type TrackedChild = {
+  child: ChildProcess
+  exited: Promise<number | null>
+  pidFile?: string
+}
+
+const waitForExit = (
+  exited: Promise<number | null>,
+  ms: number,
+): Promise<boolean> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  return Promise.race([
+    exited.then(() => true),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), ms)
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+  })
+}
+
+const stopTrackedChild = async ({
+  child,
+  exited,
+  pidFile,
+}: TrackedChild): Promise<void> => {
+  if (child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill("SIGTERM")
+    } catch {
+      /* already exited */
+    }
+    if (!(await waitForExit(exited, 5_000))) {
+      try {
+        child.kill("SIGKILL")
+      } catch {
+        /* already exited */
+      }
+      await waitForExit(exited, 2_000)
+    }
+  }
+  if (pidFile && existsSync(pidFile)) {
+    const pids = readFileSync(pidFile, "utf8")
+      .split(/\r?\n/)
+      .map((line) => Number(line.trim()))
+      .filter((pid) => Number.isInteger(pid) && pid > 0 && isRunning(pid))
+    for (const pid of pids) {
+      try {
+        process.kill(pid, "SIGTERM")
+      } catch {
+        /* already exited */
+      }
+    }
+    if (pids.length > 0) {
+      const deadline = Date.now() + 2_000
+      while (pids.some(isRunning) && Date.now() < deadline) {
+        await new Promise((done) => setTimeout(done, 50))
+      }
+      for (const pid of pids) {
+        if (isRunning(pid)) {
+          try {
+            process.kill(pid, "SIGKILL")
+          } catch {
+            /* already exited */
+          }
+        }
+      }
+    }
+  }
+}
+
 // A live bundle process driven over stdio like an MCP client would.
 class BundleSession {
-  private child: ChildProcess
+  readonly child: ChildProcess
+  readonly exited: Promise<number | null>
   private buf = ""
-  private pending = new Map<number, (msg: JsonRpcMessage) => void>()
+  private pending = new Map<
+    number,
+    {
+      resolve: (msg: JsonRpcMessage) => void
+      reject: (err: Error) => void
+      timer: ReturnType<typeof setTimeout>
+    }
+  >()
   private protocolErrors: string[] = []
 
-  constructor(bundlePath: string, cwd: string) {
+  constructor(bundlePath: string, cwd: string, home: string) {
     this.child = spawn(process.execPath, [bundlePath, "start"], {
       cwd,
-      env: isolatedEnv(join(cwd, "home-session")),
+      env: isolatedEnv(home),
       stdio: ["pipe", "pipe", "pipe"],
+    })
+    this.exited = new Promise<number | null>((done) => {
+      this.child.once("exit", (code, signal) => {
+        for (const [id, entry] of this.pending) {
+          clearTimeout(entry.timer)
+          this.pending.delete(id)
+          entry.reject(
+            new Error(`bundle process exited (${code ?? signal}) before rpc`),
+          )
+        }
+        done(code)
+      })
     })
     // The bridge logs to stderr. Drain it so a verbose inherited/default log
     // level can never backpressure the long-lived child.
@@ -88,7 +179,14 @@ class BundleSession {
         if (!line.trim()) continue
         try {
           const msg = JSON.parse(line) as JsonRpcMessage
-          if (msg.id !== undefined) this.pending.get(msg.id)?.(msg)
+          if (msg.id !== undefined) {
+            const entry = this.pending.get(msg.id)
+            if (entry) {
+              clearTimeout(entry.timer)
+              this.pending.delete(msg.id)
+              entry.resolve(msg)
+            }
+          }
         } catch {
           this.protocolErrors.push(line)
         }
@@ -102,15 +200,11 @@ class BundleSession {
     params: Record<string, unknown>,
   ): Promise<JsonRpcMessage> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`rpc ${method} timed out`)),
-        10_000,
-      )
-      this.pending.set(id, (msg) => {
-        clearTimeout(timer)
+      const timer = setTimeout(() => {
         this.pending.delete(id)
-        resolve(msg)
-      })
+        reject(new Error(`rpc ${method} timed out`))
+      }, 10_000)
+      this.pending.set(id, { resolve, reject, timer })
       this.child.stdin!.write(
         JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
       )
@@ -119,10 +213,6 @@ class BundleSession {
 
   notify(method: string): void {
     this.child.stdin!.write(JSON.stringify({ jsonrpc: "2.0", method }) + "\n")
-  }
-
-  kill(): void {
-    this.child.kill()
   }
 
   assertClean(): void {
@@ -159,11 +249,55 @@ const wsAttempt = (url: string, origin: string): Promise<string> =>
 // Web Console connects to. This is the release gate for the bundle artifact:
 // it fails if bundling regresses (e.g. a dep esbuild can't inline, a runtime
 // file read that doesn't exist next to a single file).
+//
+// Skipped on win32 because `createIsolatedBin` in `beforeAll` and the symlink
+// upgrade test call `symlinkSync` on files (which fails with EPERM without
+// Developer Mode or elevated privileges on Windows), and the `connect`
+// shutdown tests assert clean exit on POSIX signals (SIGINT/SIGTERM/SIGHUP).
 describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
-  let dir: string
-  let outDir: string
-  let bundlePath: string
-  let session: BundleSession
+  let dir = ""
+  let outDir = ""
+  let bundlePath = ""
+  const trackedChildren: TrackedChild[] = []
+  const trackedSockets: WebSocket[] = []
+
+  const cleanupResources = async (): Promise<void> => {
+    for (const ws of trackedSockets.splice(0)) {
+      if (
+        ws.readyState === WebSocket.OPEN ||
+        ws.readyState === WebSocket.CONNECTING
+      ) {
+        ws.terminate()
+      }
+    }
+    for (const entry of trackedChildren.splice(0)) {
+      await stopTrackedChild(entry)
+    }
+  }
+
+  const openSession = (name: string): BundleSession => {
+    const session = new BundleSession(
+      bundlePath,
+      outDir,
+      join(dir, `home-session-${name}`),
+    )
+    trackedChildren.push({ child: session.child, exited: session.exited })
+    return session
+  }
+
+  const openInitializedSession = async (
+    name: string,
+  ): Promise<BundleSession> => {
+    const session = openSession(name)
+    const init = await session.rpc(1, "initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "e2e", version: "0" },
+    })
+    expect(init.result?.serverInfo?.version).toBe(MCP_BRIDGE_VERSION)
+    session.notify("notifications/initialized")
+    return session
+  }
 
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), "bridge-e2e-"))
@@ -178,15 +312,17 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
       cwd: unrelatedCwd,
     })
     bundlePath = join(outDir, bundleFileName(MCP_BRIDGE_VERSION))
-    session = new BundleSession(bundlePath, outDir)
   }, 60_000)
 
-  afterAll(() => {
+  afterEach(async () => {
+    await cleanupResources()
+  })
+
+  afterAll(async () => {
     try {
-      session?.assertClean()
+      await cleanupResources()
     } finally {
-      session?.kill()
-      rmSync(dir, { recursive: true, force: true })
+      if (dir) rmSync(dir, { recursive: true, force: true })
     }
   })
 
@@ -276,6 +412,7 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
   })
 
   it("completes the MCP initialize handshake", async () => {
+    const session = openSession("init")
     const init = await session.rpc(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -283,13 +420,16 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     })
     expect(init.result?.serverInfo?.version).toBe(MCP_BRIDGE_VERSION)
     session.notify("notifications/initialized")
+    session.assertClean()
   })
 
   it("lists every bundled tool", async () => {
+    const session = await openInitializedSession("tools")
     const listed = await session.rpc(2, "tools/list", {})
     const names = new Set(listed.result?.tools?.map((t) => t.name))
     for (const name of BUNDLED_TOOL_NAMES) expect(names).toContain(name)
     expect(names).toContain("get_pairing_credentials")
+    session.assertClean()
   })
 
   it("upgrade rewrites an agent config to launch the bundle", async () => {
@@ -395,7 +535,8 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
   })
 
   it("pairing WebSocket enforces the token and accepts a bearer", async () => {
-    const missing = await session.rpc(3, "tools/call", {
+    const session = await openInitializedSession("pairing")
+    const missing = await session.rpc(2, "tools/call", {
       name: "get_pairing_credentials",
       arguments: {},
     })
@@ -407,7 +548,7 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     expect(issue.reason).toBe("console_origin_required")
     expect(issue.userMessage).toContain("URL")
     const origin = "https://console.example.test:9443"
-    const creds = await session.rpc(4, "tools/call", {
+    const creds = await session.rpc(3, "tools/call", {
       name: "get_pairing_credentials",
       arguments: { auto_open_browser: false, console_origin: origin },
     })
@@ -433,6 +574,7 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     expect(
       await wsAttempt(`${wsUrl}/?token=${encodeURIComponent(token!)}`, origin),
     ).toBe("connected")
+    session.assertClean()
   })
 
   // `connect` with the scripted fake agent, until it prints its pairing link.
@@ -465,17 +607,28 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     const exited = new Promise<number | null>((done) =>
       child.once("exit", (code) => done(code)),
     )
+    trackedChildren.push({ child, exited, pidFile })
     let stderr = ""
     const link = await new Promise<URL>((done, fail) => {
       const timer = setTimeout(
         () => fail(new Error(`connect printed no pairing link:\n${stderr}`)),
         15_000,
       )
+      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+        clearTimeout(timer)
+        fail(
+          new Error(
+            `connect exited early (${code ?? signal}) before printing a pairing link:\n${stderr}`,
+          ),
+        )
+      }
+      child.once("exit", onExit)
       child.stderr.on("data", (chunk: Buffer) => {
         stderr += chunk.toString()
         const found = /^\s+(http\S+mcp-token\S+)$/m.exec(stderr)
         if (found) {
           clearTimeout(timer)
+          child.off("exit", onExit)
           done(new URL(found[1]))
         }
       })
@@ -511,12 +664,16 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     const ws = new WebSocket(`${wsUrl}/?token=${encodeURIComponent(token)}`, {
       headers: { origin: "http://127.0.0.1:9000" },
     })
+    trackedSockets.push(ws)
     type Frame = { type: string; turnId?: string; result?: unknown }
     const frames: Frame[] = []
     ws.on("message", (data) => {
       frames.push(JSON.parse((data as Buffer).toString("utf8")) as Frame)
     })
-    await new Promise((done) => ws.once("open", done))
+    await new Promise<void>((done, fail) => {
+      ws.once("open", () => done())
+      ws.once("error", fail)
+    })
     ws.send(
       JSON.stringify({
         v: MCP_BRIDGE_VERSION,
