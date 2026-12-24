@@ -35,6 +35,18 @@ let workspace: string
 let rules: string
 const settings = (enabled: boolean) =>
   JSON.stringify({ security: { folderTrust: { enabled } } })
+const readRules = (path = rules): Record<string, string> =>
+  JSON.parse(readFileSync(path, "utf8")) as Record<string, string>
+const mockPlatform = (platform: NodeJS.Platform): void => {
+  const original = Object.getOwnPropertyDescriptor(process, "platform")
+  Object.defineProperty(process, "platform", {
+    value: platform,
+    configurable: true,
+  })
+  onTestFinished(() => {
+    if (original) Object.defineProperty(process, "platform", original)
+  })
+}
 
 beforeEach(() => {
   home = realpathSync(mkdtempSync(join(tmpdir(), "gemini-trust-")))
@@ -234,5 +246,123 @@ describe("Gemini connect preflight", () => {
     expect(() => geminiWorkspaceTrust(workspace)).toThrow(
       "Invalid Gemini CLI folder trust rule",
     )
+  })
+
+  it("preserves exact native path casing for fresh workspaces and child overrides", async () => {
+    const parent = join(home, "MyWork")
+    const child = join(parent, "SubDir")
+    mkdirSync(child, { recursive: true })
+
+    await saveWorkspaceTrust(child, "unknown")
+    expect(readRules()).toEqual({ [child]: "TRUST_FOLDER" })
+    expect(geminiWorkspaceTrust(child)).toBe("trusted")
+
+    writeFileSync(rules, JSON.stringify({ [parent]: "DO_NOT_TRUST" }))
+    expect(geminiWorkspaceTrust(child)).toBe("denied")
+    await saveWorkspaceTrust(child, "denied")
+    expect(readRules()).toEqual({
+      [parent]: "DO_NOT_TRUST",
+      [child]: "TRUST_FOLDER",
+    })
+    expect(geminiWorkspaceTrust(child)).toBe("trusted")
+    expect(geminiWorkspaceTrust(join(parent, "OtherDir"))).toBe("denied")
+  })
+
+  it.skipIf(process.platform === "win32")(
+    "updates symlink aliases in place and writes real native paths for fresh symlinks",
+    async () => {
+      const realMixed = join(home, "MyWork", "SubDir")
+      mkdirSync(realMixed, { recursive: true })
+      const alias = join(home, "WorkLink")
+      symlinkSync(realMixed, alias)
+
+      await saveWorkspaceTrust(alias, "unknown")
+      expect(readRules()).toEqual({ [realMixed]: "TRUST_FOLDER" })
+      expect(geminiWorkspaceTrust(alias)).toBe("trusted")
+      expect(geminiWorkspaceTrust(realMixed)).toBe("trusted")
+
+      writeFileSync(rules, JSON.stringify({ [alias]: "DO_NOT_TRUST" }))
+      expect(geminiWorkspaceTrust(realMixed)).toBe("denied")
+      await saveWorkspaceTrust(realMixed, "denied")
+      expect(readRules()).toEqual({ [alias]: "TRUST_FOLDER" })
+      expect(geminiWorkspaceTrust(realMixed)).toBe("trusted")
+      expect(geminiWorkspaceTrust(alias)).toBe("trusted")
+
+      writeFileSync(rules, JSON.stringify({ [realMixed]: "DO_NOT_TRUST" }))
+      expect(geminiWorkspaceTrust(alias)).toBe("denied")
+      await saveWorkspaceTrust(alias, "denied")
+      expect(readRules()).toEqual({ [realMixed]: "TRUST_FOLDER" })
+
+      const otherDir = join(home, "OtherLinks")
+      mkdirSync(otherDir)
+      const otherAlias = join(otherDir, "LinkToWork")
+      symlinkSync(realMixed, otherAlias)
+      writeFileSync(rules, JSON.stringify({ [otherAlias]: "TRUST_PARENT" }))
+      expect(geminiWorkspaceTrust(realMixed)).toBe("unknown")
+      await saveWorkspaceTrust(realMixed, "unknown")
+      expect(readRules()).toEqual({
+        [otherAlias]: "TRUST_PARENT",
+        [realMixed]: "TRUST_FOLDER",
+      })
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "does not match or reuse lowercased keys on darwin",
+    async () => {
+      mockPlatform("darwin")
+      const input = process.stdin.isTTY
+      const output = process.stdout.isTTY
+      process.stdin.isTTY = process.stdout.isTTY = true
+      onTestFinished(() => {
+        process.stdin.isTTY = input
+        process.stdout.isTTY = output
+      })
+
+      const mixed = join(home, "MyWork", "SubDir")
+      mkdirSync(mixed, { recursive: true })
+      const lowered = mixed.toLowerCase()
+      expect(lowered).not.toBe(mixed)
+
+      writeFileSync(rules, JSON.stringify({ [lowered]: "TRUST_FOLDER" }))
+      expect(geminiWorkspaceTrust(mixed)).toBe("unknown")
+
+      const { select } = await import("@inquirer/prompts")
+      const prompt = vi.mocked(select)
+      prompt.mockClear()
+      prompt.mockResolvedValueOnce("always")
+
+      const childEnv: Record<string, string> = {}
+      expect(await confirmGeminiWorkspaceTrust(mixed, childEnv)).toBe(true)
+      expect(prompt).toHaveBeenCalledTimes(1)
+      expect(childEnv).toEqual({})
+      expect(readRules()).toEqual({
+        [lowered]: "TRUST_FOLDER",
+        [mixed]: "TRUST_FOLDER",
+      })
+      expect(geminiWorkspaceTrust(mixed)).toBe("trusted")
+      expect(await confirmGeminiWorkspaceTrust(mixed, {})).toBe(true)
+      expect(prompt).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it("matches case-insensitively on win32 while still persisting exact native casing", async () => {
+    mockPlatform("win32")
+    const mixed = join(home, "MyWork", "SubDir")
+    mkdirSync(mixed, { recursive: true })
+    const lowered = mixed.toLowerCase()
+    expect(lowered).not.toBe(mixed)
+
+    await saveWorkspaceTrust(mixed, "unknown")
+    expect(readRules()).toEqual({ [mixed]: "TRUST_FOLDER" })
+
+    writeFileSync(rules, JSON.stringify({ [lowered]: "TRUST_FOLDER" }))
+    expect(geminiWorkspaceTrust(mixed)).toBe("trusted")
+
+    writeFileSync(rules, JSON.stringify({ [lowered]: "DO_NOT_TRUST" }))
+    expect(geminiWorkspaceTrust(mixed)).toBe("denied")
+    await saveWorkspaceTrust(mixed, "denied")
+    expect(readRules()).toEqual({ [lowered]: "TRUST_FOLDER" })
+    expect(geminiWorkspaceTrust(mixed)).toBe("trusted")
   })
 })

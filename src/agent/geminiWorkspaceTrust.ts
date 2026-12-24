@@ -53,15 +53,15 @@ const jsonObject = (
   return value as Record<string, unknown>
 }
 
+const realPath = (location: string): string =>
+  existsSync(location) ? realpathSync(location) : resolve(location)
+
 const normalized = (location: string): string => {
-  const absolute = resolve(location).replaceAll("\\", "/")
-  return process.platform === "darwin" || process.platform === "win32"
-    ? absolute.toLowerCase()
-    : absolute
+  const absolute = resolve(location)
+  return process.platform === "win32" ? absolute.toLowerCase() : absolute
 }
 
-const canonical = (location: string): string =>
-  normalized(existsSync(location) ? realpathSync(location) : location)
+const canonical = (location: string): string => normalized(realPath(location))
 
 type WorkspaceTrust = "trusted" | "denied" | "unknown"
 
@@ -266,12 +266,16 @@ export const saveWorkspaceTrust = async (
       if (current === "trusted") return
       if (current !== previous)
         throw new Error("The folder trust rule changed. Run connect again.")
-      const folder = canonical(workspace)
+      const realWorkspace = realPath(workspace)
+      const folder = normalized(realWorkspace)
       const key =
         Object.keys(entries)
           .reverse()
-          .find((key) => normalized(resolve(workspace, key)) === folder) ??
-        folder
+          .find(
+            (entryKey) =>
+              entries[entryKey] === "DO_NOT_TRUST" &&
+              canonical(resolve(workspace, entryKey)) === folder,
+          ) ?? realWorkspace
       const edited = applyEdits(
         source,
         modify(source, [key], "TRUST_FOLDER", {
