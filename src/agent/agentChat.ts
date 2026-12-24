@@ -22,9 +22,12 @@ import type { InboundRejection } from "./inboundMessages.js"
 import {
   configChanges,
   confirmedModelName,
+  mergeConfigUpdate,
+  resolveReopenedConfig,
   SESSION_MODEL_ID,
   toAgentConfig,
   type DesiredAgentConfig,
+  type UnconfirmedAgentConfig,
 } from "./agentConfig.js"
 import { AgentProcesses } from "./agentProcesses.js"
 import { LocalImageStream } from "./localImages.js"
@@ -55,6 +58,12 @@ const INCOMPLETE_REPLY =
 
 const CANCELLED_PERMISSION: acp.RequestPermissionResponse = {
   outcome: { outcome: "cancelled" },
+}
+
+const CLAUDE_SESSION_META = {
+  claudeCode: {
+    options: { allowedTools: ["mcp__questdb_console"] },
+  },
 }
 
 type BufferedMessage = {
@@ -108,6 +117,9 @@ type LiveSession = {
   generation: number
   sessionId: string
   config: AgentConfig
+  // Settings taken only from the fallback catalog on reopen, whose value on
+  // this session has not been confirmed by the agent yet.
+  unconfirmedConfig?: UnconfirmedAgentConfig
   // The first non-command prompt carries the Console instructions for
   // agents that do not read the MCP server's own instructions.
   instructionsPending: boolean
@@ -248,6 +260,9 @@ export class AgentChat implements AgentChannel {
   // Sessions being reopened with session/load, whose history replay must not
   // reach the console as a live reply.
   private reopening = new Set<string>()
+  // Config option updates emitted while reopening a session, merged once
+  // session/resume or session/load resolves.
+  private reopeningConfig = new Map<string, AgentConfig>()
   // Route segment of a session's MCP URL → its conversation. The warm
   // session's route is known before any conversation claims it (null): agents
   // connect to their MCP servers as soon as the session opens.
@@ -567,11 +582,7 @@ export class AgentChat implements AgentChannel {
     const response = await connection.agent.request("session/new", {
       cwd: this.info.cwd,
       mcpServers: [this.config.questdbMcpServerFor(route)],
-      _meta: {
-        claudeCode: {
-          options: { allowedTools: ["mcp__questdb_console"] },
-        },
-      },
+      _meta: CLAUDE_SESSION_META,
     })
     this.checkGeminiTools(route)
     return {
@@ -607,6 +618,7 @@ export class AgentChat implements AgentChannel {
       sessionId,
       cwd: this.info.cwd,
       mcpServers: [this.config.questdbMcpServerFor(route)],
+      _meta: CLAUDE_SESSION_META,
     }
     const reopeningKey = sessionKey({
       generation: connection.generation,
@@ -614,6 +626,7 @@ export class AgentChat implements AgentChannel {
     })
     this.routes.get(route)!.toolsListed = false
     this.reopening.add(reopeningKey)
+    this.reopeningConfig.delete(reopeningKey)
     try {
       const response = connection.capabilities.sessionCapabilities?.resume
         ? await connection.agent.request("session/resume", params)
@@ -622,10 +635,18 @@ export class AgentChat implements AgentChannel {
           : null
       if (!response) return null
       this.checkGeminiTools(route)
+      const { config, unconfirmed } = resolveReopenedConfig(
+        response,
+        this.reopeningConfig.get(reopeningKey) ?? null,
+        this.status.config,
+      )
       return {
         generation: connection.generation,
         sessionId,
-        config: toAgentConfig(response),
+        config,
+        ...(unconfirmed.model || unconfirmed.effort
+          ? { unconfirmedConfig: unconfirmed }
+          : {}),
         instructionsPending,
         reopened: true,
       }
@@ -638,6 +659,7 @@ export class AgentChat implements AgentChannel {
       return null
     } finally {
       this.reopening.delete(reopeningKey)
+      this.reopeningConfig.delete(reopeningKey)
     }
   }
 
@@ -730,9 +752,11 @@ export class AgentChat implements AgentChannel {
     // each next change is checked against the config the agent returned.
     const attempted = new Set<string>()
     for (;;) {
-      const change = configChanges(session.config, desired).find(
-        ({ configId }) => !attempted.has(configId),
-      )
+      const change = configChanges(
+        session.config,
+        desired,
+        session.unconfirmedConfig,
+      ).find(({ configId }) => !attempted.has(configId))
       if (!change) break
       attempted.add(change.configId)
       session.config = await this.applyChange(connection, session, change)
@@ -753,6 +777,7 @@ export class AgentChat implements AgentChannel {
         sessionId: session.sessionId,
         modelId: change.value,
       })
+      if (session.unconfirmedConfig) session.unconfirmedConfig.model = false
       const model = session.config.model
       return {
         ...session.config,
@@ -767,10 +792,22 @@ export class AgentChat implements AgentChannel {
         value: change.value,
       },
     )
-    return withSessionModel(
-      toAgentConfig({ configOptions: response.configOptions }),
-      session.config,
-    )
+    const next = toAgentConfig({ configOptions: response.configOptions })
+    if (session.unconfirmedConfig) {
+      if (next.model) {
+        session.unconfirmedConfig.model = false
+        session.unconfirmedConfig.effort = false
+      } else if (next.effort) {
+        session.unconfirmedConfig.effort = false
+      }
+      if (session.config.model?.id === change.configId) {
+        session.unconfirmedConfig.model = false
+      }
+      if (session.config.effort?.id === change.configId) {
+        session.unconfirmedConfig.effort = false
+      }
+    }
+    return withSessionModel(next, session.config)
   }
 
   // ---- Turns ----------------------------------------------------------------
@@ -1064,22 +1101,40 @@ export class AgentChat implements AgentChannel {
       return
     }
     const key = sessionKey({ generation, sessionId: notification.sessionId })
-    if (this.reopening.has(key)) return
-    const conversationId = this.conversationBySession.get(key)
-    if (!conversationId) return
     if (notification.update.sessionUpdate === "config_option_update") {
+      const next = toAgentConfig({
+        configOptions: notification.update.configOptions,
+      })
+      if (this.reopening.has(key)) {
+        const merged = mergeConfigUpdate(
+          this.reopeningConfig.get(key) ?? null,
+          next,
+        )
+        if (merged) this.reopeningConfig.set(key, merged)
+        return
+      }
+      const conversationId = this.conversationBySession.get(key)
+      if (!conversationId) return
       const session = this.sessions.get(conversationId)
       if (session) {
-        session.config = withSessionModel(
-          toAgentConfig({ configOptions: notification.update.configOptions }),
-          session.config,
-        )
+        session.config = withSessionModel(next, session.config)
+        if (session.unconfirmedConfig) {
+          if (next.model) {
+            session.unconfirmedConfig.model = false
+            session.unconfirmedConfig.effort = false
+          } else if (next.effort) {
+            session.unconfirmedConfig.effort = false
+          }
+        }
         if (this.configConversationId === conversationId) {
           this.setStatus({ config: session.config })
         }
       }
       return
     }
+    if (this.reopening.has(key)) return
+    const conversationId = this.conversationBySession.get(key)
+    if (!conversationId) return
     // Notices are logged; those during a turn are also shown in its reply,
     // unless they are about reopening the session.
     const session = this.sessions.get(conversationId)

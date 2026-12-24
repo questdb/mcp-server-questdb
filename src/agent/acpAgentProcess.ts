@@ -450,7 +450,7 @@ export class AcpAgentProcess {
       )
       .connect(agentStreamOf(child.stdin, child.stdout))
 
-    this.running = { child, close: () => connection.close() }
+    this.running = { child, close: () => connection.close(agentStopped()) }
 
     const forget = (reason: Error): void => {
       connection.close(reason)

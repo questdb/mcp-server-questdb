@@ -1129,6 +1129,359 @@ describe("AgentChat", () => {
     ])
   })
 
+  it("captures config_option_update emitted during session/load and applies saved settings when session/load returns {}", async () => {
+    // Given an agent that uses session/load, emits config_option_update during load, and returns {}
+    const configOptions = (
+      model: string,
+      effort: string,
+    ): acp.SessionConfigOption[] => [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: model,
+        options: [
+          { value: "fast", name: "Fast" },
+          { value: "deep", name: "Deep" },
+        ],
+      },
+      {
+        id: "effort",
+        name: "Effort",
+        category: "thought_level",
+        type: "select",
+        currentValue: effort,
+        options: [
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ]
+    const state = { model: "fast", effort: "high" }
+    const setConfigCalls: {
+      sessionId: string
+      configId: string
+      value: string
+    }[] = []
+    const app = acp
+      .agent()
+      .onRequest("initialize", () => ({
+        protocolVersion: acp.PROTOCOL_VERSION,
+        agentCapabilities: { loadSession: true },
+      }))
+      .onRequest("session/new", () => ({
+        sessionId: "warm-1",
+        configOptions: configOptions("fast", "high"),
+      }))
+      .onRequest("session/load", async ({ client, params }) => {
+        await client.notify("session/update", {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "replayed history" },
+          },
+        })
+        await client.notify("session/update", {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: configOptions(state.model, state.effort),
+          },
+        })
+        return {}
+      })
+      .onRequest("session/set_config_option", ({ params }) => {
+        const value = String(params.value)
+        setConfigCalls.push({
+          sessionId: params.sessionId,
+          configId: params.configId,
+          value,
+        })
+        if (params.configId === "model") state.model = value
+        if (params.configId === "effort") state.effort = value
+        return { configOptions: configOptions(state.model, state.effort) }
+      })
+      .onRequest("session/prompt", async ({ client, params }) => {
+        await client.notify("session/update", {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "loaded-ok" },
+          },
+        })
+        return { stopReason: "end_turn" }
+      })
+    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+    transport.mockImplementation(function (this: acp.ClientApp) {
+      transport.mockRestore()
+      return this.connect(app)
+    })
+    onTestFinished(() => transport.mockRestore())
+    const { chat, outbox, store } = await startChat()
+    await waitFor(outbox, isReady)
+    await store.compareAndSet("c1", undefined, {
+      sessionId: "saved-load-1",
+      instructionsPending: false,
+    })
+
+    // When the user picks non-default settings and continues the saved conversation
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_settings",
+      model: "deep",
+      effort: "low",
+    })
+    prompt(chat, "c1", "hello")
+    const end = await waitFor(outbox, turnEnd("c1"))
+
+    // Then history replay stays suppressed, settings are applied, status.config stays intact, and modelName is populated
+    expect(setConfigCalls).toEqual([
+      { sessionId: "saved-load-1", configId: "model", value: "deep" },
+      { sessionId: "saved-load-1", configId: "effort", value: "low" },
+    ])
+    expect(replyText(outbox, "c1")).toBe("loaded-ok")
+    expect(end.result).toEqual({
+      outcome: "completed",
+      modelName: "Deep",
+      stopReason: "end_turn",
+      usage: null,
+    })
+    const latestConfig = outbox.filter(isReady).at(-1)?.config
+    expect(latestConfig?.model?.current).toBe("deep")
+    expect(latestConfig?.model?.choices.map(({ value }) => value)).toEqual([
+      "fast",
+      "deep",
+    ])
+    expect(latestConfig?.effort?.current).toBe("low")
+    expect(latestConfig?.effort?.choices.map(({ value }) => value)).toEqual([
+      "low",
+      "high",
+    ])
+  })
+
+  it("preserves known config and applies saved settings when session/resume omits config", async () => {
+    // Given an agent whose session/resume returns {} with no config_option_update
+    const configOptions = (
+      model: string,
+      effort: string,
+    ): acp.SessionConfigOption[] => [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: model,
+        options: [
+          { value: "fast", name: "Fast" },
+          { value: "deep", name: "Deep" },
+        ],
+      },
+      {
+        id: "effort",
+        name: "Effort",
+        category: "thought_level",
+        type: "select",
+        currentValue: effort,
+        options: [
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ]
+    const sessionState = new Map<string, { model: string; effort: string }>([
+      ["saved-resume-1", { model: "fast", effort: "high" }],
+      ["saved-resume-2", { model: "fast", effort: "high" }],
+    ])
+    const setConfigCalls: {
+      sessionId: string
+      configId: string
+      value: string
+    }[] = []
+    let created = 0
+    const app = acp
+      .agent()
+      .onRequest("initialize", () => ({
+        protocolVersion: acp.PROTOCOL_VERSION,
+        agentCapabilities: { sessionCapabilities: { resume: {} } },
+      }))
+      .onRequest("session/new", () => {
+        const sessionId = `new-${++created}`
+        sessionState.set(sessionId, { model: "fast", effort: "high" })
+        return {
+          sessionId,
+          configOptions: configOptions("fast", "high"),
+        }
+      })
+      .onRequest("session/resume", () => ({}))
+      .onRequest("session/set_config_option", ({ params }) => {
+        const value = String(params.value)
+        setConfigCalls.push({
+          sessionId: params.sessionId,
+          configId: params.configId,
+          value,
+        })
+        const current = sessionState.get(params.sessionId) ?? {
+          model: "fast",
+          effort: "high",
+        }
+        if (params.configId === "model") current.model = value
+        if (params.configId === "effort") current.effort = value
+        sessionState.set(params.sessionId, current)
+        return { configOptions: configOptions(current.model, current.effort) }
+      })
+      .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
+    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+    transport.mockImplementation(function (this: acp.ClientApp) {
+      transport.mockRestore()
+      return this.connect(app)
+    })
+    onTestFinished(() => transport.mockRestore())
+    const { chat, outbox, store } = await startChat()
+    await waitFor(outbox, isReady)
+
+    // When an earlier conversation sets status.config to deep/low, then a saved conversation resumes with {}
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_settings",
+      model: "deep",
+      effort: "low",
+    })
+    prompt(chat, "c0", "warm")
+    await waitFor(outbox, turnEnd("c0"))
+
+    await store.compareAndSet("c1", undefined, {
+      sessionId: "saved-resume-1",
+      instructionsPending: false,
+    })
+    prompt(chat, "c1", "first")
+    const end = await waitFor(outbox, turnEnd("c1"))
+
+    // Then applySettings still configures the reopened session, status.config is preserved, and modelName is populated
+    expect(
+      setConfigCalls.filter(({ sessionId }) => sessionId === "saved-resume-1"),
+    ).toEqual([
+      { sessionId: "saved-resume-1", configId: "model", value: "deep" },
+      { sessionId: "saved-resume-1", configId: "effort", value: "low" },
+    ])
+    expect(end.result).toEqual({
+      outcome: "completed",
+      modelName: "Deep",
+      stopReason: "end_turn",
+      usage: null,
+    })
+    const configAfterC1 = outbox.filter(isReady).at(-1)?.config
+    expect(configAfterC1?.model?.current).toBe("deep")
+    expect(configAfterC1?.model?.choices.map(({ value }) => value)).toEqual([
+      "fast",
+      "deep",
+    ])
+    expect(configAfterC1?.effort?.current).toBe("low")
+    expect(configAfterC1?.effort?.choices.map(({ value }) => value)).toEqual([
+      "low",
+      "high",
+    ])
+
+    // And a second prompt in c1 does not redundantly re-apply confirmed settings
+    prompt(chat, "c1", "second")
+    const end2 = await waitFor(
+      outbox,
+      (msg): msg is AgentTurnEndMessage =>
+        msg.type === "agent_turn_end" && msg.turnId === "c1-second",
+    )
+    expect(
+      setConfigCalls.filter(({ sessionId }) => sessionId === "saved-resume-1"),
+    ).toHaveLength(2)
+    expect(end2.result).toMatchObject({
+      outcome: "completed",
+      modelName: "Deep",
+    })
+
+    // And reopening with default (null) settings still preserves the picker catalog
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_settings",
+      model: null,
+      effort: null,
+    })
+    await store.compareAndSet("c2", undefined, {
+      sessionId: "saved-resume-2",
+      instructionsPending: false,
+    })
+    prompt(chat, "c2", "default")
+    const endC2 = await waitFor(outbox, turnEnd("c2"))
+    expect(endC2.result).toMatchObject({
+      outcome: "completed",
+      modelName: "Deep",
+    })
+    const configAfterC2 = outbox.filter(isReady).at(-1)?.config
+    expect(configAfterC2?.model?.choices.map(({ value }) => value)).toEqual([
+      "fast",
+      "deep",
+    ])
+    expect(configAfterC2?.effort?.choices.map(({ value }) => value)).toEqual([
+      "low",
+      "high",
+    ])
+  })
+
+  it.each(["resume", "load"] as const)(
+    "sends Claude Code allowedTools metadata on session/new and session/%s",
+    async (mode) => {
+      // Given an agent advertising either session/resume or session/load
+      const expectedMeta = {
+        claudeCode: {
+          options: { allowedTools: ["mcp__questdb_console"] },
+        },
+      }
+      const newMetas: unknown[] = []
+      const reopenMetas: unknown[] = []
+      const app = acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+          agentCapabilities:
+            mode === "resume"
+              ? { sessionCapabilities: { resume: {} } }
+              : { loadSession: true },
+        }))
+        .onRequest("session/new", ({ params }) => {
+          newMetas.push(params._meta)
+          return { sessionId: "warm-1" }
+        })
+        .onRequest("session/resume", ({ params }) => {
+          reopenMetas.push(params._meta)
+          return {}
+        })
+        .onRequest("session/load", ({ params }) => {
+          reopenMetas.push(params._meta)
+          return {}
+        })
+        .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
+      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+      transport.mockImplementation(function (this: acp.ClientApp) {
+        transport.mockRestore()
+        return this.connect(app)
+      })
+      onTestFinished(() => transport.mockRestore())
+      const { chat, outbox, store } = await startChat()
+      await waitFor(outbox, isReady)
+      await store.compareAndSet("c1", undefined, {
+        sessionId: "saved-meta-1",
+        instructionsPending: false,
+      })
+
+      // When a saved conversation is reopened
+      prompt(chat, "c1", "hello")
+      const end = await waitFor(outbox, turnEnd("c1"))
+
+      // Then both session/new and session/resume or session/load carry QuestDB tool pre-approval
+      expect(end.result.outcome).toBe("completed")
+      expect(newMetas).toEqual([expectedMeta])
+      expect(reopenMetas).toEqual([expectedMeta])
+    },
+  )
+
   it("requests missing history before dispatching to a replacement session", async () => {
     const first = await startChat()
     setEffort(first.chat)
@@ -1351,7 +1704,11 @@ describe("AgentChat", () => {
           update: {
             sessionUpdate: "plan",
             entries: [
-              { content: "Render chart", priority: "medium", status: "in_progress" },
+              {
+                content: "Render chart",
+                priority: "medium",
+                status: "in_progress",
+              },
             ],
           },
         })
@@ -1831,9 +2188,7 @@ describe("AgentChat restart", () => {
   it("ignores superseded warm startups and preserves an active conversation's config", async () => {
     // Given controlled connection/session startups
     let rejectFirstConnection: ((err: Error) => void) | undefined
-    let resolveWarmSession:
-      | ((res: acp.NewSessionResponse) => void)
-      | undefined
+    let resolveWarmSession: ((res: acp.NewSessionResponse) => void) | undefined
     const modelOption = (currentValue: string): acp.SessionConfigOption[] => [
       {
         id: "model",
@@ -1849,10 +2204,12 @@ describe("AgentChat restart", () => {
     ]
     const app = acp
       .agent()
-      .onRequest("session/new", () =>
-        new Promise<acp.NewSessionResponse>((resolve) => {
-          resolveWarmSession = resolve
-        }),
+      .onRequest(
+        "session/new",
+        () =>
+          new Promise<acp.NewSessionResponse>((resolve) => {
+            resolveWarmSession = resolve
+          }),
       )
       .onRequest("session/resume", () => ({
         configOptions: modelOption("saved-model"),
@@ -1916,6 +2273,77 @@ describe("AgentChat restart", () => {
       .at(-1)
     expect(latestStatus?.config?.model?.current).toBe("saved-model")
   })
+
+  it.each(["agent_restart", "stop"] as const)(
+    "reports the agent stopped rather than raw ACP connection closed when %s interrupts an active turn",
+    async (action) => {
+      // Given a running turn on a real ACP process
+      const { chat, outbox } = await startChat()
+      await waitFor(outbox, isReady)
+      prompt(chat, "c1", "slow")
+      await vi.waitFor(() => {
+        if (replyText(outbox, "c1").length < 1) throw new Error("not streaming")
+      })
+
+      // When agent_restart or chat.stop() ends the process mid-turn
+      if (action === "agent_restart") {
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_restart",
+        })
+      } else {
+        await chat.stop()
+      }
+
+      // Then the turn fails with user-facing wording and never leaks "ACP connection closed"
+      const end = await waitFor(outbox, turnEnd("c1"))
+      expect(end.result).toEqual({
+        outcome: "failed",
+        error: "The coding agent stopped.",
+      })
+      expect(JSON.stringify(outbox)).not.toContain("ACP connection closed")
+    },
+  )
+
+  it.each(["agent_restart", "stop"] as const)(
+    "reports the agent stopped rather than raw ACP connection closed when %s interrupts a starting turn",
+    async (action) => {
+      // Given a turn waiting on initialize for a slow-starting real ACP process
+      const folder = mkdtempSync(join(tmpdir(), "agent-chat-starting-"))
+      folders.push(folder)
+      const pidFile = join(folder, "pids")
+      const { chat, outbox } = await startChat({
+        launch: {
+          env: {
+            FAKE_AGENT_START_DELAY_MS: "5000",
+            FAKE_AGENT_PID_FILE: pidFile,
+          },
+        },
+      })
+      prompt(chat, "c1", "hello")
+      await vi.waitFor(() => {
+        if (pidsIn(pidFile).length === 0) throw new Error("not spawned yet")
+      })
+
+      // When agent_restart or chat.stop() interrupts setup
+      if (action === "agent_restart") {
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_restart",
+        })
+      } else {
+        await chat.stop()
+      }
+
+      // Then the turn fails with user-facing wording and never leaks "ACP connection closed"
+      const end = await waitFor(outbox, turnEnd("c1"))
+      expect(end.result).toEqual({
+        outcome: "failed",
+        error: "The coding agent stopped.",
+      })
+      expect(JSON.stringify(outbox)).not.toContain("ACP connection closed")
+    },
+  )
 })
 
 describe("AcpAgentProcess", () => {

@@ -146,19 +146,88 @@ export type DesiredAgentConfig = {
   effort: string | null
 }
 
+// Settings inherited from the agent's last known catalog because a reopened
+// session omitted them; their actual value on that session is not confirmed yet.
+export type UnconfirmedAgentConfig = {
+  model: boolean
+  effort: boolean
+}
+
+// Combines a newer config snapshot onto an earlier one (e.g., repeated
+// config_option_update notifications during session/load). A full snapshot
+// with a model replaces an earlier full snapshot so switching to a model
+// without effort clears effort; partial updates and empty snapshots keep
+// the other field.
+export const mergeConfigUpdate = (
+  previous: AgentConfig | null,
+  next: AgentConfig,
+): AgentConfig | null => {
+  if (!next.model && !next.effort) return previous
+  if (!previous) return next
+  if (next.model && next.effort) return next
+  if (next.model) {
+    return previous.model
+      ? next
+      : { model: next.model, effort: previous.effort }
+  }
+  return { model: previous.model, effort: next.effort }
+}
+
+// Resolves a reopened session's config from the reopen response, any
+// config_option_update notifications emitted while reopening, and the agent's
+// already-known catalog. Fields taken only from the fallback catalog are
+// marked unconfirmed so applySettings still applies explicit user choices.
+export const resolveReopenedConfig = (
+  response: SessionSettings,
+  captured: AgentConfig | null,
+  fallback: AgentConfig | null,
+): { config: AgentConfig; unconfirmed: UnconfirmedAgentConfig } => {
+  const fromResponse = toAgentConfig(response)
+  const reported =
+    fromResponse.model?.id === SESSION_MODEL_ID && !fromResponse.effort
+      ? { model: fromResponse.model, effort: captured?.effort ?? null }
+      : mergeConfigUpdate(captured, fromResponse)
+
+  if (!reported) {
+    const model = fallback?.model ?? null
+    const effort = fallback?.effort ?? null
+    return {
+      config: { model, effort },
+      unconfirmed: { model: model !== null, effort: effort !== null },
+    }
+  }
+
+  const model = reported.model ?? fallback?.model ?? null
+  const effort =
+    reported.effort ??
+    (reported.model && reported.model.id !== SESSION_MODEL_ID
+      ? null
+      : (fallback?.effort ?? null))
+
+  return {
+    config: { model, effort },
+    unconfirmed: {
+      model: reported.model === null && model !== null,
+      effort: reported.effort === null && effort !== null,
+    },
+  }
+}
+
 // The set_config_option calls that move a session to the console's choices.
 // A choice the agent does not offer is skipped, so a stale preference never
 // fails a turn.
 export const configChanges = (
   config: AgentConfig,
   desired: DesiredAgentConfig,
+  unconfirmed?: UnconfirmedAgentConfig,
 ): { configId: string; value: string }[] => {
   const changes: { configId: string; value: string }[] = []
-  for (const [setting, value] of [
-    [config.model, desired.model],
-    [config.effort, desired.effort],
+  for (const [setting, value, force] of [
+    [config.model, desired.model, unconfirmed?.model === true],
+    [config.effort, desired.effort, unconfirmed?.effort === true],
   ] as const) {
-    if (!setting || value === null || setting.current === value) continue
+    if (!setting || value === null || (!force && setting.current === value))
+      continue
     if (!setting.choices.some((choice) => choice.value === value)) continue
     changes.push({ configId: setting.id, value })
   }
