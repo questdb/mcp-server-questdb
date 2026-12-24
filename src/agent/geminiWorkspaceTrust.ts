@@ -4,12 +4,14 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
-  writeFileSync,
-  readFileSync,
-  realpathSync,
   statSync,
+  writeFileSync,
+  type Stats,
 } from "node:fs"
 import { homedir } from "node:os"
 import {
@@ -243,6 +245,50 @@ const trustedFoldersPath = (workspace: string): string => {
   )
 }
 
+const MAX_SYMLINK_DEPTH = 40
+
+const resolveWriteTarget = (file: string): string => {
+  try {
+    return realpathSync(file)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err
+  }
+  let current = resolve(file)
+  for (let depth = 0; ; depth++) {
+    let stat: Stats
+    try {
+      stat = lstatSync(current)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") break
+      throw err
+    }
+    if (!stat.isSymbolicLink()) break
+    if (depth >= MAX_SYMLINK_DEPTH)
+      throw Object.assign(
+        new Error(`ELOOP: too many levels of symbolic links, open '${file}'`),
+        { code: "ELOOP" },
+      )
+    const linkTarget = readlinkSync(current)
+    if (
+      linkTarget.endsWith("/") ||
+      (process.platform === "win32" && linkTarget.endsWith("\\"))
+    )
+      throw Object.assign(
+        new Error(
+          `ENOENT: symbolic link target is a directory path: ${linkTarget}`,
+        ),
+        { code: "ENOENT" },
+      )
+    current = resolve(realpathSync(dirname(current)), linkTarget)
+    try {
+      return realpathSync(current)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err
+    }
+  }
+  return join(realpathSync(dirname(current)), basename(current))
+}
+
 export const saveWorkspaceTrust = async (
   workspace: string,
   previous: WorkspaceTrust,
@@ -251,10 +297,9 @@ export const saveWorkspaceTrust = async (
   try {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
     // Use Gemini's lock directory even on the first write. Follow a custom
-    // trust-file symlink when replacing its contents.
-    const target = existsSync(file)
-      ? realpathSync(file)
-      : join(realpathSync(dirname(file)), basename(file))
+    // trust-file symlink chain (including dangling links) without replacing
+    // the symlink itself.
+    const target = resolveWriteTarget(file)
     const release = await lockfile.lock(target, {
       realpath: false,
       retries: { retries: 8, minTimeout: 50, maxTimeout: 300 },

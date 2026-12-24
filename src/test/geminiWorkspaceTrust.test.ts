@@ -4,8 +4,9 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  realpathSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -847,6 +848,201 @@ describe("Gemini connect preflight", () => {
       expect(checkedPaths).toContain(realFile)
       expect(checkedPaths).toContain(realDir)
       expect(checkedPaths).not.toContain(parse(linkFile).root)
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "preserves an existing-target trust-file symlink when updating rules",
+    async () => {
+      const dotfiles = join(home, "dotfiles")
+      const target = join(dotfiles, "trustedFolders.json")
+      const other = join(home, "work", "other")
+      mkdirSync(dotfiles)
+      mkdirSync(other)
+      writeFileSync(target, JSON.stringify({ [other]: "TRUST_FOLDER" }))
+      symlinkSync(target, rules)
+
+      await saveWorkspaceTrust(workspace, "unknown")
+
+      expect(lstatSync(rules).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(rules)).toBe(target)
+      expect(readRules(target)).toEqual({
+        [other]: "TRUST_FOLDER",
+        [workspace]: "TRUST_FOLDER",
+      })
+      expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "creates the target and preserves dangling absolute, relative, and multi-hop trust-file symlinks",
+    async () => {
+      const input = process.stdin.isTTY
+      const output = process.stdout.isTTY
+      process.stdin.isTTY = process.stdout.isTTY = true
+      onTestFinished(() => {
+        process.stdin.isTTY = input
+        process.stdout.isTTY = output
+      })
+
+      // Absolute dangling symlink at ~/.gemini/trustedFolders.json via interactive prompt.
+      const dotfiles = join(home, "dotfiles")
+      mkdirSync(dotfiles)
+      const absTarget = join(dotfiles, "trustedFolders.json")
+      symlinkSync(absTarget, rules)
+
+      const { select } = await import("@inquirer/prompts")
+      vi.mocked(select).mockClear()
+      vi.mocked(select).mockResolvedValueOnce("always")
+
+      expect(await confirmGeminiWorkspaceTrust(workspace, {})).toBe(true)
+      expect(lstatSync(rules).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(rules)).toBe(absTarget)
+      expect(existsSync(absTarget)).toBe(true)
+      expect(readRules(absTarget)).toEqual({ [workspace]: "TRUST_FOLDER" })
+      expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
+
+      // Relative dangling symlink inside a symlinked parent directory resolves against realpath(dirname).
+      const realGemini = join(home, "real-gemini")
+      const linkGemini = join(home, "link-gemini")
+      mkdirSync(realGemini)
+      symlinkSync(realGemini, linkGemini)
+      const relLink = join(linkGemini, "trustedFolders.json")
+      const relLinkTarget = "../dotfiles/relative-trust.json"
+      const relFinalTarget = join(dotfiles, "relative-trust.json")
+      symlinkSync(relLinkTarget, join(realGemini, "trustedFolders.json"))
+      vi.stubEnv("GEMINI_CLI_TRUSTED_FOLDERS_PATH", relLink)
+
+      await saveWorkspaceTrust(workspace, "unknown")
+      expect(lstatSync(relLink).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(relLink)).toBe(relLinkTarget)
+      expect(existsSync(relFinalTarget)).toBe(true)
+      expect(readRules(relFinalTarget)).toEqual({ [workspace]: "TRUST_FOLDER" })
+      expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
+
+      // Multi-hop dangling symlink chain mixing absolute and relative links.
+      const hopDir = join(home, "hops")
+      const finalDir = join(home, "final")
+      mkdirSync(hopDir)
+      mkdirSync(finalDir)
+      const hop1 = join(hopDir, "hop1.json")
+      const chainEntry = join(home, "chain-entry.json")
+      const chainFinal = join(finalDir, "chained.json")
+      symlinkSync("../final/chained.json", hop1)
+      symlinkSync(hop1, chainEntry)
+      vi.stubEnv("GEMINI_CLI_TRUSTED_FOLDERS_PATH", chainEntry)
+
+      await saveWorkspaceTrust(workspace, "unknown")
+      expect(lstatSync(chainEntry).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(chainEntry)).toBe(hop1)
+      expect(lstatSync(hop1).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(hop1)).toBe("../final/chained.json")
+      expect(existsSync(chainFinal)).toBe(true)
+      expect(readRules(chainFinal)).toEqual({ [workspace]: "TRUST_FOLDER" })
+      expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "fails closed with ENOENT and preserves a dangling trust-file symlink into a missing parent or directory path",
+    async () => {
+      const missingRoot = join(home, "unmounted")
+      const missingTarget = join(missingRoot, "gemini", "trustedFolders.json")
+      symlinkSync(missingTarget, rules)
+
+      let caught: unknown
+      try {
+        await saveWorkspaceTrust(workspace, "unknown")
+      } catch (err) {
+        caught = err
+      }
+      expect(caught).toBeInstanceOf(Error)
+      expect(((caught as Error).cause as NodeJS.ErrnoException).code).toBe(
+        "ENOENT",
+      )
+      expect(lstatSync(rules).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(rules)).toBe(missingTarget)
+      expect(existsSync(missingRoot)).toBe(false)
+      expect(existsSync(missingTarget)).toBe(false)
+
+      // A dangling symlink with a trailing slash must not create a regular file.
+      const dirLink = join(home, "dir-target-link.json")
+      symlinkSync("missing-dir/", dirLink)
+      vi.stubEnv("GEMINI_CLI_TRUSTED_FOLDERS_PATH", dirLink)
+
+      let trailingSlashErr: unknown
+      try {
+        await saveWorkspaceTrust(workspace, "unknown")
+      } catch (err) {
+        trailingSlashErr = err
+      }
+      expect(trailingSlashErr).toBeInstanceOf(Error)
+      expect(
+        ((trailingSlashErr as Error).cause as NodeJS.ErrnoException).code,
+      ).toBe("ENOENT")
+      expect(lstatSync(dirLink).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(dirLink)).toBe("missing-dir/")
+      expect(existsSync(join(home, "missing-dir"))).toBe(false)
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "fails cleanly with ELOOP and preserves cyclic trust-file symlinks",
+    async () => {
+      const loopB = join(home, "loop-b.json")
+      symlinkSync(loopB, rules)
+      symlinkSync(rules, loopB)
+
+      let cycleErr: unknown
+      try {
+        await saveWorkspaceTrust(workspace, "unknown")
+      } catch (err) {
+        cycleErr = err
+      }
+      expect(cycleErr).toBeInstanceOf(Error)
+      expect(((cycleErr as Error).cause as NodeJS.ErrnoException).code).toBe(
+        "ELOOP",
+      )
+      expect(lstatSync(rules).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(rules)).toBe(loopB)
+      expect(lstatSync(loopB).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(loopB)).toBe(rules)
+
+      // Self-referencing symlink also fails with ELOOP and stays intact.
+      const selfLoop = join(home, "self-loop.json")
+      symlinkSync(selfLoop, selfLoop)
+      vi.stubEnv("GEMINI_CLI_TRUSTED_FOLDERS_PATH", selfLoop)
+
+      let selfErr: unknown
+      try {
+        await saveWorkspaceTrust(workspace, "unknown")
+      } catch (err) {
+        selfErr = err
+      }
+      expect(selfErr).toBeInstanceOf(Error)
+      expect(((selfErr as Error).cause as NodeJS.ErrnoException).code).toBe(
+        "ELOOP",
+      )
+      expect(lstatSync(selfLoop).isSymbolicLink()).toBe(true)
+      expect(readlinkSync(selfLoop)).toBe(selfLoop)
+
+      // Guard against symlink cycles inside the manual resolution loop as well.
+      vi.mocked(realpathSync).mockImplementation((target: PathLike) => {
+        if (String(target) === selfLoop)
+          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" })
+        return realFs.realpathSync(target)
+      })
+      let manualLoopErr: unknown
+      try {
+        await saveWorkspaceTrust(workspace, "unknown")
+      } catch (err) {
+        manualLoopErr = err
+      }
+      expect(manualLoopErr).toBeInstanceOf(Error)
+      expect(
+        ((manualLoopErr as Error).cause as NodeJS.ErrnoException).code,
+      ).toBe("ELOOP")
+      expect(lstatSync(selfLoop).isSymbolicLink()).toBe(true)
     },
   )
 })
