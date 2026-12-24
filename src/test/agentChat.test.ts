@@ -40,6 +40,7 @@ const FAKE_AGENT = fileURLToPath(
 type Harness = {
   chat: AgentChat
   outbox: AgentOutboundMessage[]
+  failedSends: AgentOutboundMessage[]
   store: AgentSessionStore
   storePath: string
 }
@@ -60,7 +61,7 @@ type ChatOptions = {
   mcpUrl?: string | ((route: string) => string)
   onMcpServerOffered?: (chat: AgentChat, route: string) => void
   // Whether the console's socket takes a frame right now.
-  writable?: () => boolean
+  writable?: (msg: AgentOutboundMessage) => boolean
   maxBufferedBytes?: number
 }
 
@@ -86,6 +87,7 @@ const startChat = async ({
   }
   const store = new AgentSessionStore(path, agent, "/tmp", log)
   const outbox: AgentOutboundMessage[] = []
+  const failedSends: AgentOutboundMessage[] = []
   const chat = new AgentChat({
     info: { id: "fake", label: "Fake Agent", cwd: folder },
     launch: agent,
@@ -100,7 +102,10 @@ const startChat = async ({
     },
     store,
     send: (msg) => {
-      if (!writable()) return false
+      if (!writable(msg)) {
+        failedSends.push(msg)
+        return false
+      }
       outbox.push(msg)
       return true
     },
@@ -110,7 +115,7 @@ const startChat = async ({
   chats.push(chat)
   chat.onBrowserAttached(false)
   chat.start()
-  return { chat, outbox, store, storePath: path }
+  return { chat, outbox, failedSends, store, storePath: path }
 }
 
 const createBridge = () => {
@@ -1007,28 +1012,29 @@ describe("AgentChat", () => {
 
   it("holds turn updates while the console is away and delivers them on reconnect", async () => {
     // Given
-    const { chat, outbox } = await startChat()
+    const log = vi.fn<Log>()
+    const { chat, outbox } = await startChat({ log })
     setEffort(chat)
-    await vi.waitFor(() => {
-      if (
-        !outbox.some(
-          (msg) => msg.type === "agent_status" && msg.state === "ready",
-        )
-      ) {
-        throw new Error("not ready")
-      }
-    })
+    await waitFor(outbox, isReady)
     chat.onBrowserDetached()
 
     // When
     prompt(chat, "c1", "hello")
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    await vi.waitFor(
+      () =>
+        expect(log).toHaveBeenCalledWith(
+          "INFO",
+          "agent turn finished: end_turn",
+        ),
+      { timeout: 10_000 },
+    )
     const deliveredWhileAway = outbox.filter(turnEnd("c1")).length
+    expect(deliveredWhileAway).toBe(0)
+    expect(replyText(outbox, "c1")).toBe("")
     chat.onBrowserAttached(true)
 
     // Then
-    expect(deliveredWhileAway).toBe(0)
-    await waitFor(outbox, turnEnd("c1"))
+    expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
     expect(replyText(outbox, "c1")).toBe("echo:hello")
   })
 
@@ -2759,7 +2765,9 @@ describe("AgentChat failures the console waits on", () => {
     const folder = mkdtempSync(join(tmpdir(), "agent-chat-pids-"))
     folders.push(folder)
     const pidFile = join(folder, "pids")
+    const log = vi.fn<Log>()
     const { outbox } = await startChat({
+      log,
       launch: {
         env: {
           FAKE_AGENT_AUTH_METHOD: "fake_login",
@@ -2777,10 +2785,16 @@ describe("AgentChat failures the console waits on", () => {
         msg.type === "agent_status" && msg.state === "error",
     )
     const [pid] = pidsIn(pidFile)
-    await vi.waitFor(() => {
-      if (pid === undefined || isRunning(pid)) throw new Error("running")
-    })
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    await vi.waitFor(
+      () => {
+        if (pid === undefined || isRunning(pid)) throw new Error("running")
+        expect(log).toHaveBeenCalledWith(
+          "WARN",
+          expect.stringMatching(/^agent process exited /),
+        )
+      },
+      { timeout: 10_000 },
+    )
 
     // Then the last status still says how to sign in
     const statuses = outbox.filter(
@@ -2953,22 +2967,28 @@ describe("AgentChat failures the console waits on", () => {
   it("keeps a turn's end the socket could not write, and delivers it when the console is back", async () => {
     // Given a console whose socket stops taking frames as it closes
     let writable = true
-    const { chat, outbox } = await startChat({ writable: () => writable })
+    const { chat, outbox, failedSends } = await startChat({
+      writable: () => writable,
+    })
     setEffort(chat)
     await waitFor(outbox, isReady)
 
     // When a turn ends while the socket is closing, then the console is back
     writable = false
     prompt(chat, "c1", "hello")
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    await waitFor(failedSends, turnEnd("c1"))
     const deliveredWhileClosing = outbox.filter(turnEnd("c1")).length
+    const failedTurnEnds = failedSends.filter(turnEnd("c1")).length
+    expect(failedTurnEnds).toBe(1)
+    expect(deliveredWhileClosing).toBe(0)
+    expect(replyText(outbox, "c1")).toBe("")
+    expect(replyText(failedSends, "c1")).toBe("echo:hello")
     writable = true
     chat.onBrowserDetached()
     chat.onBrowserAttached(true)
 
     // Then
-    expect(deliveredWhileClosing).toBe(0)
-    await waitFor(outbox, turnEnd("c1"))
+    expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
     expect(replyText(outbox, "c1")).toBe("echo:hello")
   })
 
