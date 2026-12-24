@@ -79,6 +79,37 @@ type BufferedMessage = {
 const messageBytes = (msg: AgentOutboundMessage): number =>
   Buffer.byteLength(JSON.stringify(msg))
 
+// Only terminal control frames survive detached grace expiry: question
+// closures dismiss cards that closed offline, and turn ends settle completed
+// turns (rewritten to expired unless already failed or cancelled).
+const expireBufferedMessage = (entry: BufferedMessage): BufferedMessage[] => {
+  const { msg } = entry
+  switch (msg.type) {
+    case "agent_question_closed":
+      return [entry]
+    case "agent_turn_end": {
+      if (
+        msg.result.outcome === "failed" ||
+        msg.result.stopReason === "cancelled"
+      ) {
+        return [entry]
+      }
+      const next: AgentOutboundMessage = {
+        ...msg,
+        result: {
+          outcome: "failed",
+          error: EXPIRED_REPLY,
+        },
+      }
+      return [{ msg: next, bytes: messageBytes(next) }]
+    }
+    case "agent_update":
+    case "agent_status":
+    case "agent_question":
+      return []
+  }
+}
+
 const webAddress = (value: string): URL | null => {
   if (!/^https?:\/\/[^/?#]/i.test(value) || /[\s\\]/.test(value)) return null
   try {
@@ -394,24 +425,8 @@ export class AgentChat implements AgentChannel {
       this.graceTimer = null
       if (this.stopped) return
       // Completed turns are no longer in activeTurns. Expire their content,
-      // but keep an end for the returning console so it can offer Retry.
-      this.replaceOutbox(
-        this.outbox.flatMap(({ msg }) => {
-          if (msg.type !== "agent_turn_end") return []
-          const next =
-            msg.result.outcome === "failed" ||
-            msg.result.stopReason === "cancelled"
-              ? msg
-              : {
-                  ...msg,
-                  result: {
-                    outcome: "failed" as const,
-                    error: EXPIRED_REPLY,
-                  },
-                }
-          return [{ msg: next, bytes: messageBytes(next) }]
-        }),
-      )
+      // but keep question closures and turn ends for the returning console.
+      this.replaceOutbox(this.outbox.flatMap(expireBufferedMessage))
       for (const [conversationId, turn] of this.activeTurns) {
         // The prompt may have finished and be awaiting its session save.
         turn.replayError ??= "expired"

@@ -3142,6 +3142,162 @@ describe("AgentChat while the console is away", () => {
       expect(end.result.error).toMatch(/expired.*retry/i)
   })
 
+  it.each([
+    ["form", "cancel_request"],
+    ["url", "cancel_request"],
+    ["url", "elicitation_complete"],
+  ] as const)(
+    "retains buffered agent_question_closed across detached grace expiry for %s (%s)",
+    async (mode, closeVia) => {
+      // Given an agent that closes an elicitation while detached and keeps working past DETACHED_GRACE_MS
+      let cancelElicitation!: () => void
+      let agentClient!: acp.AgentContext
+      let releaseTurn!: () => void
+      const turnGate = new Promise<void>((resolve) => {
+        releaseTurn = resolve
+      })
+      let cancelNotified!: () => void
+      const sessionCancelled = new Promise<void>((resolve) => {
+        cancelNotified = resolve
+      })
+      let markPostCloseWork!: () => void
+      const postCloseWorkLogged = new Promise<void>((resolve) => {
+        markPostCloseWork = resolve
+      })
+      const results: acp.CreateElicitationResponse[] = []
+      const app = acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+        }))
+        .onRequest("session/new", () => ({ sessionId: "s" }))
+        .onNotification("session/cancel", () => {
+          cancelNotified()
+        })
+        .onRequest("session/prompt", async ({ client, params }) => {
+          agentClient = client
+          const controller = new AbortController()
+          cancelElicitation = () => controller.abort()
+          const answer = await client.request(
+            "elicitation/create",
+            mode === "form"
+              ? {
+                  mode: "form",
+                  sessionId: params.sessionId,
+                  message: "Pick a format",
+                  requestedSchema: {
+                    type: "object",
+                    properties: {
+                      format: { type: "string", title: "Format" },
+                    },
+                  },
+                }
+              : {
+                  mode: "url",
+                  sessionId: params.sessionId,
+                  elicitationId: "grace-link-1",
+                  url: "https://auth.example.com/login",
+                  message: "Sign in while away",
+                },
+            { cancellationSignal: controller.signal },
+          )
+          results.push(answer)
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "stale-offline-chunk" },
+            },
+          })
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "notice",
+              severity: "info",
+              title: "post-close-work",
+            },
+          })
+          await turnGate
+          return { stopReason: "cancelled" }
+        })
+      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+      transport.mockImplementation(function (this: acp.ClientApp) {
+        transport.mockRestore()
+        return this.connect(app)
+      })
+      onTestFinished(() => {
+        releaseTurn()
+        transport.mockRestore()
+      })
+      const { chat, outbox } = await startChat({
+        log: (_, message) => {
+          if (message === "agent notice: post-close-work") {
+            markPostCloseWork()
+          }
+        },
+      })
+      await waitFor(outbox, isReady)
+
+      prompt(chat, "c1", `ask-${mode}-${closeVia}`)
+      const question = await waitFor(
+        outbox,
+        (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+      )
+
+      // When the console detaches, the elicitation closes offline, DETACHED_GRACE_MS expires,
+      // and the same console reconnects before session/prompt finishes unwinding
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+      chat.onBrowserDetached()
+      outbox.length = 0
+      if (closeVia === "cancel_request") {
+        cancelElicitation()
+      } else {
+        await agentClient.notify("elicitation/complete", {
+          elicitationId: "grace-link-1",
+        })
+      }
+      await postCloseWorkLogged
+      vi.advanceTimersByTime(DETACHED_GRACE_MS)
+      vi.useRealTimers()
+      await sessionCancelled
+
+      chat.onBrowserAttached(true)
+
+      // Then agent_question_closed is delivered immediately on reconnect while expired updates stay dropped
+      expect(
+        outbox.filter(
+          (msg) =>
+            msg.type === "agent_question_closed" &&
+            msg.requestId === question.requestId,
+        ),
+      ).toHaveLength(1)
+      expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
+      expect(outbox.some(turnEnd("c1"))).toBe(false)
+      expect(replyText(outbox, "c1")).toBe("")
+      expect(noticesOf(outbox, "c1")).toEqual([])
+
+      // And once session/prompt finishes unwinding, the turn ends as expired without replaying closures again
+      releaseTurn()
+      const end = await waitFor(outbox, turnEnd("c1"))
+      expect(end.result.outcome).toBe("failed")
+      if (end.result.outcome === "failed") {
+        expect(end.result.error).toMatch(/expired.*retry/i)
+      }
+      expect(replyText(outbox, "c1")).toBe("")
+      expect(results).toEqual([
+        { action: closeVia === "cancel_request" ? "cancel" : "accept" },
+      ])
+
+      outbox.length = 0
+      chat.onBrowserDetached()
+      chat.onBrowserAttached(true)
+      expect(outbox.some((msg) => msg.type === "agent_question_closed")).toBe(
+        false,
+      )
+      expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
+    },
+  )
+
   it("keeps a running turn when the console comes back within the grace period", async () => {
     // Given a turn that streams until it is stopped
     const { chat, outbox } = await startStreaming()
