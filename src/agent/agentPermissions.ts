@@ -1,9 +1,23 @@
 import type * as acp from "@agentclientprotocol/sdk"
+import { QUESTDB_MCP_SERVER_NAME } from "./questdbMcpHttpServer.js"
 
-// The exact tool names agents give our MCP server's tools: Claude Code and Pi
-// use `mcp__<server>__<tool>`, Codex `mcp.<server>.<tool>`.
-const QUESTDB_TOOL_NAME =
-  /^(mcp__questdb_console__|mcp\.questdb_console\.)[a-z_]+$/
+const escapeRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+
+const SERVER = escapeRegExp(QUESTDB_MCP_SERVER_NAME)
+
+// The exact structured tool names agents give our MCP server's tools:
+// Claude Code and Pi use `mcp__<server>__<tool>`, Codex `mcp.<server>.<tool>`,
+// Antigravity `mcp_<server>_<8hex>_<tool>` (or `mcp_<server>_<tool>`), and
+// OpenCode `<server>_<tool>`.
+const QUESTDB_TOOL_NAME = new RegExp(
+  `^(?:mcp__${SERVER}__|mcp\\.${SERVER}\\.|mcp_${SERVER}_(?:[0-9a-fA-F]{8}_)?|${SERVER}_)[a-z][a-z_]*$`,
+)
+
+// Local mutating/execution actions never get session-wide approval even if a
+// tool call carries a QuestDB-shaped name. Read/search/fetch are intentionally
+// excluded because ACP adapters may tag read-only QuestDB MCP tools with those
+// kinds; non-QuestDB read/search/fetch tools are already excluded by name.
 const LOCAL_ACTION_KINDS = new Set(["execute", "edit", "delete", "move"])
 
 // Only the structured tool name identifies a QuestDB tool. The title is free

@@ -3,7 +3,14 @@ import {
   MAX_EMBEDDED_TEXT_CHARS,
   MAX_INLINE_IMAGE_CHARS,
   contentMarkdown,
+  parseHttpUrl,
 } from "../agent/agentContent.js"
+import {
+  BASE64_RE,
+  MAX_IMAGE_DATA_CHARS,
+  parseInboundAgentMessage,
+} from "../agent/inboundMessages.js"
+import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 
 describe("contentMarkdown", () => {
   it("shows an image the agent sends inline", () => {
@@ -328,5 +335,49 @@ describe("contentMarkdown", () => {
 
     // Then
     expect(result).toBe(expected)
+  })
+})
+
+describe("shared URL and base64 validators", () => {
+  it("parses plain http/https URLs and rejects control characters and credentials", () => {
+    expect(parseHttpUrl("https://questdb.com/docs?q=1")?.href).toBe(
+      "https://questdb.com/docs?q=1",
+    )
+    expect(parseHttpUrl("http://127.0.0.1:9000/")).not.toBeNull()
+    for (const invalid of [
+      "https://example.com/a\u0000b",
+      "https://example.com/a\u001bb",
+      "https://example.com/a\u007fb",
+      "https://example.com/a\nb",
+      "https://example.com/a b",
+      "https://example.com/a\\b",
+      "https://user:pass@example.com/",
+      "javascript:alert(1)",
+      "https:///no-host",
+    ]) {
+      expect(parseHttpUrl(invalid)).toBeNull()
+    }
+  })
+
+  it("shares base64 padding validation and image size limit with inboundMessages", () => {
+    expect(MAX_INLINE_IMAGE_CHARS).toBe(MAX_IMAGE_DATA_CHARS)
+    expect(BASE64_RE.test("AAAA")).toBe(true)
+    expect(BASE64_RE.test("AAA=")).toBe(true)
+    expect(BASE64_RE.test("AA==")).toBe(true)
+    expect(BASE64_RE.test("AAAA===")).toBe(false)
+    expect(BASE64_RE.test("AA=AA")).toBe(false)
+
+    const promptWith = (data: string) =>
+      parseInboundAgentMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_prompt",
+        conversationId: "c1",
+        turnId: "t1",
+        prompt: [{ type: "image", mimeType: "image/png", data }],
+      })
+
+    expect(promptWith("iVBORw0KGgo=")).not.toBeNull()
+    expect(promptWith("AAAA===")).toBeNull()
+    expect(promptWith("AA=AA")).toBeNull()
   })
 })

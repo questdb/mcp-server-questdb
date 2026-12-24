@@ -38,11 +38,13 @@ import { AgentProcesses } from "./agentProcesses.js"
 import { LocalImageStream } from "./localImages.js"
 import {
   AGENT_MODE_INSTRUCTIONS,
+  QUESTDB_MCP_SERVER_NAME,
   type QuestdbMcpRoute,
 } from "./questdbMcpHttpServer.js"
 import { describeAgentError, isAuthError } from "./agentErrors.js"
 import type { AgentLaunch } from "./agentPresets.js"
 import type { AgentSessionStore, SessionMapping } from "./agentSessionStore.js"
+import { parseHttpUrl } from "./agentContent.js"
 import { autoApprovalOf } from "./agentPermissions.js"
 import {
   elicitationContentOf,
@@ -67,7 +69,7 @@ const CANCELLED_PERMISSION: acp.RequestPermissionResponse = {
 
 const CLAUDE_SESSION_META = {
   claudeCode: {
-    options: { allowedTools: ["mcp__questdb_console"] },
+    options: { allowedTools: [`mcp__${QUESTDB_MCP_SERVER_NAME}`] },
   },
 }
 
@@ -107,21 +109,6 @@ const expireBufferedMessage = (entry: BufferedMessage): BufferedMessage[] => {
     case "agent_status":
     case "agent_question":
       return []
-  }
-}
-
-const webAddress = (value: string): URL | null => {
-  if (!/^https?:\/\/[^/?#]/i.test(value) || /[\s\\]/.test(value)) return null
-  try {
-    const address = new URL(value)
-    return (address.protocol === "https:" || address.protocol === "http:") &&
-      Boolean(address.hostname) &&
-      !address.username &&
-      !address.password
-      ? address
-      : null
-  } catch {
-    return null
   }
 }
 
@@ -390,6 +377,12 @@ export class AgentChat implements AgentChannel {
         )
         this.cancelTurn(conversationId)
       }
+      for (const conversationId of new Set([
+        ...this.sessions.keys(),
+        ...this.routeByConversation.keys(),
+      ])) {
+        this.forgetSessionOf(conversationId)
+      }
     }
     this.sendStatus()
     const buffered = this.outbox
@@ -557,12 +550,16 @@ export class AgentChat implements AgentChannel {
     this.sessions.clear()
     this.warmAttempt++
     this.discardWarm(this.warm)
-    for (const [route, entry] of this.routes) {
-      if (entry.conversationId === null) this.routes.delete(route)
-    }
+    this.routes.clear()
+    this.routeByConversation.clear()
   }
 
   private forgetSessionOf(conversationId: string): void {
+    const route = this.routeByConversation.get(conversationId)
+    if (route) {
+      this.routeByConversation.delete(conversationId)
+      this.routes.delete(route)
+    }
     const session = this.sessions.get(conversationId)
     if (!session) return
     this.sessions.delete(conversationId)
@@ -599,7 +596,9 @@ export class AgentChat implements AgentChannel {
   private bindRoute(route: string, conversationId: string): void {
     const previous = this.routeByConversation.get(conversationId)
     if (previous && previous !== route) this.routes.delete(previous)
-    this.routes.get(route)!.conversationId = conversationId
+    const entry = this.routes.get(route)
+    if (!entry) return
+    entry.conversationId = conversationId
     this.routeByConversation.set(conversationId, route)
   }
 
@@ -634,12 +633,10 @@ export class AgentChat implements AgentChannel {
   // Gemini finishes MCP discovery before it opens the session, even when
   // workspace trust or MCP settings silently disabled the server.
   private checkGeminiTools(route: string): void {
-    if (
-      this.config.launch.id === "gemini" &&
-      !this.routes.get(route)?.toolsListed
-    )
+    const entry = this.routes.get(route)
+    if (this.config.launch.id === "gemini" && entry && !entry.toolsListed)
       throw new GeminiToolsUnavailable(
-        `Gemini CLI did not load the QuestDB tools. Open Gemini CLI in ${this.info.cwd}, run /permissions trust and choose Trust folder, then try again. If you already trust it, check that Gemini allows the questdb_console MCP server.`,
+        `Gemini CLI did not load the QuestDB tools. Open Gemini CLI in ${this.info.cwd}, run /permissions trust and choose Trust folder, then try again. If you already trust it, check that Gemini allows the ${QUESTDB_MCP_SERVER_NAME} MCP server.`,
       )
   }
 
@@ -726,11 +723,16 @@ export class AgentChat implements AgentChannel {
   private async sessionFor(
     connection: AcpAgentConnection,
     conversationId: string,
+    signal: AbortSignal,
     pendingWarm: PendingWarmSession | null = null,
-  ): Promise<LiveSession> {
+  ): Promise<LiveSession | null> {
     const { store } = this.config
     const saved = await store.get(conversationId)
     if (this.stopped) throw agentStopped()
+    if (signal.aborted) {
+      if (pendingWarm) this.discardWarm(pendingWarm)
+      return null
+    }
     const live = this.sessions.get(conversationId)
     if (
       live?.generation === connection.generation &&
@@ -743,42 +745,78 @@ export class AgentChat implements AgentChannel {
     if (live) this.forgetSessionOf(conversationId)
 
     let session: LiveSession
-    if (saved) {
-      if (pendingWarm) this.discardWarm(pendingWarm)
-      session =
-        (await this.reopenSession(connection, conversationId, saved)) ??
-        (await this.newSession(connection, this.routeFor(conversationId)))
-    } else {
-      const warmCandidate = this.processes.perConversation
-        ? pendingWarm
-        : this.warm
-      session =
-        (await this.claimWarmSession(
+    try {
+      if (saved) {
+        if (pendingWarm) this.discardWarm(pendingWarm)
+        const reopened = await this.reopenSession(
+          connection,
+          conversationId,
+          saved,
+        )
+        if (this.stopped) throw agentStopped()
+        if (signal.aborted) {
+          this.forgetSessionOf(conversationId)
+          return null
+        }
+        session =
+          reopened ??
+          (await this.newSession(connection, this.routeFor(conversationId)))
+      } else {
+        const warmCandidate = this.processes.perConversation
+          ? pendingWarm
+          : this.warm
+        const claimed = await this.claimWarmSession(
           connection,
           conversationId,
           warmCandidate,
-        )) ?? (await this.newSession(connection, this.routeFor(conversationId)))
-    }
-    if (this.stopped) throw agentStopped()
-
-    const conflict = await store.compareAndSet(conversationId, saved, session)
-    if (this.stopped) throw agentStopped()
-    if (conflict) {
-      const { current } = conflict
-      if (session.reopened && current?.sessionId === session.sessionId) {
-        session.instructionsPending = current.instructionsPending
-      } else {
-        // Another bridge won while we were opening. Never prompt the loser
-        // or replace the winner if it can't be reopened here.
-        const winner =
-          current &&
-          (await this.reopenSession(connection, conversationId, current))
-        if (!winner)
-          throw new Error("The saved agent session changed. Please retry.")
-        session = winner
+        )
+        if (this.stopped) throw agentStopped()
+        if (signal.aborted) {
+          this.forgetSessionOf(conversationId)
+          return null
+        }
+        session =
+          claimed ??
+          (await this.newSession(connection, this.routeFor(conversationId)))
       }
+      if (this.stopped) throw agentStopped()
+      if (signal.aborted) {
+        this.forgetSessionOf(conversationId)
+        return null
+      }
+
+      const conflict = await store.compareAndSet(conversationId, saved, session)
+      if (this.stopped) throw agentStopped()
+      if (signal.aborted) {
+        this.forgetSessionOf(conversationId)
+        return null
+      }
+      if (conflict) {
+        const { current } = conflict
+        if (session.reopened && current?.sessionId === session.sessionId) {
+          session.instructionsPending = current.instructionsPending
+        } else {
+          // Another bridge won while we were opening. Never prompt the loser
+          // or replace the winner if it can't be reopened here.
+          const winner =
+            current &&
+            (await this.reopenSession(connection, conversationId, current))
+          if (this.stopped) throw agentStopped()
+          if (signal.aborted) {
+            this.forgetSessionOf(conversationId)
+            return null
+          }
+          if (!winner)
+            throw new Error("The saved agent session changed. Please retry.")
+          session = winner
+        }
+      }
+    } catch (err) {
+      this.forgetSessionOf(conversationId)
+      throw err
     }
 
+    if (!this.routeByConversation.has(conversationId)) throw agentStopped()
     this.sessions.set(conversationId, session)
     this.conversationBySession.set(sessionKey(session), conversationId)
     return session
@@ -943,9 +981,10 @@ export class AgentChat implements AgentChannel {
       const session = await this.sessionFor(
         turn.connection,
         conversationId,
+        turn.cancellation.signal,
         pendingWarm,
       )
-      if (ended()) return
+      if (ended() || !session) return
       await this.applySettings(turn.connection, session, desired)
       if (this.stopped) return
       const readsImages =
@@ -1397,7 +1436,7 @@ export class AgentChat implements AgentChannel {
     elicitationId: string,
     signal: AbortSignal,
   ): Promise<acp.CreateElicitationResponse> {
-    const address = webAddress(url)
+    const address = parseHttpUrl(url)
     if (!address) {
       this.config.log(
         "WARN",

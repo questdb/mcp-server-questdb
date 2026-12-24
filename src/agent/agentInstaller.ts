@@ -3,7 +3,10 @@ import { createHash } from "node:crypto"
 import { promisify } from "node:util"
 import { existsSync, rmSync } from "node:fs"
 import {
+  chmod,
+  lstat,
   mkdir,
+  mkdtemp,
   readdir,
   readFile,
   rename,
@@ -32,6 +35,19 @@ export type AgentInstall = {
 type AgentInstalls = Record<string, AgentInstall>
 
 const INSTALLED_MARKER = ".installed"
+const INSTALL_DIR_MODE = 0o700
+
+const tightenDirMode = async (path: string): Promise<void> => {
+  if (process.platform === "win32") return
+  try {
+    const stats = await lstat(path)
+    if (!stats.isDirectory() || (stats.mode & 0o1000) !== 0) return
+    const next = stats.mode & INSTALL_DIR_MODE
+    if ((stats.mode & 0o777) !== next) await chmod(path, next)
+  } catch {
+    // Ignore permission tightening failures on unsupported filesystems.
+  }
+}
 
 // Same split as bundledTools: a relative require from beside a downloaded
 // single-file bundle is a supply-chain hazard, so isolate it in its own
@@ -214,7 +230,8 @@ const installCodexAdapter = async (
     )
   const destRel = join("node_modules", install.package)
   const dest = join(dir, destRel)
-  await mkdir(dest, { recursive: true })
+  await mkdir(dest, { recursive: true, mode: INSTALL_DIR_MODE })
+  await tightenDirMode(dest)
   try {
     // Run from `dir` with relative paths so GNU tar on Windows does not
     // misinterpret a drive-letter colon as a remote host (and bsdtar rejects
@@ -288,7 +305,7 @@ const hasInstalledMarker = (root: string): boolean =>
 export const isAgentInstalled = (id: string, install: AgentInstall): boolean =>
   hasInstalledMarker(installRoot(id, install))
 
-const STAGING_PID = /\.staging-(\d+)-\d+$/
+const STAGING_PID = /\.staging-(\d+)-[^/\\]+$/
 
 // EPERM: the process runs as another user.
 const isProcessRunning = (pid: number): boolean => {
@@ -406,9 +423,11 @@ export const ensureAgentInstalled = async (
   log: Log,
   { replace = false }: { replace?: boolean } = {},
 ): Promise<string> => {
+  const installsDir = agentInstallsDir()
   const key = installKey(install)
-  const root = join(agentInstallsDir(), `${id}-${key}`)
-  await mkdir(agentInstallsDir(), { recursive: true })
+  const root = join(installsDir, `${id}-${key}`)
+  await mkdir(installsDir, { recursive: true, mode: INSTALL_DIR_MODE })
+  await tightenDirMode(installsDir)
   await removeAbandonedStaging(log)
   const release = await lockfile.lock(root, {
     realpath: false,
@@ -428,9 +447,11 @@ export const ensureAgentInstalled = async (
           `skipping reinstall of ${id}-${key}: in use by another running process`,
         )
       } else {
-        const staging = `${root}.staging-${process.pid}-${Date.now()}`
-        await mkdir(staging, { recursive: true })
+        const staging = await mkdtemp(
+          join(installsDir, `${id}-${key}.staging-${process.pid}-`),
+        )
         try {
+          await tightenDirMode(staging)
           await writeFile(
             join(staging, "package.json"),
             JSON.stringify(install.packageJson),
@@ -457,6 +478,7 @@ export const ensureAgentInstalled = async (
         }
       }
     }
+    await tightenDirMode(root)
     await markInUse(root, log)
   } finally {
     await release()

@@ -35,6 +35,7 @@ import {
   MAX_CONVERSATION_PROCESSES,
 } from "../agent/agentProcesses.js"
 import { AgentSessionStore } from "../agent/agentSessionStore.js"
+import { autoApprovalOf, isQuestdbToolCall } from "../agent/agentPermissions.js"
 import { parseInboundAgentMessage } from "../agent/inboundMessages.js"
 
 const FAKE_AGENT = fileURLToPath(
@@ -518,6 +519,24 @@ describe("AgentChat", () => {
       "backslash in address",
       "https://example.com\\authorize",
       "https://example.com\\authorize",
+      [],
+    ],
+    [
+      "NUL control character in address",
+      "https://example.com/authorize\u0000next",
+      "https://example.com/authorize\u0000next",
+      [],
+    ],
+    [
+      "ESC control character in address",
+      "https://example.com/authorize\u001b[31m",
+      "https://example.com/authorize\u001b[31m",
+      [],
+    ],
+    [
+      "DEL control character in address",
+      "https://example.com/authorize\u007f",
+      "https://example.com/authorize\u007f",
       [],
     ],
     ["missing host", "https:///authorize", "https:///authorize", []],
@@ -2044,7 +2063,9 @@ describe("AgentChat", () => {
   it("goes on once the user signs in, when the agent refused to open a session", async () => {
     // Given an agent that reads its credentials once, at start, like Gemini
     // CLI, and found none
-    const signInFile = join(mkdtempSync(join(tmpdir(), "sign-in-")), "creds")
+    const folder = mkdtempSync(join(tmpdir(), "sign-in-"))
+    folders.push(folder)
+    const signInFile = join(folder, "creds")
     const { chat, outbox } = await startChat({
       launch: {
         env: {
@@ -2073,7 +2094,9 @@ describe("AgentChat", () => {
   it("goes on in the same conversation once the user signs in, when the agent refused a message", async () => {
     // Given an agent that opens sessions but refuses messages until signed
     // in, like Claude Code with an expired sign-in
-    const signInFile = join(mkdtempSync(join(tmpdir(), "sign-in-")), "creds")
+    const folder = mkdtempSync(join(tmpdir(), "sign-in-"))
+    folders.push(folder)
+    const signInFile = join(folder, "creds")
     const { chat, outbox } = await startChat({
       launch: {
         env: {
@@ -2401,6 +2424,112 @@ describe("AgentChat restart", () => {
 
     // Then no turn signal remains once the turn finishes
     expect(chat.turnSignalFor("c1")).toBeUndefined()
+  })
+
+  it("evicts bound routes on restart and rotates to a fresh route on the next turn", async () => {
+    // Given a conversation with a bound MCP route
+    const mcp = await startRouteEcho()
+    const offered: string[] = []
+    const { chat, outbox } = await startChat({
+      mcpUrl: mcp.url,
+      onMcpServerOffered: (_chat, route) => offered.push(route),
+    })
+    setEffort(chat)
+    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+    const firstBoundRoute = offered[0]
+    expect(chat.routeOf(firstBoundRoute)).toMatchObject({
+      conversationId: "c1",
+    })
+
+    // When the agent restarts
+    outbox.length = 0
+    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    await waitFor(outbox, isReady)
+
+    // Then the retired bound route is evicted
+    expect(chat.routeOf(firstBoundRoute)).toBeNull()
+
+    // And the next turn mints and uses a fresh route for c1
+    prompt(chat, "c1", "tool")
+    await waitFor(outbox, turnEnd("c1"))
+    const usedRoute = replyText(outbox, "c1").split("tables:")[1] ?? ""
+    expect(usedRoute).not.toBe("")
+    expect(usedRoute).not.toBe(firstBoundRoute)
+    expect(chat.routeOf(usedRoute)).toMatchObject({ conversationId: "c1" })
+    expect(chat.routeOf(firstBoundRoute)).toBeNull()
+  })
+
+  it("evicts bound routes on fresh console attach while preserving an unclaimed warm route", async () => {
+    // Given a chat started before the initial console attaches (as connect does)
+    const mcp = await startRouteEcho()
+    const folder = await mkdtemp(join(tmpdir(), "agent-chat-attach-"))
+    folders.push(folder)
+    const agent: AgentLaunch = {
+      id: "fake",
+      label: "Fake Agent",
+      command: process.execPath,
+      args: [FAKE_AGENT],
+      env: {},
+    }
+    const store = new AgentSessionStore(
+      join(folder, "sessions.json"),
+      agent,
+      "/tmp",
+      () => undefined,
+    )
+    const outbox: AgentOutboundMessage[] = []
+    const offered: string[] = []
+    const chat = new AgentChat({
+      info: { id: "fake", label: "Fake Agent", cwd: folder },
+      launch: agent,
+      questdbMcpServerFor: (route) => {
+        offered.push(route)
+        return {
+          type: "http",
+          name: "questdb_console",
+          url: `${mcp.url}/${route}`,
+          headers: [{ name: "Authorization", value: "Bearer test" }],
+        }
+      },
+      store,
+      send: (msg) => {
+        outbox.push(msg)
+        return true
+      },
+      log: () => undefined,
+    })
+    chats.push(chat)
+    chat.start()
+    await vi.waitFor(() => expect(offered).toHaveLength(1))
+    const [warmRoute] = offered
+
+    // When the initial console pairs before any conversation claims the warm session
+    chat.onBrowserAttached(false)
+    await waitFor(outbox, isReady)
+    expect(chat.routeOf(warmRoute)).toMatchObject({ conversationId: null })
+
+    // And c1 claims the warm session
+    setEffort(chat)
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+    expect(chat.routeOf(warmRoute)).toMatchObject({ conversationId: "c1" })
+
+    // When a reloaded/fresh console later pairs
+    outbox.length = 0
+    chat.onBrowserDetached()
+    chat.onBrowserAttached(false)
+
+    // Then c1's bound route is evicted and the next turn rotates to a fresh route
+    expect(chat.routeOf(warmRoute)).toBeNull()
+    prompt(chat, "c1", "tool")
+    await waitFor(outbox, turnEnd("c1"))
+    const rotatedRoute = replyText(outbox, "c1").split("tables:")[1] ?? ""
+    expect(rotatedRoute).not.toBe("")
+    expect(rotatedRoute).not.toBe(warmRoute)
+    expect(chat.routeOf(rotatedRoute)).toMatchObject({ conversationId: "c1" })
+    expect(chat.routeOf(warmRoute)).toBeNull()
   })
 
   it("ignores superseded warm startups and preserves an active conversation's config", async () => {
@@ -3748,9 +3877,13 @@ describe("AgentChat with a process per conversation", () => {
 
   it("stops the least recently used idle process past the limit and picks its session back up on the next message", async () => {
     // Given one more conversation than processes are kept
+    const mcp = await startRouteEcho()
+    const offered: string[] = []
     const log = vi.fn()
     const { chat, outbox, store } = await startChat({
       launch: { processPerConversation: true },
+      mcpUrl: mcp.url,
+      onMcpServerOffered: (_chat, route) => offered.push(route),
       log,
     })
     setEffort(chat)
@@ -3758,9 +3891,17 @@ describe("AgentChat with a process per conversation", () => {
       { length: MAX_CONVERSATION_PROCESSES + 1 },
       (_, index) => `c${index + 1}`,
     )
+    let c1FirstRoute = ""
     for (const conversationId of conversations) {
       prompt(chat, conversationId, "hello")
       await waitFor(outbox, turnEnd(conversationId))
+      if (conversationId === "c1") {
+        c1FirstRoute =
+          offered.find(
+            (route) => chat.routeOf(route)?.conversationId === "c1",
+          ) ?? ""
+        expect(c1FirstRoute).not.toBe("")
+      }
     }
     const firstSession = await store.get("c1")
     expect(firstSession?.sessionId).toMatch(/^fake-/)
@@ -3768,6 +3909,8 @@ describe("AgentChat with a process per conversation", () => {
       "INFO",
       "stopped the idle agent process of conversation c1",
     )
+    // The retired conversation's bound route is evicted with its process
+    expect(chat.routeOf(c1FirstRoute)).toBeNull()
 
     // When the first conversation, whose process was stopped, continues
     chat.handleBrowserMessage({
@@ -3778,7 +3921,7 @@ describe("AgentChat with a process per conversation", () => {
       prompt: [{ type: "text", text: "again" }],
     })
 
-    // Then it answers in the same agent session
+    // Then it answers in the same agent session with a freshly minted route
     await waitFor(
       outbox,
       (msg): msg is AgentTurnEndMessage =>
@@ -3786,6 +3929,23 @@ describe("AgentChat with a process per conversation", () => {
     )
     expect(replyText(outbox, "c1")).toBe("echo:helloecho:again")
     expect(await store.get("c1")).toEqual(firstSession)
+    const c1RotatedRoute =
+      offered.find(
+        (route) =>
+          route !== c1FirstRoute &&
+          chat.routeOf(route)?.conversationId === "c1",
+      ) ?? ""
+    expect(c1RotatedRoute).not.toBe("")
+    expect(chat.routeOf(c1FirstRoute)).toBeNull()
+
+    // And a QuestDB tool call reaches the rotated route
+    prompt(chat, "c1", "tool")
+    await waitFor(
+      outbox,
+      (msg): msg is AgentTurnEndMessage =>
+        msg.type === "agent_turn_end" && msg.turnId === "c1-tool",
+    )
+    expect(replyText(outbox, "c1")).toContain(`tables:${c1RotatedRoute}`)
   })
 
   it("retires the warm process and route instead of adopting them when reopening a saved chat", async () => {
@@ -4483,6 +4643,134 @@ describe("AgentChat with a process per conversation", () => {
         msg.type === "agent_status" && msg.state === "error",
     )
     expect(settingsErr.error).toBeTruthy()
+  })
+})
+
+describe("agentPermissions", () => {
+  const options: acp.PermissionOption[] = [
+    { optionId: "always", name: "Always allow", kind: "allow_always" },
+    { optionId: "once", name: "Allow once", kind: "allow_once" },
+  ]
+  const onlyAlways: acp.PermissionOption[] = [
+    { optionId: "always", name: "Always allow", kind: "allow_always" },
+    { optionId: "deny", name: "Reject once", kind: "reject_once" },
+  ]
+
+  it.each([
+    "mcp__questdb_console__get_tables",
+    "mcp.questdb_console.run_query",
+    "mcp_questdb_console_2650da13_get_workspace_state",
+    "mcp_questdb_console_ABCDEF12_run_query",
+    "mcp_questdb_console_get_tables",
+    "questdb_console_get_tables",
+  ])(
+    "grants allow_always to QuestDB tool %s across Claude, Codex, Antigravity, and OpenCode",
+    (name) => {
+      for (const toolCall of [
+        { toolCallId: "t1", name },
+        { toolCallId: "t2", _meta: { toolName: name } },
+      ]) {
+        expect(isQuestdbToolCall(toolCall)).toBe(true)
+        expect(autoApprovalOf({ sessionId: "s1", toolCall, options })).toEqual({
+          outcome: { outcome: "selected", optionId: "always" },
+        })
+      }
+    },
+  )
+
+  it.each(["read", "search", "fetch"] as const)(
+    "keeps allow_always for QuestDB tools tagged with kind %s without widening non-QuestDB tools",
+    (kind) => {
+      const questdbCall: acp.ToolCallUpdate = {
+        toolCallId: "t-qdb",
+        name: "mcp_questdb_console_2650da13_run_query",
+        kind,
+      }
+      const localCall: acp.ToolCallUpdate = {
+        toolCallId: "t-local",
+        name: "Read",
+        title: "mcp__questdb_console__get_tables",
+        kind,
+      }
+
+      expect(isQuestdbToolCall(questdbCall)).toBe(true)
+      expect(
+        autoApprovalOf({
+          sessionId: "s1",
+          toolCall: questdbCall,
+          options: onlyAlways,
+        }),
+      ).toEqual({
+        outcome: { outcome: "selected", optionId: "always" },
+      })
+
+      expect(isQuestdbToolCall(localCall)).toBe(false)
+      expect(
+        autoApprovalOf({
+          sessionId: "s1",
+          toolCall: localCall,
+          options,
+        }),
+      ).toEqual({
+        outcome: { outcome: "selected", optionId: "once" },
+      })
+      expect(
+        autoApprovalOf({
+          sessionId: "s1",
+          toolCall: localCall,
+          options: onlyAlways,
+        }),
+      ).toBeNull()
+    },
+  )
+
+  it.each([
+    {
+      label: "Antigravity non-QuestDB server",
+      toolCall: {
+        toolCallId: "t1",
+        name: "mcp_files_2650da13_get_workspace_state",
+      },
+    },
+    {
+      label: "Antigravity short hex suffix",
+      toolCall: {
+        toolCallId: "t2",
+        name: "mcp_questdb_console_1234_run_query",
+      },
+    },
+    {
+      label: "OpenCode double underscore",
+      toolCall: { toolCallId: "t3", name: "questdb_console__get_tables" },
+    },
+    {
+      label: "Antigravity title only",
+      toolCall: {
+        toolCallId: "t4",
+        title: "mcp_questdb_console_2650da13_get_workspace_state",
+      },
+    },
+    {
+      label: "OpenCode execute kind",
+      toolCall: {
+        toolCallId: "t5",
+        name: "questdb_console_get_tables",
+        kind: "execute" as const,
+      },
+    },
+    {
+      label: "Antigravity edit kind",
+      toolCall: {
+        toolCallId: "t6",
+        name: "mcp_questdb_console_2650da13_run_query",
+        kind: "edit" as const,
+      },
+    },
+  ])("rejects allow_always for $label", ({ toolCall }) => {
+    expect(isQuestdbToolCall(toolCall)).toBe(false)
+    expect(
+      autoApprovalOf({ sessionId: "s1", toolCall, options: onlyAlways }),
+    ).toBeNull()
   })
 })
 

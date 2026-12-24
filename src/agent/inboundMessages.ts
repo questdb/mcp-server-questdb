@@ -17,7 +17,8 @@ export const IMAGE_TYPES = [
   "image/jpeg",
   "image/gif",
   "image/webp",
-]
+] as const
+export const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
 
 const id = z.string().min(1).max(MAX_ID_LENGTH)
 const setting = z.string().min(1).max(MAX_SETTING_LENGTH).nullable()
@@ -35,12 +36,12 @@ const inboundMessage = z.discriminatedUnion("type", [
           z.object({ type: z.literal("text"), text: z.string() }),
           z.object({
             type: z.literal("image"),
-            mimeType: z.enum(IMAGE_TYPES as [string, ...string[]]),
+            mimeType: z.enum(IMAGE_TYPES),
             data: z
               .string()
               .min(1)
               .max(MAX_IMAGE_DATA_CHARS)
-              .regex(/^[A-Za-z0-9+/]+=*$/, "not base64"),
+              .regex(BASE64_RE, "not base64"),
           }),
         ]),
       )

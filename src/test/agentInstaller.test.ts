@@ -10,6 +10,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -459,12 +460,27 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
       `claude-${version}.staging-${stoppedPid}-1`,
       "package.json",
     )
+    const abandonedRandom = join(
+      agents,
+      `claude-${version}.staging-${stoppedPid}-aB3xYz`,
+      "package.json",
+    )
     const installing = join(
       agents,
       `claude-${version}.staging-${process.pid}-1`,
       "package.json",
     )
-    for (const file of [abandoned, installing]) {
+    const installingRandom = join(
+      agents,
+      `claude-${version}.staging-${process.pid}-Ef9kLm`,
+      "package.json",
+    )
+    for (const file of [
+      abandoned,
+      abandonedRandom,
+      installing,
+      installingRandom,
+    ]) {
       mkdirSync(dirname(file), { recursive: true })
       writeFileSync(file, "{}")
     }
@@ -474,7 +490,9 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
 
     // Then
     expect(existsSync(dirname(abandoned))).toBe(false)
+    expect(existsSync(dirname(abandonedRandom))).toBe(false)
     expect(existsSync(installing)).toBe(true)
+    expect(existsSync(installingRandom)).toBe(true)
   })
 
   it.each(["packageJson", "packageLock"] as const)(
@@ -751,7 +769,7 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     )
     expect(basename(tarCwd)).toMatch(
       new RegExp(
-        `^codex-${install.version.replaceAll(".", "\\.")}-[0-9a-f]{12}\\.staging-\\d+-\\d+$`,
+        `^codex-${install.version.replaceAll(".", "\\.")}-[0-9a-f]{12}\\.staging-${process.pid}-[^/\\\\]+$`,
       ),
     )
     expect(tarArgs).toEqual([
@@ -889,5 +907,54 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     expect(error.cause).toBeInstanceOf(Error)
     expect((error.cause as NodeJS.ErrnoException).code).toBe("ENOENT")
     expect(log).toHaveBeenCalledWith("ERROR", expect.stringContaining("ENOENT"))
+  })
+
+  it("enforces 0o700 on adapter install directories and uses exclusive mkdtemp staging", async () => {
+    // Given a pre-existing permissive agents directory and a Codex install fixture
+    const { archivePath, archiveName, install } = createCodexFixture()
+    const realTar = spawnSync("sh", ["-c", "command -v tar"], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: ["/bin", "/usr/bin"].join(delimiter) },
+    }).stdout.trim()
+    expect(realTar).not.toBe("")
+    const bin = tempFolder()
+    const stagingInfoFile = join(bin, "staging-info")
+    writeCodexFakeNpm(bin, archivePath, archiveName)
+    writeFileSync(
+      join(bin, "tar"),
+      [
+        "#!/bin/sh",
+        `"${process.execPath}" -e 'const fs = require("node:fs"); fs.writeFileSync(process.argv[1], JSON.stringify({ cwd: process.cwd(), cwdMode: fs.statSync(process.cwd()).mode & 0o777, destMode: fs.statSync(process.argv[2]).mode & 0o777 }))' "${stagingInfoFile}" "$4"`,
+        `exec "${realTar}" "$@"`,
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    )
+    isolate(bin)
+    const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+    mkdirSync(agentsDir, { recursive: true, mode: 0o755 })
+    chmodSync(agentsDir, 0o755)
+    expect(statSync(agentsDir).mode & 0o777).toBe(0o755)
+
+    // When Codex adapter is installed
+    const root = await ensureAgentInstalled("codex", install, vi.fn())
+
+    // Then agentInstallsDir, staging dir, installed root, and Codex dest are all 0o700
+    expect(statSync(agentsDir).mode & 0o777).toBe(0o700)
+    expect(statSync(root).mode & 0o777).toBe(0o700)
+    const dest = join(root, "node_modules", install.package)
+    expect(statSync(dest).mode & 0o777).toBe(0o700)
+    const stagingInfo = JSON.parse(readFileSync(stagingInfoFile, "utf8")) as {
+      cwd: string
+      cwdMode: number
+      destMode: number
+    }
+    expect(stagingInfo.cwdMode).toBe(0o700)
+    expect(stagingInfo.destMode).toBe(0o700)
+    expect(basename(stagingInfo.cwd)).toMatch(
+      new RegExp(
+        `^codex-${install.version.replaceAll(".", "\\.")}-[0-9a-f]{12}\\.staging-${process.pid}-.{6}$`,
+      ),
+    )
+    expect(existsSync(stagingInfo.cwd)).toBe(false)
   })
 })

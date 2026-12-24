@@ -1,5 +1,9 @@
 import type * as acp from "@agentclientprotocol/sdk"
-import { IMAGE_TYPES } from "./inboundMessages.js"
+import {
+  BASE64_RE,
+  IMAGE_TYPES,
+  MAX_IMAGE_DATA_CHARS,
+} from "./inboundMessages.js"
 
 // Agents reply in content blocks; the console shows a reply as markdown.
 // Everything other than text becomes the markdown that shows it, so nothing
@@ -7,12 +11,11 @@ import { IMAGE_TYPES } from "./inboundMessages.js"
 
 // Inline images are kept with the conversation; larger ones are not shown.
 // The same size as an image the user can attach: 5 MB, in base64.
-export const MAX_INLINE_IMAGE_CHARS = 7_000_000
+export const MAX_INLINE_IMAGE_CHARS = MAX_IMAGE_DATA_CHARS
 // An embedded file is shown as a code block up to this many characters.
 export const MAX_EMBEDDED_TEXT_CHARS = 20_000
 
 const INLINE_IMAGE_TYPES: ReadonlySet<string> = new Set(IMAGE_TYPES)
-const BASE64_PAYLOAD = /^[A-Za-z0-9+/]+={0,2}$/
 const ASCII_WHITESPACE = /[\t\n\f\r ]+/g
 const UNSAFE_URL_CHARS = /[\s\\\p{Cc}]/u
 
@@ -24,24 +27,26 @@ const inlineImageMimeType = (
   return INLINE_IMAGE_TYPES.has(normalized) ? normalized : null
 }
 
-const markdownHttpUrl = (uri: string): string | null => {
-  if (!/^https?:\/\/[^/?#]/i.test(uri) || UNSAFE_URL_CHARS.test(uri)) {
+export const parseHttpUrl = (value: string): URL | null => {
+  if (!/^https?:\/\/[^/?#]/i.test(value) || UNSAFE_URL_CHARS.test(value)) {
     return null
   }
-  let parsed: URL
   try {
-    parsed = new URL(uri)
+    const parsed = new URL(value)
+    return (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+      Boolean(parsed.hostname) &&
+      !parsed.username &&
+      !parsed.password
+      ? parsed
+      : null
   } catch {
     return null
   }
-  if (
-    (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
-    !parsed.hostname ||
-    parsed.username ||
-    parsed.password
-  ) {
-    return null
-  }
+}
+
+const markdownHttpUrl = (uri: string): string | null => {
+  const parsed = parseHttpUrl(uri)
+  if (!parsed) return null
   return parsed.href.replace(/[()`]/g, (char) =>
     char === "(" ? "%28" : char === ")" ? "%29" : "%60",
   )
@@ -97,7 +102,7 @@ const imageMarkdown = (
     safeMimeType &&
     compactData.length > 0 &&
     compactData.length <= MAX_INLINE_IMAGE_CHARS &&
-    BASE64_PAYLOAD.test(compactData)
+    BASE64_RE.test(compactData)
   ) {
     return paragraph(
       `![Image from the agent](data:${safeMimeType};base64,${compactData})`,
