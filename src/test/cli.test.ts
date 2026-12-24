@@ -44,6 +44,31 @@ vi.mock("node:fs", async (importOriginal) => ({
 
 const HELP = () => "HELP TEXT BODY"
 
+const PRESET_ADAPTER_ENVS = Object.values(AGENT_PRESETS).flatMap((preset) =>
+  "adapterEnv" in preset ? [preset.adapterEnv] : [],
+)
+
+// Isolate CLI entrypoint tests from host environment variables read by
+// parseConnectOptions, bridgeHome, Logger, and findAgentCli.
+const stubConnectEnv = (home?: string): void => {
+  vi.stubEnv("CONSOLE_ORIGIN", undefined)
+  vi.stubEnv("MCP_BRIDGE_PORT", undefined)
+  vi.stubEnv("QUESTDB_MCP_SERVER_HOME", undefined)
+  vi.stubEnv("LOG_LEVEL", undefined)
+  vi.stubEnv("LOG_PATH", undefined)
+  vi.stubEnv("QUESTDB_CHATGPT_PLUGIN", undefined)
+  vi.stubEnv("NO_COLOR", undefined)
+  vi.stubEnv("PI_CODING_AGENT_DIR", "")
+  vi.stubEnv("GEMINI_API_KEY", undefined)
+  for (const name of PRESET_ADAPTER_ENVS) vi.stubEnv(name, "")
+  if (home !== undefined) {
+    vi.stubEnv("HOME", home)
+    vi.stubEnv("USERPROFILE", home)
+    vi.stubEnv("PATH", "")
+    vi.stubEnv("APPDATA", "")
+  }
+}
+
 describe("parseCli", () => {
   it("starts on no command and on the explicit `start`", () => {
     expect(parseCli([], "1.2.3", HELP)).toEqual({ kind: "start" })
@@ -123,58 +148,73 @@ it.each([
   vi.resetModules()
   vi.clearAllMocks()
   const argv = process.argv
-  process.argv = [...argv.slice(0, 2), "connect", arg]
   const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
     throw new Error(`exit ${status}`)
   })
   try {
+    stubConnectEnv()
+    process.argv = [...argv.slice(0, 2), "connect", arg]
+
     // When
     await expect(import("../index.js")).rejects.toThrow(`exit ${code}`)
 
     // Then
-    expect(writeSync).toHaveBeenCalledWith(
-      fd,
-      expect.stringContaining("connect [console-url] [options]"),
-    )
+    expect(writeSync).toHaveBeenCalledTimes(1)
+    const [writtenFd, output] = vi.mocked(writeSync).mock.calls[0]
+    expect(writtenFd).toBe(fd)
+    if (typeof output !== "string") throw new Error("expected string output")
+    if (arg === "--unknown") {
+      expect(output.split("\n")[0]).toContain("--unknown")
+    }
+    expect(output).toContain("connect [console-url] [options]")
     expect(openSync).not.toHaveBeenCalled()
     expect(appendFileSync).not.toHaveBeenCalled()
     expect(readdirSync).not.toHaveBeenCalled()
   } finally {
     exit.mockRestore()
     process.argv = argv
+    vi.unstubAllEnvs()
   }
 })
 
 it.each([
-  ["--workspace", ""],
-  ["--port", ""],
-  ["--agent-name", ""],
-])("connect %s %j exits 2 without logging", async (flag, value) => {
-  // Given
-  vi.resetModules()
-  vi.clearAllMocks()
-  const argv = process.argv
-  process.argv = [...argv.slice(0, 2), "connect", flag, value]
-  const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
-    throw new Error(`exit ${status}`)
-  })
-  try {
-    // When
-    await expect(import("../index.js")).rejects.toThrow("exit 2")
+  ["--workspace", "", "--workspace must not be empty"],
+  ["--port", "", "--port must be an integer"],
+  ["--agent-name", "", "--agent-name must not be empty"],
+])(
+  "connect %s %j exits 2 without logging",
+  async (flag, value, expectedError) => {
+    // Given
+    vi.resetModules()
+    vi.clearAllMocks()
+    const argv = process.argv
+    const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
+      throw new Error(`exit ${status}`)
+    })
+    try {
+      stubConnectEnv()
+      process.argv = [...argv.slice(0, 2), "connect", flag, value]
 
-    // Then
-    expect(writeSync).toHaveBeenCalledWith(
-      process.stderr.fd,
-      expect.stringContaining(flag),
-    )
-    expect(openSync).not.toHaveBeenCalled()
-    expect(appendFileSync).not.toHaveBeenCalled()
-    expect(readdirSync).not.toHaveBeenCalled()
-  } finally {
-    exit.mockRestore()
-    process.argv = argv
-  }
-})
+      // When
+      await expect(import("../index.js")).rejects.toThrow("exit 2")
+
+      // Then
+      expect(writeSync).toHaveBeenCalledTimes(1)
+      const [fd, output] = vi.mocked(writeSync).mock.calls[0]
+      expect(fd).toBe(process.stderr.fd)
+      if (typeof output !== "string") throw new Error("expected string output")
+      expect(output.split("\n")[0]).toBe(expectedError)
+      expect(output).toContain("connect [console-url] [options]")
+      expect(openSync).not.toHaveBeenCalled()
+      expect(appendFileSync).not.toHaveBeenCalled()
+      expect(readdirSync).not.toHaveBeenCalled()
+    } finally {
+      exit.mockRestore()
+      process.argv = argv
+      vi.unstubAllEnvs()
+    }
+  },
+)
 
 it.each(ALL_AGENT_IDS)(
   "connect --agent %s without its CLI says how to install it and exits 1",
@@ -182,26 +222,21 @@ it.each(ALL_AGENT_IDS)(
     // Given no agent CLI on PATH or in the home folder
     vi.resetModules()
     vi.clearAllMocks()
-    const home = mkdtempSync(join(tmpdir(), "connect-home-"))
-    vi.stubEnv("HOME", home)
-    vi.stubEnv("USERPROFILE", home)
-    vi.stubEnv("PATH", "")
-    vi.stubEnv("APPDATA", "")
-    vi.stubEnv("MCP_BRIDGE_PORT", "")
-    for (const name of ["CLAUDE_CODE_EXECUTABLE", "CODEX_PATH"])
-      vi.stubEnv(name, "")
     const argv = process.argv
-    process.argv = [
-      ...argv.slice(0, 2),
-      "connect",
-      "--agent",
-      agentFlag(id),
-      "--no-open",
-    ]
     const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
       throw new Error(`exit ${status}`)
     })
+    const home = mkdtempSync(join(tmpdir(), "connect-home-"))
     try {
+      stubConnectEnv(home)
+      process.argv = [
+        ...argv.slice(0, 2),
+        "connect",
+        "--agent",
+        agentFlag(id),
+        "--no-open",
+      ]
+
       // When
       await expect(import("../index.js")).rejects.toThrow("exit 1")
 
