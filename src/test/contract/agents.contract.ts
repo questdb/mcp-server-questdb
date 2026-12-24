@@ -169,6 +169,14 @@ describe.each(agents)("%s", (id) => {
         expect(roots).toEqual([])
       }
       const authorization = mcpAuthorizationFor(launch, MCP_TOKEN)
+      if (id === "claude") {
+        expect(authorization).toBe("Bearer ${QUESTDB_CONSOLE_AGENT_TOKEN}")
+        expect(authorization).not.toContain(MCP_TOKEN)
+        expect(launch.env.QUESTDB_CONSOLE_AGENT_TOKEN).toBe(MCP_TOKEN)
+      } else {
+        expect(authorization).toBe(`Bearer ${MCP_TOKEN}`)
+        expect(launch.env.QUESTDB_CONSOLE_AGENT_TOKEN).toBeUndefined()
+      }
       const routeState = {
         conversationId: "contract-conversation",
         toolsListed: false,

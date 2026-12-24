@@ -27,6 +27,7 @@ import {
   agentFlag,
   ALL_AGENT_IDS,
   resolveAgentLaunch,
+  type AgentLaunch,
 } from "../agent/agentPresets.js"
 import { autoApprovalOf, isQuestdbToolCall } from "../agent/agentPermissions.js"
 import {
@@ -36,7 +37,7 @@ import {
   spawnArgsOf,
   spawnCommandOf,
 } from "../agent/acpAgentProcess.js"
-import { agentLabelOf } from "../agent/connect.js"
+import { agentLabelOf, mcpAuthorizationFor } from "../agent/connect.js"
 import {
   parseInboundAgentMessage,
   rejectionOf,
@@ -1722,6 +1723,61 @@ describe("agent questions", () => {
       expect(Object.hasOwn(content, fieldId)).toBe(true)
       expect(content[fieldId]).toBe("None of the above")
       expect(content[noteId]).toBe("SQLite")
+    },
+  )
+})
+
+describe("mcpAuthorizationFor", () => {
+  const launchFor = (
+    id: string,
+    env: Record<string, string> = {},
+  ): AgentLaunch => ({
+    id,
+    label: id,
+    command: "agent",
+    args: [],
+    env,
+  })
+
+  it("passes the MCP token via QUESTDB_CONSOLE_AGENT_TOKEN for Claude without placing it in the header literal", () => {
+    // Given a Claude launch with existing adapter env and an ephemeral MCP token
+    const token = "0123456789abcdef0123456789abcdef"
+    const launch = launchFor("claude", {
+      CLAUDE_CODE_EXECUTABLE: "/usr/local/bin/claude",
+    })
+
+    // When building the Authorization header for the QuestDB MCP server
+    const authorization = mcpAuthorizationFor(launch, token)
+
+    // Then the raw token is stored in launch.env and the header uses the unexpanded env-var literal
+    expect(authorization).toBe("Bearer ${QUESTDB_CONSOLE_AGENT_TOKEN}")
+    expect(authorization).not.toContain(token)
+    expect(launch.env.QUESTDB_CONSOLE_AGENT_TOKEN).toBe(token)
+    expect(launch.env).toEqual({
+      CLAUDE_CODE_EXECUTABLE: "/usr/local/bin/claude",
+      QUESTDB_CONSOLE_AGENT_TOKEN: token,
+    })
+  })
+
+  it.each([
+    ...ALL_AGENT_IDS.filter((id) => id !== "claude"),
+    "custom-0123456789abcdef",
+  ])(
+    "returns a direct Bearer token and leaves launch.env untouched for %s",
+    (id) => {
+      // Given a non-Claude preset or custom launch
+      const token = "0123456789abcdef0123456789abcdef"
+      const launch = launchFor(id, { EXISTING_VAR: "keep" })
+
+      // When building the Authorization header for the QuestDB MCP server
+      const authorization = mcpAuthorizationFor(launch, token)
+
+      // Then the raw Bearer token is returned directly and launch.env is untouched
+      expect(authorization).toBe(`Bearer ${token}`)
+      expect(launch.env).toEqual({ EXISTING_VAR: "keep" })
+      expect(Object.hasOwn(launch.env, "QUESTDB_CONSOLE_AGENT_TOKEN")).toBe(
+        false,
+      )
     },
   )
 })
