@@ -38,12 +38,19 @@ type AcpAgentProcessConfig = {
   cwd: string
   handlers: AcpAgentHandlers
   log: Log
+  stopGraceMs?: number
 }
 
 type LiveAgent = AcpAgentConnection
 
 const INITIALIZE_TIMEOUT_MS = 60_000
 const AUTHENTICATE_TIMEOUT_MS = 60_000
+// Time given to a stopped agent process group to exit cleanly on SIGTERM before
+// escalating to SIGKILL. Fits comfortably inside connect.ts's 2_000ms step
+// budget alongside HTTP server teardown.
+export const STOP_GRACE_MS = 1_000
+const STOP_KILL_WAIT_MS = 500
+const GROUP_POLL_MS = 25
 
 // Generations are unique across processes: a conversation's session records
 // the generation of the process it lives in, and several processes can run.
@@ -146,33 +153,181 @@ const agentStreamOf = (stdin: Writable, stdout: Readable): acp.Stream => {
   )
 }
 
+const hasExited = (child: ChildProcess): boolean =>
+  child.exitCode !== null || child.signalCode !== null
+
+const isProcessGroupAlive = (pid: number): boolean => {
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const signalPosixTree = (
+  pid: number,
+  signal: NodeJS.Signals,
+  child?: ChildProcess,
+): boolean => {
+  let signaled = false
+  try {
+    process.kill(-pid, signal)
+    signaled = true
+  } catch {
+    // Process group may already be gone, or the child left its group.
+  }
+  if ((!signaled || signal === "SIGKILL") && child && !hasExited(child)) {
+    try {
+      signaled = child.kill(signal) || signaled
+    } catch {
+      // Child already exited.
+    }
+  }
+  return signaled
+}
+
+const waitForPosixGroupExit = (
+  pid: number,
+  graceMs: number,
+  child?: ChildProcess,
+): Promise<void> => {
+  const signaled = signalPosixTree(pid, "SIGTERM", child)
+  let childDone = child === undefined || hasExited(child)
+  if (childDone && (!signaled || !isProcessGroupAlive(pid))) {
+    return Promise.resolve()
+  }
+
+  const boundedGraceMs = Math.max(0, graceMs)
+  return new Promise<void>((resolve) => {
+    let finished = false
+    let killWaitTimer: ReturnType<typeof setTimeout> | undefined
+    let pollTimer: ReturnType<typeof setInterval> | undefined
+
+    const isDone = (): boolean => childDone && !isProcessGroupAlive(pid)
+
+    const finish = (): void => {
+      if (finished) return
+      finished = true
+      clearTimeout(graceTimer)
+      clearTimeout(killWaitTimer)
+      clearInterval(pollTimer)
+      if (child) {
+        child.off("exit", onChildDone)
+        child.off("error", onChildDone)
+      }
+      resolve()
+    }
+
+    const startGroupPoll = (): void => {
+      if (pollTimer !== undefined || finished) return
+      pollTimer = setInterval(() => {
+        if (isDone()) finish()
+      }, GROUP_POLL_MS)
+      pollTimer.unref()
+    }
+
+    const onChildDone = (): void => {
+      childDone = true
+      if (isDone()) {
+        finish()
+      } else {
+        startGroupPoll()
+      }
+    }
+
+    const graceTimer = setTimeout(() => {
+      if (finished) return
+      if (isDone()) {
+        finish()
+        return
+      }
+      signalPosixTree(pid, "SIGKILL", child)
+      if (isDone()) {
+        finish()
+        return
+      }
+      if (childDone) startGroupPoll()
+      killWaitTimer = setTimeout(finish, STOP_KILL_WAIT_MS)
+      killWaitTimer.unref()
+    }, boundedGraceMs)
+    graceTimer.unref()
+
+    if (child && !childDone) {
+      child.once("exit", onChildDone)
+      child.once("error", onChildDone)
+    } else {
+      startGroupPoll()
+    }
+  })
+}
+
+const waitForWindowsExit = (
+  child: ChildProcess,
+  graceMs: number,
+): Promise<void> => {
+  if (child.pid === undefined || hasExited(child)) return Promise.resolve()
+  const fallbackKill = (): void => {
+    if (!hasExited(child)) {
+      try {
+        child.kill()
+      } catch {
+        // Child already exited.
+      }
+    }
+  }
+  try {
+    const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+    })
+    killer.once("error", fallbackKill)
+    killer.once("exit", (code) => {
+      if (code !== 0) fallbackKill()
+    })
+    killer.unref()
+  } catch {
+    fallbackKill()
+  }
+  if (hasExited(child)) return Promise.resolve()
+
+  const boundedGraceMs = Math.max(0, graceMs)
+  return new Promise<void>((resolve) => {
+    let finished = false
+    const finish = (): void => {
+      if (finished) return
+      finished = true
+      clearTimeout(timer)
+      child.off("exit", finish)
+      child.off("error", finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, boundedGraceMs)
+    timer.unref()
+    child.once("exit", finish)
+    child.once("error", finish)
+  })
+}
+
 // The agent runs in its own process group, so stopping it also stops the
 // tools and sub-agents it started.
-const killProcessTree = (child: ChildProcess): void => {
-  if (child.pid === undefined || child.exitCode !== null) return
-  try {
-    if (isWindows) {
-      spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      })
-    } else {
-      process.kill(-child.pid, "SIGTERM")
-    }
-  } catch {
-    child.kill()
-  }
+const killProcessTree = (
+  child: ChildProcess,
+  graceMs: number,
+): Promise<void> => {
+  if (child.pid === undefined) return Promise.resolve()
+  if (isWindows) return waitForWindowsExit(child, graceMs)
+  return waitForPosixGroupExit(child.pid, graceMs, child)
 }
 
 // The tools and sub-agents a process group leader started keep running after
 // it exits, and killProcessTree no longer reaches them.
-const killOrphanedGroup = (pid: number | undefined): void => {
-  if (isWindows || pid === undefined) return
-  try {
-    process.kill(-pid, "SIGTERM")
-  } catch {
-    // The group ended with its leader.
-  }
+const killOrphanedGroup = (
+  pid: number | undefined,
+  graceMs: number,
+): Promise<void> => {
+  if (isWindows || pid === undefined) return Promise.resolve()
+  return waitForPosixGroupExit(pid, graceMs)
 }
 
 // An agent that offers the preset's auth method is asked to use it. It signs
@@ -204,8 +359,23 @@ export class AcpAgentProcess {
   // The running process, known from the moment it spawns, so stop() and a
   // failed start can always end it.
   private running: { child: ChildProcess; close: () => void } | null = null
+  // In-flight process-group teardowns (from stop(), failed starts, or crashed
+  // leaders' orphaned groups) so concurrent stop() calls wait for them too.
+  private readonly pendingStops = new Set<Promise<void>>()
 
   constructor(private config: AcpAgentProcessConfig) {}
+
+  private get stopGraceMs(): number {
+    return this.config.stopGraceMs ?? STOP_GRACE_MS
+  }
+
+  private trackStop(stopping: Promise<void>): Promise<void> {
+    const tracked = stopping.finally(() => {
+      this.pendingStops.delete(tracked)
+    })
+    this.pendingStops.add(tracked)
+    return tracked
+  }
 
   connection(): Promise<AcpAgentConnection> {
     if (!this.live) {
@@ -224,11 +394,10 @@ export class AcpAgentProcess {
 
   // Retires the current generation first, so its exit is not reported as a
   // crash, then ends the process even if it is still starting.
-  stop(): Promise<void> {
+  async stop(): Promise<void> {
     this.live = null
     this.generation = ++lastGeneration
-    this.endRunning()
-    return Promise.resolve()
+    await Promise.all([this.endRunning(), ...this.pendingStops])
   }
 
   private authenticate(
@@ -238,12 +407,13 @@ export class AcpAgentProcess {
     return authenticateWith(agent, initialized, this.config.launch)
   }
 
-  private endRunning(): void {
+  private endRunning(): Promise<void> {
     const running = this.running
     this.running = null
-    if (!running) return
+    if (!running) return Promise.resolve()
     running.close()
-    killProcessTree(running.child)
+    running.child.stdin?.destroy()
+    return this.trackStop(killProcessTree(running.child, this.stopGraceMs))
   }
 
   private async spawnAndInitialize(): Promise<LiveAgent> {
@@ -284,6 +454,7 @@ export class AcpAgentProcess {
 
     const forget = (reason: Error): void => {
       connection.close(reason)
+      child.stdin?.destroy()
       if (this.generation !== generation) return
       this.live = null
       this.running = null
@@ -296,7 +467,9 @@ export class AcpAgentProcess {
     child.once("exit", (code, signal) => {
       log("WARN", `agent process exited (code=${code}, signal=${signal})`)
       // An exit stop() caused already signalled the group.
-      if (this.generation === generation) killOrphanedGroup(child.pid)
+      if (this.generation === generation) {
+        void this.trackStop(killOrphanedGroup(child.pid, this.stopGraceMs))
+      }
       forget(agentStopped())
     })
 
@@ -326,7 +499,7 @@ export class AcpAgentProcess {
       // agent stopped".
       if (this.generation === generation) {
         this.generation = ++lastGeneration
-        this.endRunning()
+        await this.endRunning()
       }
       throw err
     }

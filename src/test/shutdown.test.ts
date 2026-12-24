@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -334,4 +334,103 @@ describe("runConnect shutdown signals", () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it.skipIf(process.platform === "win32")(
+    "escalates to SIGKILL and waits for a SIGTERM-trapping agent before exiting",
+    async () => {
+      // Given runConnect with a detached POSIX agent that traps and ignores SIGTERM
+      const dir = mkdtempSync(join(tmpdir(), "connect-shutdown-sigkill-"))
+      const pidFile = join(dir, "agent.pid")
+      vi.stubEnv("QUESTDB_MCP_SERVER_HOME", dir)
+      vi.stubEnv("LOG_PATH", join(dir, "logs"))
+
+      const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const
+      const before = new Map(
+        signals.map((sig) => [sig, new Set(process.listeners(sig))]),
+      )
+      const added = (sig: (typeof signals)[number]) =>
+        process.listeners(sig).filter((fn) => !before.get(sig)!.has(fn))
+
+      const stopWs = vi.fn(() => Promise.resolve())
+      const stopMcpHttp = vi.fn(() => Promise.resolve())
+      vi.spyOn(sessionStore, "findFreePort").mockResolvedValue(43_212)
+      vi.spyOn(wsServer, "startWsServer").mockResolvedValue({ stop: stopWs })
+      vi.spyOn(mcpHttpServer, "startQuestdbMcpHttpServer").mockResolvedValue({
+        urlFor: (route: string) => `http://127.0.0.1:43213/${route}`,
+        stop: stopMcpHttp,
+      })
+
+      let resolveExit!: (code: number | undefined) => void
+      const exited = new Promise<number | undefined>((r) => (resolveExit = r))
+      const exitSpy = vi
+        .spyOn(process, "exit")
+        .mockImplementation(((code?: number) => resolveExit(code)) as never)
+
+      let agentPid: number | undefined
+      try {
+        await runConnect(
+          {
+            agent: {
+              kind: "custom",
+              launch: {
+                id: "custom-trapping",
+                label: "Trapping Agent",
+                command: process.execPath,
+                args: [
+                  "-e",
+                  [
+                    'const fs = require("node:fs");',
+                    'process.on("SIGTERM", () => {});',
+                    "setInterval(() => {}, 10_000);",
+                    'fs.writeFileSync(process.argv[1] + ".tmp", String(process.pid));',
+                    'fs.renameSync(process.argv[1] + ".tmp", process.argv[1]);',
+                  ].join(" "),
+                  pidFile,
+                ],
+                env: {},
+              },
+            },
+            workspace: dir,
+            consoleOrigin: "http://localhost:9000",
+            consoleUrl: "http://localhost:9000",
+            pinnedPort: null,
+            openBrowser: false,
+          },
+          new Logger({ stderrLevel: "ERROR" }),
+        )
+
+        await vi.waitFor(() => {
+          if (!existsSync(pidFile)) throw new Error("pid file not written yet")
+          const parsed = Number(readFileSync(pidFile, "utf8").trim())
+          expect(Number.isInteger(parsed) && parsed > 0).toBe(true)
+          agentPid = parsed
+        })
+
+        // When SIGTERM triggers shutdown
+        const sigterm = added("SIGTERM")
+        expect(sigterm).toHaveLength(1)
+        ;(sigterm[0] as () => void)()
+
+        await expect(exited).resolves.toBe(0)
+
+        // Then the trapping agent has already exited via SIGKILL before process.exit(0) runs
+        expect(() => process.kill(agentPid!, 0)).toThrow()
+        expect(stopMcpHttp).toHaveBeenCalledTimes(1)
+        expect(stopWs).toHaveBeenCalledTimes(1)
+        expect(exitSpy).toHaveBeenCalledWith(0)
+      } finally {
+        for (const sig of signals) {
+          for (const fn of added(sig)) process.removeListener(sig, fn)
+        }
+        if (agentPid !== undefined) {
+          try {
+            process.kill(-agentPid, "SIGKILL")
+          } catch {
+            /* already exited */
+          }
+        }
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
 })

@@ -1,7 +1,9 @@
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
@@ -29,6 +31,7 @@ import {
 import { autoApprovalOf, isQuestdbToolCall } from "../agent/agentPermissions.js"
 import {
   AcpAgentProcess,
+  STOP_GRACE_MS,
   needsWindowsShell,
   spawnArgsOf,
   spawnCommandOf,
@@ -645,6 +648,287 @@ describe("spawnCommandOf", () => {
     }
     expect(handlers.onExit).not.toHaveBeenCalled()
   })
+})
+
+describe("AcpAgentProcess.stop", () => {
+  const noopHandlers = () => ({
+    onSessionUpdate: vi.fn(),
+    requestPermission: vi.fn(),
+    elicit: vi.fn(),
+    onElicitationComplete: vi.fn(),
+    onExit: vi.fn(),
+  })
+
+  const waitForPid = async (pidFile: string): Promise<number> => {
+    let pid = 0
+    await vi.waitFor(() => {
+      if (!existsSync(pidFile)) throw new Error("pid file not written yet")
+      const parsed = Number(readFileSync(pidFile, "utf8").trim())
+      expect(Number.isInteger(parsed) && parsed > 0).toBe(true)
+      pid = parsed
+    })
+    return pid
+  }
+
+  const forceKillGroup = (pid: number | undefined): void => {
+    if (pid === undefined) return
+    try {
+      process.kill(process.platform === "win32" ? pid : -pid, "SIGKILL")
+    } catch {
+      /* already exited */
+    }
+  }
+
+  it("resolves cleanly when never started or already exited", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "acp-stop-idle-"))
+    try {
+      const idle = new AcpAgentProcess({
+        launch: {
+          id: "custom-idle",
+          label: "Idle agent",
+          command: process.execPath,
+          args: ["-e", "process.exit(0)"],
+          env: {},
+        },
+        cwd: dir,
+        handlers: noopHandlers(),
+        log: vi.fn(),
+      })
+      await expect(idle.stop()).resolves.toBeUndefined()
+
+      const exiting = new AcpAgentProcess({
+        launch: {
+          id: "custom-exiting",
+          label: "Exiting agent",
+          command: process.execPath,
+          args: ["-e", "process.exit(0)"],
+          env: {},
+        },
+        cwd: dir,
+        handlers: noopHandlers(),
+        log: vi.fn(),
+      })
+      await expect(exiting.connection()).rejects.toThrow(
+        "The coding agent stopped.",
+      )
+      await expect(exiting.stop()).resolves.toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(process.platform === "win32")(
+    "closes stdin, awaits a SIGTERM-trapping POSIX child, and escalates to SIGKILL before stop() resolves",
+    async () => {
+      // Given a detached POSIX agent process that ignores SIGTERM and stays alive on stdin EOF
+      const dir = mkdtempSync(join(tmpdir(), "acp-stop-sigkill-"))
+      const pidFile = join(dir, "agent.pid")
+      const eventsFile = join(dir, "events.log")
+      const proc = new AcpAgentProcess({
+        launch: {
+          id: "custom-trapping",
+          label: "Trapping agent",
+          command: process.execPath,
+          args: [
+            "-e",
+            [
+              'const fs = require("node:fs");',
+              "const [pidFile, eventsFile] = process.argv.slice(1);",
+              'process.on("SIGTERM", () => fs.appendFileSync(eventsFile, "sigterm\\n"));',
+              'process.stdin.on("end", () => fs.appendFileSync(eventsFile, "stdin-end\\n"));',
+              "process.stdin.resume();",
+              "setInterval(() => {}, 10_000);",
+              'fs.writeFileSync(pidFile + ".tmp", String(process.pid));',
+              'fs.renameSync(pidFile + ".tmp", pidFile);',
+            ].join(" "),
+            pidFile,
+            eventsFile,
+          ],
+          env: {},
+        },
+        cwd: dir,
+        handlers: noopHandlers(),
+        log: vi.fn(),
+        stopGraceMs: 150,
+      })
+
+      let pid: number | undefined
+      try {
+        const starting = proc.connection().catch(() => undefined)
+        pid = await waitForPid(pidFile)
+
+        // When stop() is called (including concurrently)
+        await Promise.all([proc.stop(), proc.stop()])
+        await starting
+
+        // Then stdin EOF and SIGTERM were delivered, and SIGKILL killed the child before stop() resolved
+        expect(() => process.kill(pid!, 0)).toThrow()
+        const events = readFileSync(eventsFile, "utf8")
+        expect(events).toContain("stdin-end")
+        expect(events).toContain("sigterm")
+      } finally {
+        forceKillGroup(pid)
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "stops a fast-exiting child cleanly without waiting the full grace timeout",
+    async () => {
+      // Given a detached child that exits promptly on SIGTERM and a long grace period
+      const dir = mkdtempSync(join(tmpdir(), "acp-stop-fast-"))
+      const pidFile = join(dir, "agent.pid")
+      const graceMs = Math.max(STOP_GRACE_MS * 4, 4_000)
+      const proc = new AcpAgentProcess({
+        launch: {
+          id: "custom-fast",
+          label: "Fast agent",
+          command: process.execPath,
+          args: [
+            "-e",
+            [
+              'const fs = require("node:fs");',
+              "setInterval(() => {}, 10_000);",
+              'fs.writeFileSync(process.argv[1] + ".tmp", String(process.pid));',
+              'fs.renameSync(process.argv[1] + ".tmp", process.argv[1]);',
+            ].join(" "),
+            pidFile,
+          ],
+          env: {},
+        },
+        cwd: dir,
+        handlers: noopHandlers(),
+        log: vi.fn(),
+        stopGraceMs: graceMs,
+      })
+
+      let pid: number | undefined
+      try {
+        const starting = proc.connection().catch(() => undefined)
+        pid = await waitForPid(pidFile)
+
+        // When stop() is called
+        const startedAt = Date.now()
+        await proc.stop()
+        const elapsedMs = Date.now() - startedAt
+        await starting
+
+        // Then the child is already dead and stop() finished well before the grace timeout
+        expect(() => process.kill(pid!, 0)).toThrow()
+        expect(elapsedMs).toBeLessThan(graceMs / 2)
+      } finally {
+        forceKillGroup(pid)
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "escalates to SIGKILL for a SIGTERM-trapping descendant after the group leader exits",
+    async () => {
+      // Given a leader that exits on SIGTERM while a descendant in its process group ignores SIGTERM
+      const dir = mkdtempSync(join(tmpdir(), "acp-stop-descendant-"))
+      const leaderPidFile = join(dir, "leader.pid")
+      const childPidFile = join(dir, "child.pid")
+      const proc = new AcpAgentProcess({
+        launch: {
+          id: "custom-descendant",
+          label: "Leader with trapping child",
+          command: process.execPath,
+          args: [
+            "-e",
+            [
+              'const { spawn } = require("node:child_process");',
+              'const fs = require("node:fs");',
+              "const [leaderFile, childFile] = process.argv.slice(1);",
+              'spawn(process.execPath, [\'-e\', \'const fs = require("node:fs"); process.on("SIGTERM", () => {}); setInterval(() => {}, 10_000); fs.writeFileSync(process.argv[1] + ".tmp", String(process.pid)); fs.renameSync(process.argv[1] + ".tmp", process.argv[1]);\', childFile], { stdio: \'ignore\' });',
+              'fs.writeFileSync(leaderFile + ".tmp", String(process.pid));',
+              'fs.renameSync(leaderFile + ".tmp", leaderFile);',
+              "setInterval(() => {}, 10_000);",
+            ].join(" "),
+            leaderPidFile,
+            childPidFile,
+          ],
+          env: {},
+        },
+        cwd: dir,
+        handlers: noopHandlers(),
+        log: vi.fn(),
+        stopGraceMs: 150,
+      })
+
+      let leaderPid: number | undefined
+      let childPid: number | undefined
+      try {
+        const starting = proc.connection().catch(() => undefined)
+        leaderPid = await waitForPid(leaderPidFile)
+        childPid = await waitForPid(childPidFile)
+
+        // When stop() runs
+        await proc.stop()
+        await starting
+
+        // Then both the leader and the SIGTERM-ignoring descendant have exited before stop() resolves
+        expect(() => process.kill(leaderPid!, 0)).toThrow()
+        expect(() => process.kill(childPid!, 0)).toThrow()
+      } finally {
+        forceKillGroup(leaderPid)
+        forceKillGroup(childPid)
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "escalates to SIGKILL when a crashed leader leaves a SIGTERM-trapping orphaned descendant",
+    async () => {
+      // Given a leader that spawns a SIGTERM-ignoring descendant holding stdout open, then crashes
+      const dir = mkdtempSync(join(tmpdir(), "acp-orphan-sigkill-"))
+      const childPidFile = join(dir, "orphan.pid")
+      const proc = new AcpAgentProcess({
+        launch: {
+          id: "custom-orphan",
+          label: "Crashing leader with trapping orphan",
+          command: process.execPath,
+          args: [
+            "-e",
+            [
+              'const { spawn } = require("node:child_process");',
+              'const fs = require("node:fs");',
+              "const childFile = process.argv[1];",
+              "spawn(process.execPath, ['-e', 'const fs = require(\"node:fs\"); process.on(\"SIGTERM\", () => {}); setInterval(() => {}, 10_000); fs.writeFileSync(process.argv[1] + \".tmp\", String(process.pid)); fs.renameSync(process.argv[1] + \".tmp\", process.argv[1]);', childFile], { stdio: ['ignore', 'inherit', 'ignore'] });",
+              "setInterval(() => { if (fs.existsSync(childFile)) process.exit(1); }, 10);",
+            ].join(" "),
+            childPidFile,
+          ],
+          env: {},
+        },
+        cwd: dir,
+        handlers: noopHandlers(),
+        log: vi.fn(),
+        stopGraceMs: 150,
+      })
+
+      let childPid: number | undefined
+      try {
+        // When the leader exits with an error before initialize completes
+        await expect(proc.connection()).rejects.toThrow(
+          "The coding agent stopped.",
+        )
+        childPid = await waitForPid(childPidFile)
+
+        // Then killOrphanedGroup escalates to SIGKILL even without an explicit stop() call
+        await vi.waitFor(() => {
+          expect(() => process.kill(childPid!, 0)).toThrow()
+        })
+      } finally {
+        await proc.stop()
+        forceKillGroup(childPid)
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
 })
 
 describe("agent config", () => {
