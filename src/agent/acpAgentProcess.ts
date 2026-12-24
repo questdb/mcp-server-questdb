@@ -16,11 +16,13 @@ export type AcpAgentHandlers = {
   requestPermission: (
     request: acp.RequestPermissionRequest,
     generation: number,
+    signal: AbortSignal,
   ) => Promise<acp.RequestPermissionResponse>
-  // A question the agent asks the user, as a form.
+  // A question the agent asks the user, as a form or a link to open.
   elicit: (
     request: acp.CreateElicitationRequest,
     generation: number,
+    signal: AbortSignal,
   ) => Promise<acp.CreateElicitationResponse>
   // A link the agent asked the user to open no longer needs opening.
   onElicitationComplete: (elicitationId: string, generation: number) => void
@@ -449,11 +451,11 @@ export class AcpAgentProcess {
       .onNotification("session/update", ({ params }) =>
         handlers.onSessionUpdate(params, generation),
       )
-      .onRequest("session/request_permission", ({ params }) =>
-        handlers.requestPermission(params, generation),
+      .onRequest("session/request_permission", ({ params, signal }) =>
+        handlers.requestPermission(params, generation, signal),
       )
-      .onRequest("elicitation/create", ({ params }) =>
-        handlers.elicit(params, generation),
+      .onRequest("elicitation/create", ({ params, signal }) =>
+        handlers.elicit(params, generation, signal),
       )
       .onNotification("elicitation/complete", ({ params }) =>
         handlers.onElicitationComplete(params.elicitationId, generation),

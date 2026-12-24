@@ -129,40 +129,167 @@ describe("parseConnectOptions", () => {
       ["https://user:pass@localhost:9000"],
       {},
       "The console URL must not include credentials.",
+      ["user", "pass"],
     ],
     [
       "username only in argument",
       ["https://user@localhost:9000"],
       {},
       "The console URL must not include credentials.",
+      ["user"],
     ],
     [
       "password only in argument",
       ["https://:pass@localhost:9000"],
       {},
       "The console URL must not include credentials.",
+      ["pass"],
     ],
     [
       "credentials with non-http scheme in argument",
       ["ftp://user:pass@localhost:9000"],
       {},
       "The console URL must not include credentials.",
+      ["user", "pass"],
     ],
     [
       "username and password in CONSOLE_ORIGIN",
       [],
       { CONSOLE_ORIGIN: "https://user:pass@localhost:9000" },
       "CONSOLE_ORIGIN must not include credentials.",
+      ["user", "pass"],
     ],
     [
       "username only in CONSOLE_ORIGIN",
       [],
       { CONSOLE_ORIGIN: "https://user@localhost:9000" },
       "CONSOLE_ORIGIN must not include credentials.",
+      ["user"],
+    ],
+    [
+      "schemeless username and password in argument",
+      ["user:pass@localhost:9000"],
+      {},
+      "The console URL must not include credentials.",
+      ["user", "pass"],
+    ],
+    [
+      "schemeless username and password in CONSOLE_ORIGIN",
+      [],
+      { CONSOLE_ORIGIN: "user:pass@localhost:9000" },
+      "CONSOLE_ORIGIN must not include credentials.",
+      ["user", "pass"],
+    ],
+    [
+      "schemeless username only in argument",
+      ["user@localhost:9000"],
+      {},
+      "The console URL must not include credentials.",
+      ["user"],
+    ],
+    [
+      "schemeless password only in CONSOLE_ORIGIN",
+      [],
+      { CONSOLE_ORIGIN: ":pass@localhost:9000" },
+      "CONSOLE_ORIGIN must not include credentials.",
+      ["pass"],
+    ],
+    [
+      "invalid port with credentials in argument",
+      ["https://user:pass@localhost:badport"],
+      {},
+      "The console URL must not include credentials.",
+      ["user", "pass"],
+    ],
+    [
+      "whitespace in host with credentials in CONSOLE_ORIGIN",
+      [],
+      { CONSOLE_ORIGIN: "https://user:pass@local host:9000" },
+      "CONSOLE_ORIGIN must not include credentials.",
+      ["user", "pass"],
+    ],
+    [
+      "missing host with credentials in argument",
+      ["https://user:pass@"],
+      {},
+      "The console URL must not include credentials.",
+      ["user", "pass"],
+    ],
+    [
+      "unencoded slash in password in CONSOLE_ORIGIN",
+      [],
+      { CONSOLE_ORIGIN: "https://user:sec/ret@localhost:9000" },
+      "CONSOLE_ORIGIN is not a URL. Use the Web Console's address, like https://questdb.example.com.",
+      ["user", "sec", "ret"],
+    ],
+    [
+      "unencoded query delimiter in password in argument",
+      ["https://user:sec?ret@localhost:9000"],
+      {},
+      "The console URL is not a URL. Use the Web Console's address, like https://questdb.example.com.",
+      ["user", "sec", "ret"],
+    ],
+    [
+      "unencoded fragment delimiter in password in CONSOLE_ORIGIN",
+      [],
+      { CONSOLE_ORIGIN: "https://user:sec#ret@localhost:9000" },
+      "CONSOLE_ORIGIN is not a URL. Use the Web Console's address, like https://questdb.example.com.",
+      ["user", "sec", "ret"],
+    ],
+    [
+      "unencoded backslash in password in argument",
+      ["https://user:sec\\ret@localhost:9000"],
+      {},
+      "The console URL is not a URL. Use the Web Console's address, like https://questdb.example.com.",
+      ["user", "sec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded slash in CONSOLE_ORIGIN",
+      [],
+      { CONSOLE_ORIGIN: "user:sec/ret@localhost:9000" },
+      "CONSOLE_ORIGIN must start with http:// or https://.",
+      ["user", "sec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded query delimiter in argument",
+      ["user:sec?ret@localhost:9000"],
+      {},
+      "The console URL must start with http:// or https://.",
+      ["user", "sec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded fragment delimiter in CONSOLE_ORIGIN",
+      [],
+      { CONSOLE_ORIGIN: "user:sec#ret@localhost:9000" },
+      "CONSOLE_ORIGIN must start with http:// or https://.",
+      ["user", "sec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded backslash in argument",
+      ["user:sec\\ret@localhost:9000"],
+      {},
+      "The console URL must start with http:// or https://.",
+      ["user", "sec", "ret"],
+    ],
+    [
+      "non-http scheme with numeric prefix and slash before @ in CONSOLE_ORIGIN",
+      [],
+      { CONSOLE_ORIGIN: "ftp://user:9000/secret@localhost:9000" },
+      "CONSOLE_ORIGIN must start with http:// or https://.",
+      ["user", "secret"],
     ],
   ])(
     "rejects a console URL with %s without echoing credentials",
-    (_label, args, env, expectedError) => {
+    (
+      _label,
+      args,
+      env: NodeJS.ProcessEnv,
+      expectedError,
+      redactedTokens,
+    ) => {
+      // Given
+      const rawInput = args[0] ?? env.CONSOLE_ORIGIN ?? ""
+
       // When
       const parsed = parseConnectOptions(args, env, "/")
 
@@ -172,8 +299,10 @@ describe("parseConnectOptions", () => {
         error: expectedError,
       })
       if (parsed.kind === "error") {
-        expect(parsed.error).not.toContain("user")
-        expect(parsed.error).not.toContain("pass")
+        for (const token of redactedTokens) {
+          expect(rawInput).toContain(token)
+          expect(parsed.error).not.toContain(token)
+        }
       }
     },
   )

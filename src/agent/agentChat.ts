@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto"
 import type * as acp from "@agentclientprotocol/sdk"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
+import { redactUrlCredentials } from "../consoleOrigin.js"
 import type { AgentChannel } from "../bridgeSession.js"
 import type {
   AgentCommand,
@@ -91,20 +92,6 @@ const webAddress = (value: string): URL | null => {
   } catch {
     return null
   }
-}
-
-const redactUrlCredentials = (value: string): string => {
-  try {
-    const parsed = new URL(value)
-    if (parsed.username || parsed.password) {
-      parsed.username = ""
-      parsed.password = ""
-      return `${parsed.protocol}//[redacted]@${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`
-    }
-  } catch {
-    // Leave unparseable URLs as-is for diagnostics.
-  }
-  return value
 }
 
 type AgentChatConfig = {
@@ -301,10 +288,10 @@ export class AgentChat implements AgentChannel {
       handlers: {
         onSessionUpdate: (notification, generation) =>
           this.handleSessionUpdate(notification, generation),
-        requestPermission: (request, generation) =>
-          this.decidePermission(request, generation),
-        elicit: (request, generation) =>
-          this.answerElicitation(request, generation),
+        requestPermission: (request, generation, signal) =>
+          this.decidePermission(request, generation, signal),
+        elicit: (request, generation, signal) =>
+          this.answerElicitation(request, generation, signal),
         onElicitationComplete: (elicitationId, generation) =>
           this.closeLinkRequest(elicitationId, generation),
         onExit: (generation) => this.handleAgentExit(generation),
@@ -1313,7 +1300,9 @@ export class AgentChat implements AgentChannel {
   private decidePermission(
     request: acp.RequestPermissionRequest,
     generation: number,
+    signal: AbortSignal,
   ): Promise<acp.RequestPermissionResponse> {
+    if (signal.aborted) return Promise.resolve(CANCELLED_PERMISSION)
     const conversationId = this.liveConversationOf(
       request.sessionId,
       generation,
@@ -1332,7 +1321,9 @@ export class AgentChat implements AgentChannel {
   private async answerElicitation(
     request: acp.CreateElicitationRequest,
     generation: number,
+    signal: AbortSignal,
   ): Promise<acp.CreateElicitationResponse> {
+    if (signal.aborted) return CANCELLED_ELICITATION
     const conversationId = this.liveConversationOf(
       (request as { sessionId?: unknown }).sessionId,
       generation,
@@ -1345,6 +1336,7 @@ export class AgentChat implements AgentChannel {
         request.message,
         String(request.url),
         typeof request.elicitationId === "string" ? request.elicitationId : "",
+        signal,
       )
     }
     if (request.mode !== "form" || !("requestedSchema" in request)) {
@@ -1361,6 +1353,7 @@ export class AgentChat implements AgentChannel {
       generation,
       request.message,
       fields,
+      signal,
     )
     switch (outcome.kind) {
       case "answered":
@@ -1387,6 +1380,7 @@ export class AgentChat implements AgentChannel {
     text: string,
     url: string,
     elicitationId: string,
+    signal: AbortSignal,
   ): Promise<acp.CreateElicitationResponse> {
     const address = webAddress(url)
     if (!address) {
@@ -1401,6 +1395,7 @@ export class AgentChat implements AgentChannel {
       generation,
       text,
       [],
+      signal,
       {
         url: address.href,
         elicitationId,
@@ -1440,8 +1435,10 @@ export class AgentChat implements AgentChannel {
     generation: number,
     text: string,
     fields: AgentQuestionField[],
+    signal?: AbortSignal,
     link?: { url: string; elicitationId: string },
   ): Promise<QuestionOutcome> {
+    if (signal?.aborted) return Promise.resolve({ kind: "closed" })
     const message: AgentQuestionMessage = {
       v: MCP_BRIDGE_VERSION,
       type: "agent_question",
@@ -1452,13 +1449,30 @@ export class AgentChat implements AgentChannel {
       ...(link && { url: link.url }),
     }
     return new Promise((resolve) => {
+      let settled = false
+      const settle = (outcome: QuestionOutcome): void => {
+        if (settled) return
+        settled = true
+        signal?.removeEventListener("abort", onAbort)
+        resolve(outcome)
+      }
+      const onAbort = (): void => {
+        if (!this.pendingQuestions.delete(message.requestId)) return
+        settle({ kind: "closed" })
+        this.deliver({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_question_closed",
+          requestId: message.requestId,
+        })
+      }
       this.pendingQuestions.set(message.requestId, {
         conversationId,
         generation,
         message,
-        resolve,
+        resolve: settle,
         ...(link?.elicitationId && { elicitationId: link.elicitationId }),
       })
+      signal?.addEventListener("abort", onAbort, { once: true })
       this.deliver(message)
     })
   }

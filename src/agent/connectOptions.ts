@@ -3,7 +3,11 @@ import { resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { ENV_PORT_PIN, type PortPin } from "../bindWithRetry.js"
 import { parsePort } from "../cli.js"
-import { InvalidConsoleOriginError, parseConsoleUrl } from "../consoleOrigin.js"
+import {
+  InvalidConsoleOriginError,
+  inspectUrlCredentials,
+  parseConsoleUrl,
+} from "../consoleOrigin.js"
 import {
   AGENT_FLAGS,
   AGENT_PRESETS,
@@ -99,17 +103,20 @@ const consoleUrlErrorOf = (
   source: string,
   err: InvalidConsoleOriginError,
 ): string => {
-  let parsed: URL
-  try {
-    parsed = new URL(raw)
-  } catch {
-    return `${source} '${raw}' is not a URL. Use the Web Console's address, like https://questdb.example.com.`
-  }
-  if (parsed.username || parsed.password) {
+  const { parsed, hasCredentials, mayContainCredentials } =
+    inspectUrlCredentials(raw)
+  if (hasCredentials) {
     return `${source} must not include credentials.`
   }
+  if (!parsed) {
+    return mayContainCredentials
+      ? `${source} is not a URL. Use the Web Console's address, like https://questdb.example.com.`
+      : `${source} '${raw}' is not a URL. Use the Web Console's address, like https://questdb.example.com.`
+  }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return `${source} '${raw}' must start with http:// or https://.`
+    return mayContainCredentials
+      ? `${source} must start with http:// or https://.`
+      : `${source} '${raw}' must start with http:// or https://.`
   }
   return `${source}: ${err.message}`
 }

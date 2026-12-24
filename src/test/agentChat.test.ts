@@ -20,6 +20,7 @@ import type {
 } from "../agentProtocol.js"
 import { AcpAgentProcess } from "../agent/acpAgentProcess.js"
 import { AgentChat, DETACHED_GRACE_MS } from "../agent/agentChat.js"
+import { redactUrlCredentials } from "../consoleOrigin.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import {
   customAgentLaunch,
@@ -454,6 +455,60 @@ describe("AgentChat", () => {
       ["alice"],
     ],
     [
+      "whitespace in password",
+      "https://alice:sec ret@example.com/authorize",
+      "https://[redacted]@example.com/authorize",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "backslash in path with credentials",
+      "https://alice:secret@example.com\\authorize",
+      "https://[redacted]@example.com/authorize",
+      ["alice", "secret"],
+    ],
+    [
+      "schemeless username and password",
+      "alice:secret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "secret"],
+    ],
+    [
+      "numeric password prefix and backslash before @",
+      "https://alice:9000\\secret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "secret"],
+    ],
+    [
+      "at-sign and slash in password",
+      "https://alice:s@ec/ret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "ec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded slash",
+      "alice:sec/ret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded query delimiter",
+      "alice:sec?ret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded fragment delimiter",
+      "alice:sec#ret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded backslash",
+      "alice:sec\\ret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
       "whitespace in address",
       "https://example.com/authorize?next=a b",
       "https://example.com/authorize?next=a b",
@@ -520,6 +575,121 @@ describe("AgentChat", () => {
         for (const message of nonDebugLogs) {
           expect(message).not.toContain(token)
         }
+      }
+    },
+  )
+
+  it.each([
+    [
+      "schemeless username and password",
+      "alice:secret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "secret"],
+    ],
+    [
+      "schemeless username only",
+      "alice@example.com/authorize",
+      "[redacted malformed URL]",
+      ["alice"],
+    ],
+    [
+      "schemeless password only",
+      ":secret@example.com/authorize",
+      "[redacted malformed URL]",
+      ["secret"],
+    ],
+    [
+      "invalid port with credentials",
+      "https://alice:secret@example.com:badport/authorize",
+      "[redacted malformed URL]",
+      ["alice", "secret"],
+    ],
+    [
+      "whitespace in host with credentials",
+      "https://alice:secret@exam ple.com/authorize",
+      "[redacted malformed URL]",
+      ["alice", "secret"],
+    ],
+    [
+      "missing host with credentials",
+      "https://alice:secret@",
+      "[redacted malformed URL]",
+      ["alice", "secret"],
+    ],
+    [
+      "unencoded slash in password",
+      "https://alice:sec/ret@example.com/authorize",
+      "[redacted malformed URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "unencoded query delimiter in password",
+      "https://alice:sec?ret@example.com/authorize",
+      "[redacted malformed URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "unencoded fragment delimiter in password",
+      "https://alice:sec#ret@example.com/authorize",
+      "[redacted malformed URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "unencoded backslash in password",
+      "https://alice:sec\\ret@example.com/authorize",
+      "[redacted malformed URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "numeric password prefix and backslash before @",
+      "https://alice:9000\\secret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "secret"],
+    ],
+    [
+      "at-sign and slash in password",
+      "https://alice:s@ec/ret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "ec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded slash",
+      "alice:sec/ret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded query delimiter",
+      "alice:sec?ret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded fragment delimiter",
+      "alice:sec#ret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "schemeless password with unencoded backslash",
+      "alice:sec\\ret@example.com/authorize",
+      "[redacted URL]",
+      ["alice", "sec", "ret"],
+    ],
+    [
+      "non-credential malformed URL without @",
+      "not a valid url",
+      "not a valid url",
+      [],
+    ],
+  ] as const)(
+    "fails closed in redactUrlCredentials for %s",
+    (_label, rawUrl, expected, redactedTokens) => {
+      const redacted = redactUrlCredentials(rawUrl)
+      expect(redacted).toBe(expected)
+      for (const token of redactedTokens) {
+        expect(rawUrl).toContain(token)
+        expect(redacted).not.toContain(token)
       }
     },
   )
@@ -3600,6 +3770,240 @@ describe("AgentChat with a process per conversation", () => {
     expect(replyText(outbox, "c2")).toBe("link:accept")
     finishP1?.()
     await waitFor(outbox, turnEnd("c1"))
+  })
+
+  it.each(["form", "url"] as const)(
+    "closes an unanswered %s elicitation and settles the turn on agent $/cancel_request",
+    async (mode) => {
+      // Given an agent that issues a form or URL elicitation with a cooperative cancellationSignal
+      let cancelElicitation!: () => void
+      const results: acp.CreateElicitationResponse[] = []
+      const app = acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+        }))
+        .onRequest("session/new", () => ({ sessionId: "s" }))
+        .onRequest("session/prompt", async ({ client, params }) => {
+          const block = params.prompt.at(-1)
+          const text = block?.type === "text" ? block.text : ""
+          if (text === "follow-up") {
+            await client.notify("session/update", {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "after-cancel" },
+              },
+            })
+            return { stopReason: "end_turn" }
+          }
+          const controller = new AbortController()
+          cancelElicitation = () => controller.abort()
+          const answer = await client.request(
+            "elicitation/create",
+            mode === "form"
+              ? {
+                  mode: "form",
+                  sessionId: params.sessionId,
+                  message: "Pick a format",
+                  requestedSchema: {
+                    type: "object",
+                    properties: {
+                      format: { type: "string", title: "Format" },
+                    },
+                  },
+                }
+              : {
+                  mode: "url",
+                  sessionId: params.sessionId,
+                  elicitationId: "cancel-link-1",
+                  url: "https://auth.example.com/login",
+                  message: "Sign in to continue",
+                },
+            { cancellationSignal: controller.signal },
+          )
+          results.push(answer)
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: `elicit:${answer.action}` },
+            },
+          })
+          return { stopReason: "end_turn" }
+        })
+      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+      transport.mockImplementation(function (this: acp.ClientApp) {
+        transport.mockRestore()
+        return this.connect(app)
+      })
+      onTestFinished(() => transport.mockRestore())
+      const { chat, outbox } = await startChat()
+      await waitFor(outbox, isReady)
+
+      // When the agent cancels the unanswered elicitation via $/cancel_request
+      prompt(chat, "c1", `ask-${mode}`)
+      const question = await waitFor(
+        outbox,
+        (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+      )
+      cancelElicitation()
+
+      // Then agent_question_closed is emitted, the agent receives cancel, and the turn completes cleanly
+      await waitFor(
+        outbox,
+        (
+          msg,
+        ): msg is Extract<
+          AgentOutboundMessage,
+          { type: "agent_question_closed" }
+        > =>
+          msg.type === "agent_question_closed" &&
+          msg.requestId === question.requestId,
+      )
+      const end = await waitFor(outbox, turnEnd("c1"))
+      expect(end.result).toMatchObject({
+        outcome: "completed",
+        stopReason: "end_turn",
+      })
+      expect(results).toEqual([{ action: "cancel" }])
+      expect(replyText(outbox, "c1")).toBe("elicit:cancel")
+
+      // And reconnecting the same console does not re-emit the cancelled prompt
+      outbox.length = 0
+      chat.onBrowserDetached()
+      chat.onBrowserAttached(true)
+      expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
+
+      // And a subsequent turn in the same conversation succeeds
+      prompt(chat, "c1", "follow-up")
+      const nextEnd = await waitFor(
+        outbox,
+        (msg): msg is AgentTurnEndMessage =>
+          msg.type === "agent_turn_end" && msg.turnId === "c1-follow-up",
+      )
+      expect(nextEnd.result).toMatchObject({
+        outcome: "completed",
+        stopReason: "end_turn",
+      })
+      expect(replyText(outbox, "c1")).toBe("after-cancel")
+    },
+  )
+
+  it("delivers agent_question_closed without re-emitting a cancelled elicitation after reconnect", async () => {
+    // Given an agent with an unanswered elicitation while the console disconnects
+    let cancelElicitation!: () => void
+    const results: acp.CreateElicitationResponse[] = []
+    const app = acp
+      .agent()
+      .onRequest("initialize", () => ({
+        protocolVersion: acp.PROTOCOL_VERSION,
+      }))
+      .onRequest("session/new", () => ({ sessionId: "s" }))
+      .onRequest("session/prompt", async ({ client, params }) => {
+        const controller = new AbortController()
+        cancelElicitation = () => controller.abort()
+        const answer = await client.request(
+          "elicitation/create",
+          {
+            mode: "url",
+            sessionId: params.sessionId,
+            elicitationId: "detached-link-1",
+            url: "https://auth.example.com/login",
+            message: "Sign in while away",
+          },
+          { cancellationSignal: controller.signal },
+        )
+        results.push(answer)
+        return { stopReason: "end_turn" }
+      })
+    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+    transport.mockImplementation(function (this: acp.ClientApp) {
+      transport.mockRestore()
+      return this.connect(app)
+    })
+    onTestFinished(() => transport.mockRestore())
+    const { chat, outbox } = await startChat()
+    await waitFor(outbox, isReady)
+
+    prompt(chat, "c1", "ask-away")
+    const question = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+
+    // When the console detaches and the agent cancels the elicitation via $/cancel_request
+    chat.onBrowserDetached()
+    outbox.length = 0
+    cancelElicitation()
+    await vi.waitFor(() => expect(results).toEqual([{ action: "cancel" }]), {
+      timeout: 10_000,
+    })
+
+    // Then reconnecting replays the closure and turn end without re-showing the stale card
+    chat.onBrowserAttached(true)
+    expect(
+      outbox.some(
+        (msg) =>
+          msg.type === "agent_question_closed" &&
+          msg.requestId === question.requestId,
+      ),
+    ).toBe(true)
+    expect(outbox.some(turnEnd("c1"))).toBe(true)
+    expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
+  })
+
+  it("cancels an elicitation issued with an already-aborted signal without wedging the turn", async () => {
+    // Given an agent that issues a form elicitation with an already-aborted cancellationSignal
+    const results: acp.CreateElicitationResponse[] = []
+    const app = acp
+      .agent()
+      .onRequest("initialize", () => ({
+        protocolVersion: acp.PROTOCOL_VERSION,
+      }))
+      .onRequest("session/new", () => ({ sessionId: "s" }))
+      .onRequest("session/prompt", async ({ client, params }) => {
+        const answer = await client.request(
+          "elicitation/create",
+          {
+            mode: "form",
+            sessionId: params.sessionId,
+            message: "Already cancelled",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                note: { type: "string", title: "Note" },
+              },
+            },
+          },
+          { cancellationSignal: AbortSignal.abort() },
+        )
+        results.push(answer)
+        return { stopReason: "end_turn" }
+      })
+    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+    transport.mockImplementation(function (this: acp.ClientApp) {
+      transport.mockRestore()
+      return this.connect(app)
+    })
+    onTestFinished(() => transport.mockRestore())
+    const { chat, outbox } = await startChat()
+    await waitFor(outbox, isReady)
+
+    // When the prompt runs
+    prompt(chat, "c1", "pre-aborted")
+    const end = await waitFor(outbox, turnEnd("c1"))
+
+    // Then the elicitation settles as cancelled, the turn completes, and no question stays pending
+    expect(end.result).toMatchObject({
+      outcome: "completed",
+      stopReason: "end_turn",
+    })
+    expect(results).toEqual([{ action: "cancel" }])
+    outbox.length = 0
+    chat.onBrowserDetached()
+    chat.onBrowserAttached(true)
+    expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
   })
 
   it("re-warms status, config, and image support when setup is cancelled while starting", async () => {
