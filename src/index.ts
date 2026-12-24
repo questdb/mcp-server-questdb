@@ -111,9 +111,12 @@ if (cli.kind === "connect") {
     }
     try {
       options.agent = { kind: "preset", id: await chooser.askForAgent() }
-    } catch {
+    } catch (err: unknown) {
       // Ctrl+C at the question.
-      exitCancelled()
+      if (err instanceof Error && err.name === "ExitPromptError") {
+        exitCancelled()
+      }
+      throw err
     }
   }
   const { runConnect, ConnectionCancelled, AgentNotRunnable } =

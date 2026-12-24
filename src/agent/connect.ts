@@ -203,93 +203,123 @@ export const runConnect = async (
           err instanceof Error ? err : new Error(String(err)),
         )
       }
-      // Rejection is surfaced when createShutdownController awaits stopWsOnce.
+      // Rejection is surfaced when callers await stopWsOnce.
       wsStopPromise.catch(() => undefined)
     }
     return wsStopPromise
   }
 
   const logFile = logger.getFilePath()
-  const resolvedLaunch =
-    gemini ??
-    (await resolveLaunch().catch(async (err: unknown) => {
-      await ws.stop()
-      throw err
-    }))
-  const label = agentLabelOf(resolvedLaunch.label)
-  const launch =
-    label === resolvedLaunch.label
-      ? resolvedLaunch
-      : { ...resolvedLaunch, label }
-  await onAgentResolved()
-  if (!gemini) await mkdir(options.workspace, { recursive: true })
+  let mcpHttp: Awaited<ReturnType<typeof startQuestdbMcpHttpServer>> | null =
+    null
+  let watchedChannel: ReturnType<typeof watchConsoleAgentChat> | null = null
+  let label: string
+  let activeChat: AgentChat
+  let shutdownController: ReturnType<typeof createShutdownController>
+  try {
+    const resolvedLaunch = gemini ?? (await resolveLaunch())
+    label = agentLabelOf(resolvedLaunch.label)
+    const launch =
+      label === resolvedLaunch.label
+        ? resolvedLaunch
+        : { ...resolvedLaunch, label }
+    await onAgentResolved()
+    if (!gemini) await mkdir(options.workspace, { recursive: true })
 
-  const store = new AgentSessionStore(
-    sessionStorePath(),
-    launch,
-    options.workspace,
-    log,
-  )
+    const store = new AgentSessionStore(
+      sessionStorePath(),
+      launch,
+      options.workspace,
+      log,
+    )
 
-  const mcpToken = generateToken()
-  const authorization = mcpAuthorizationFor(launch, mcpToken)
-  let chat: AgentChat | null = null
-  const mcpHttp = await startQuestdbMcpHttpServer({
-    session,
-    token: mcpToken,
-    routeOf: (route) => chat?.routeOf(route) ?? null,
-    log,
-  })
+    const mcpToken = generateToken()
+    const authorization = mcpAuthorizationFor(launch, mcpToken)
+    let chat: AgentChat | null = null
+    const startedMcpHttp = await startQuestdbMcpHttpServer({
+      session,
+      token: mcpToken,
+      routeOf: (route) => chat?.routeOf(route) ?? null,
+      log,
+    })
+    mcpHttp = startedMcpHttp
 
-  let shuttingDown = false
-  const activeChat = new AgentChat({
-    info: { id: launch.id, label, cwd: options.workspace },
-    launch,
-    questdbMcpServerFor: (route) => ({
-      type: "http",
-      name: QUESTDB_MCP_SERVER_NAME,
-      url: mcpHttp.urlFor(route),
-      headers: [{ name: "Authorization", value: authorization }],
-    }),
-    store,
-    send: (msg) => (shuttingDown ? false : session.sendToBrowser(msg)),
-    log,
-  })
-  chat = activeChat
-  const watchedChannel = watchConsoleAgentChat(activeChat, (supported) =>
-    printLines(
-      supported
-        ? [`Connected: ${label} works in the Web Console's AI Assistant.`]
-        : [
-            `This Web Console does not support agent chat, so ${label} cannot work in its AI Assistant.`,
-            "Update QuestDB to a version whose Web Console supports agent chat, then open the link again.",
-          ],
-    ),
-  )
-  session.attachAgentChannel(watchedChannel)
+    let shuttingDown = false
+    const startedChat = new AgentChat({
+      info: { id: launch.id, label, cwd: options.workspace },
+      launch,
+      questdbMcpServerFor: (route) => ({
+        type: "http",
+        name: QUESTDB_MCP_SERVER_NAME,
+        url: startedMcpHttp.urlFor(route),
+        headers: [{ name: "Authorization", value: authorization }],
+      }),
+      store,
+      send: (msg) => (shuttingDown ? false : session.sendToBrowser(msg)),
+      log,
+    })
+    chat = startedChat
+    activeChat = startedChat
+    const channel = watchConsoleAgentChat(startedChat, (supported) =>
+      printLines(
+        supported
+          ? [`Connected: ${label} works in the Web Console's AI Assistant.`]
+          : [
+              `This Web Console does not support agent chat, so ${label} cannot work in its AI Assistant.`,
+              "Update QuestDB to a version whose Web Console supports agent chat, then open the link again.",
+            ],
+      ),
+    )
+    watchedChannel = channel
+    session.attachAgentChannel(channel)
 
-  // Register termination handlers before starting the agent so a signal
-  // arriving during startup or browser launch stops its process group.
-  const { shutdown, requestFatal } = createShutdownController({
-    stopMcp: async () => {
-      shuttingDown = true
-      watchedChannel.stop()
-      // Close the WebSocket before stopping the agent so teardown errors cannot
-      // reach the console over an open socket and trigger queued follow-ups.
-      void stopWsOnce()
+    // Register termination handlers before starting the agent so a signal
+    // arriving during startup or browser launch stops its process group.
+    shutdownController = createShutdownController({
+      stopMcp: async () => {
+        shuttingDown = true
+        channel.stop()
+        // Close the WebSocket before stopping the agent so teardown errors cannot
+        // reach the console over an open socket and trigger queued follow-ups.
+        void stopWsOnce()
+        try {
+          await startedChat.stop()
+        } finally {
+          await startedMcpHttp.stop()
+        }
+      },
+      settleWs: () => Promise.resolve(),
+      getStopWs: () => stopWsOnce,
+      exit: (code) => process.exit(code),
+      log,
+      stepBudgetMs: 2_000,
+      hardBudgetMs: 5_000,
+    })
+  } catch (err) {
+    watchedChannel?.stop()
+    try {
+      await stopWsOnce()
+    } catch (stopErr) {
+      log(
+        "WARN",
+        "failed to close WebSocket server after startup error:",
+        stopErr,
+      )
+    }
+    if (mcpHttp) {
       try {
-        await activeChat.stop()
-      } finally {
         await mcpHttp.stop()
+      } catch (stopErr) {
+        log(
+          "WARN",
+          "failed to close MCP HTTP server after startup error:",
+          stopErr,
+        )
       }
-    },
-    settleWs: () => Promise.resolve(),
-    getStopWs: () => stopWsOnce,
-    exit: (code) => process.exit(code),
-    log,
-    stepBudgetMs: 2_000,
-    hardBudgetMs: 5_000,
-  })
+    }
+    throw err
+  }
+  const { shutdown, requestFatal } = shutdownController
   fatalShutdown = (kind, err) => void requestFatal(kind, err)
   process.on("SIGINT", () => void shutdown("received SIGINT"))
   process.on("SIGTERM", () => void shutdown("received SIGTERM"))

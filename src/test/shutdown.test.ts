@@ -3,6 +3,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
   writeSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -12,7 +13,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { AgentChat } from "../agent/agentChat.js"
 import { runConnect } from "../agent/connect.js"
 import * as mcpHttpServer from "../agent/questdbMcpHttpServer.js"
-import type { BridgeSession, BrowserConn } from "../bridgeSession.js"
+import { BridgeSession, type BrowserConn } from "../bridgeSession.js"
 import { Logger } from "../logger.js"
 import * as openBrowser from "../openBrowser.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
@@ -959,6 +960,164 @@ describe("runConnect shutdown signals", () => {
 
       // Then the pre-controller fatal fallback exits with code 3
       expect(exitSpy).toHaveBeenCalledWith(3)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("runConnect startup cleanup", () => {
+  const customOptions = (workspace: string) => ({
+    agent: {
+      kind: "custom" as const,
+      launch: {
+        id: "custom-startup-cleanup",
+        label: "Startup Cleanup Agent",
+        command: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        env: {},
+      },
+    },
+    workspace,
+    consoleOrigin: "http://localhost:9000",
+    consoleUrl: "http://localhost:9000",
+    pinnedPort: null,
+    openBrowser: false,
+  })
+
+  it("closes the WS server when onAgentResolved rejects", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "connect-cleanup-resolved-"))
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", dir)
+    vi.stubEnv("LOG_PATH", join(dir, "logs"))
+
+    const stopWs = vi.fn(() => Promise.resolve())
+    vi.spyOn(sessionStore, "findFreePort").mockResolvedValue(43_222)
+    vi.spyOn(wsServer, "startWsServer").mockResolvedValue({ stop: stopWs })
+    const startMcpHttp = vi.spyOn(mcpHttpServer, "startQuestdbMcpHttpServer")
+
+    try {
+      await expect(
+        runConnect(
+          customOptions(dir),
+          new Logger({ stderrLevel: "ERROR" }),
+          () => Promise.reject(new Error("remember failed")),
+        ),
+      ).rejects.toThrow("remember failed")
+
+      expect(stopWs).toHaveBeenCalledTimes(1)
+      expect(startMcpHttp).not.toHaveBeenCalled()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("closes the WS server when creating the workspace directory fails", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "connect-cleanup-mkdir-"))
+    const blockingFile = join(dir, "not-a-directory")
+    writeFileSync(blockingFile, "x")
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", dir)
+    vi.stubEnv("LOG_PATH", join(dir, "logs"))
+
+    const stopWs = vi.fn(() => Promise.resolve())
+    vi.spyOn(sessionStore, "findFreePort").mockResolvedValue(43_224)
+    vi.spyOn(wsServer, "startWsServer").mockResolvedValue({ stop: stopWs })
+    const startMcpHttp = vi.spyOn(mcpHttpServer, "startQuestdbMcpHttpServer")
+
+    try {
+      await expect(
+        runConnect(
+          customOptions(join(blockingFile, "workspace")),
+          new Logger({ stderrLevel: "ERROR" }),
+        ),
+      ).rejects.toThrow()
+
+      expect(stopWs).toHaveBeenCalledTimes(1)
+      expect(startMcpHttp).not.toHaveBeenCalled()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("closes the WS server when startQuestdbMcpHttpServer rejects", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "connect-cleanup-mcphttp-"))
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", dir)
+    vi.stubEnv("LOG_PATH", join(dir, "logs"))
+
+    const stopWs = vi.fn(() => Promise.resolve())
+    vi.spyOn(sessionStore, "findFreePort").mockResolvedValue(43_226)
+    vi.spyOn(wsServer, "startWsServer").mockResolvedValue({ stop: stopWs })
+    vi.spyOn(mcpHttpServer, "startQuestdbMcpHttpServer").mockRejectedValue(
+      new Error("mcp http bind failed"),
+    )
+
+    try {
+      await expect(
+        runConnect(customOptions(dir), new Logger({ stderrLevel: "ERROR" })),
+      ).rejects.toThrow("mcp http bind failed")
+
+      expect(stopWs).toHaveBeenCalledTimes(1)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("closes both WS and MCP HTTP servers if wiring fails before shutdown takes ownership", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "connect-cleanup-attach-"))
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", dir)
+    vi.stubEnv("LOG_PATH", join(dir, "logs"))
+
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const
+    const before = new Map(
+      signals.map((sig) => [sig, process.listeners(sig).length]),
+    )
+
+    const stopWs = vi.fn(() => Promise.resolve())
+    const stopMcpHttp = vi.fn(() => Promise.resolve())
+    vi.spyOn(sessionStore, "findFreePort").mockResolvedValue(43_228)
+    vi.spyOn(wsServer, "startWsServer").mockResolvedValue({ stop: stopWs })
+    vi.spyOn(mcpHttpServer, "startQuestdbMcpHttpServer").mockResolvedValue({
+      urlFor: (route: string) => `http://127.0.0.1:43229/${route}`,
+      stop: stopMcpHttp,
+    })
+    vi.spyOn(BridgeSession.prototype, "attachAgentChannel").mockImplementation(
+      () => {
+        throw new Error("attach channel failed")
+      },
+    )
+
+    try {
+      await expect(
+        runConnect(customOptions(dir), new Logger({ stderrLevel: "ERROR" })),
+      ).rejects.toThrow("attach channel failed")
+
+      expect(stopWs).toHaveBeenCalledTimes(1)
+      expect(stopMcpHttp).toHaveBeenCalledTimes(1)
+      for (const sig of signals) {
+        expect(process.listeners(sig).length).toBe(before.get(sig))
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("preserves the original startup error when ws.stop rejects during cleanup", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "connect-cleanup-wsstop-err-"))
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", dir)
+    vi.stubEnv("LOG_PATH", join(dir, "logs"))
+
+    const stopWs = vi.fn(() => Promise.reject(new Error("ws stop failed")))
+    vi.spyOn(sessionStore, "findFreePort").mockResolvedValue(43_230)
+    vi.spyOn(wsServer, "startWsServer").mockResolvedValue({ stop: stopWs })
+    vi.spyOn(mcpHttpServer, "startQuestdbMcpHttpServer").mockRejectedValue(
+      new Error("mcp http bind failed"),
+    )
+
+    try {
+      await expect(
+        runConnect(customOptions(dir), new Logger({ stderrLevel: "ERROR" })),
+      ).rejects.toThrow("mcp http bind failed")
+
+      expect(stopWs).toHaveBeenCalledTimes(1)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

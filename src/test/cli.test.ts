@@ -262,6 +262,83 @@ it.each(ALL_AGENT_IDS)(
   },
 )
 
+it("connect without --agent exits 130 when askForAgent is cancelled with ExitPromptError", async () => {
+  // Given a TTY connect invocation whose prompt is cancelled via Ctrl+C
+  vi.resetModules()
+  vi.clearAllMocks()
+  const argv = process.argv
+  const stdinIsTTY = process.stdin.isTTY
+  const stdoutIsTTY = process.stdout.isTTY
+  const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
+    throw new Error(`exit ${status}`)
+  })
+  const cancelError = Object.assign(new Error("User force closed the prompt"), {
+    name: "ExitPromptError",
+  })
+  vi.doMock("../agent/chooseAgent.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../agent/chooseAgent.js")>()),
+    askForAgent: vi.fn().mockRejectedValue(cancelError),
+  }))
+  try {
+    stubConnectEnv()
+    process.stdin.isTTY = true
+    process.stdout.isTTY = true
+    process.argv = [...argv.slice(0, 2), "connect", "--no-open"]
+
+    // When
+    await expect(import("../index.js")).rejects.toThrow("exit 130")
+
+    // Then it reports cancellation without creating a log file
+    expect(vi.mocked(writeSync).mock.calls).toEqual([
+      [process.stderr.fd, "Connection cancelled.\n"],
+    ])
+    expect(openSync).not.toHaveBeenCalled()
+  } finally {
+    vi.doUnmock("../agent/chooseAgent.js")
+    process.stdin.isTTY = stdinIsTTY
+    process.stdout.isTTY = stdoutIsTTY
+    exit.mockRestore()
+    process.argv = argv
+    vi.unstubAllEnvs()
+  }
+})
+
+it("connect without --agent rethrows non-cancel errors from askForAgent instead of exiting 130", async () => {
+  // Given a TTY connect invocation whose prompt fails unexpectedly
+  vi.resetModules()
+  vi.clearAllMocks()
+  const argv = process.argv
+  const stdinIsTTY = process.stdin.isTTY
+  const stdoutIsTTY = process.stdout.isTTY
+  const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
+    throw new Error(`exit ${status}`)
+  })
+  vi.doMock("../agent/chooseAgent.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../agent/chooseAgent.js")>()),
+    askForAgent: vi.fn().mockRejectedValue(new Error("terminal read failed")),
+  }))
+  try {
+    stubConnectEnv()
+    process.stdin.isTTY = true
+    process.stdout.isTTY = true
+    process.argv = [...argv.slice(0, 2), "connect", "--no-open"]
+
+    // When
+    await expect(import("../index.js")).rejects.toThrow("terminal read failed")
+
+    // Then it is not swallowed as a Ctrl+C exit 130 cancellation
+    expect(exit).not.toHaveBeenCalled()
+    expect(writeSync).not.toHaveBeenCalled()
+  } finally {
+    vi.doUnmock("../agent/chooseAgent.js")
+    process.stdin.isTTY = stdinIsTTY
+    process.stdout.isTTY = stdoutIsTTY
+    exit.mockRestore()
+    process.argv = argv
+    vi.unstubAllEnvs()
+  }
+})
+
 describe("parsePort", () => {
   it("auto-allocates when unset or when MCP_BRIDGE_PORT is empty", () => {
     expect(parsePort(undefined)).toEqual({ auto: true })
