@@ -401,6 +401,46 @@ describe("AgentChat", () => {
     expect(replyText(outbox, "c1")).toBe("permission:once")
   })
 
+  it("approves a local tool while its turn runs, and cancels a request arriving after the turn ended", async () => {
+    // Given an agent whose session keeps working in the background
+    let requestPermission!: () => Promise<acp.RequestPermissionResponse>
+    const app = acp
+      .agent()
+      .onRequest("initialize", () => ({
+        protocolVersion: acp.PROTOCOL_VERSION,
+      }))
+      .onRequest("session/new", () => ({ sessionId: "s" }))
+      .onRequest("session/prompt", async ({ client, params }) => {
+        requestPermission = () =>
+          client.request("session/request_permission", {
+            sessionId: params.sessionId,
+            toolCall: { toolCallId: "t", title: "echo hi", kind: "execute" },
+            options: [
+              { optionId: "once", name: "Allow once", kind: "allow_once" },
+            ],
+          })
+        const { outcome } = await requestPermission()
+        expect(outcome).toEqual({ outcome: "selected", optionId: "once" })
+        return { stopReason: "end_turn" }
+      })
+    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+    transport.mockImplementation(function (this: acp.ClientApp) {
+      transport.mockRestore()
+      return this.connect(app)
+    })
+    onTestFinished(() => transport.mockRestore())
+    const { chat, outbox } = await startChat()
+    prompt(chat, "c1", "work")
+    const end = await waitFor(outbox, turnEnd("c1"))
+    expect(end.result).toMatchObject({ outcome: "completed" })
+
+    // When the same live session asks again with no turn running
+    const { outcome } = await requestPermission()
+
+    // Then nothing runs without a turn to show it and stop it
+    expect(outcome).toEqual({ outcome: "cancelled" })
+  })
+
   it("asks the user to open the page the agent links to, and tells the agent they did", async () => {
     // Given
     const { chat, outbox } = await startChat()
