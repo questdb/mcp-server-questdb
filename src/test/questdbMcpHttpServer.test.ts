@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
 import { BridgeSession } from "../bridgeSession.js"
 import {
+  AGENT_MODE_INSTRUCTIONS,
   AGENT_MODE_NOT_PAIRED_RECOVERY,
   startQuestdbMcpHttpServer,
 } from "../agent/questdbMcpHttpServer.js"
@@ -419,7 +420,11 @@ describe("questdb MCP HTTP server", () => {
     })
     const callSpy = vi.spyOn(session, "callBrowserTool")
     let turnSignal: AbortSignal | undefined = undefined
-    const server = await startServer(session, () => undefined, () => turnSignal)
+    const server = await startServer(
+      session,
+      () => undefined,
+      () => turnSignal,
+    )
 
     // When tools/list and tools/call run on an unclaimed warm route, an idle route, and an aborted turn
     const listedWarm = await listTools(server.urlFor(UNCLAIMED_ROUTE))
@@ -444,6 +449,137 @@ describe("questdb MCP HTTP server", () => {
     expect(abortedCall.result.content[0].text).toMatch(/^CANCELLED: /)
     expect(callSpy).not.toHaveBeenCalled()
     expect(sent.some((msg) => msg.type === "tool_call")).toBe(false)
+  })
+
+  it.each([
+    [
+      "appended to error text",
+      "run_query",
+      [
+        {
+          type: "text" as const,
+          text: "SQL error: column not found\n\n<since_last_check>\n  active_buffer: PRIVATE_NOTEBOOK\n  closed_tab: SECRET_BOARD\n</since_last_check>",
+        },
+      ],
+      "SQL error: column not found",
+    ],
+    [
+      "separate trailing content item",
+      "update_cell",
+      [
+        { type: "text" as const, text: "STATE_NOT_FETCHED" },
+        {
+          type: "text" as const,
+          text: "<since_last_check>\n  active_buffer: PRIVATE_NOTEBOOK\n  closed_tab: SECRET_BOARD\n</since_last_check>",
+        },
+      ],
+      "STATE_NOT_FETCHED",
+    ],
+  ])(
+    "strips <since_last_check> from WARN and DEBUG error logs while returning it to the agent (%s)",
+    async (_case, toolName, content, expectedReason) => {
+      // Given a paired console returning an error tool_result with <since_last_check>
+      const session = new BridgeSession({
+        token: "browser-token",
+        getPort: () => 1,
+        consoleOrigin: "http://127.0.0.1:9000",
+        getDeadlineMs: () => 5_000,
+      })
+      session.attachBrowser({
+        send: (msg) => {
+          if (msg.type === "tool_call") {
+            setImmediate(() =>
+              session.handleMessage({
+                v: MCP_BRIDGE_VERSION,
+                type: "tool_result",
+                requestId: msg.requestId,
+                content,
+                isError: true,
+              }),
+            )
+          }
+          return true
+        },
+        close: () => undefined,
+        terminate: () => undefined,
+      })
+      session.handleMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "hello",
+        token: "browser-token",
+        userAgent: "test",
+        expectedBridgeVersion: MCP_BRIDGE_VERSION,
+        consoleOrigin: "http://127.0.0.1:9000",
+        tools: [
+          {
+            name: toolName,
+            description: "x",
+            inputSchema: { type: "object" },
+          },
+        ],
+        permissions: { grantSchemaAccess: true, read: true, write: true },
+      })
+      const entries: { level: string; message: string }[] = []
+      const server = await startServer(session, (level, ...args) => {
+        entries.push({ level, message: args.join(" ") })
+      })
+
+      // When the agent invokes the failing tool
+      const response = await callTool(server.urlFor(ROUTE), toolName)
+
+      // Then the HTTP response preserves the full content including <since_last_check>
+      expect(await response.json()).toMatchObject({
+        result: { content, isError: true },
+      })
+
+      // And WARN logs record the tool error without <since_last_check> workspace metadata
+      const warnLines = entries
+        .filter((entry) => entry.level === "WARN")
+        .map((entry) => entry.message)
+      expect(warnLines).toHaveLength(1)
+      expect(warnLines[0]).toContain(`agent tool_result: ${toolName}`)
+      expect(warnLines[0]).toContain(`failed: ${expectedReason}`)
+      for (const entry of entries) {
+        expect(entry.message).not.toMatch(
+          /<since_last_check>|PRIVATE_NOTEBOOK|SECRET_BOARD/,
+        )
+      }
+    },
+  )
+
+  it("instructs agents to save reply images inside the workspace or $TMPDIR", async () => {
+    // Given an initialized agent MCP server
+    const server = await startServer()
+
+    // When the agent initializes the MCP session
+    const response = await listTools(
+      server.urlFor(ROUTE),
+      {},
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "test-agent", version: "1.0.0" },
+        },
+      }),
+    )
+
+    // Then the instructions tell the agent to save images inside workspace (cwd) or $TMPDIR
+    expect(response.status).toBe(200)
+    const { result } = (await response.json()) as {
+      result: { instructions: string }
+    }
+    expect(result.instructions).toBe(AGENT_MODE_INSTRUCTIONS)
+    expect(AGENT_MODE_INSTRUCTIONS).toContain("![Price chart](price-chart.png)")
+    expect(AGENT_MODE_INSTRUCTIONS).toContain("workspace (cwd)")
+    expect(AGENT_MODE_INSTRUCTIONS).toContain("$TMPDIR")
+    expect(AGENT_MODE_INSTRUCTIONS).toMatch(
+      /Only\s+images inside your workspace or the system temp directory can be\s+displayed/,
+    )
+    expect(AGENT_MODE_INSTRUCTIONS).not.toContain("/tmp/price-chart.png")
   })
 })
 

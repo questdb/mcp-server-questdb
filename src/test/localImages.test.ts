@@ -2,12 +2,13 @@ import { execFileSync, spawn } from "node:child_process"
 import {
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { homedir, tmpdir } from "node:os"
+import { isAbsolute, join, relative, sep } from "node:path"
 import { pathToFileURL } from "node:url"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { MAX_INLINE_IMAGE_CHARS } from "../agent/agentContent.js"
@@ -20,10 +21,42 @@ const GIF87A = Buffer.from("GIF87a\x01\x00", "binary")
 const GIF89A = Buffer.from("GIF89a\x01\x00", "binary")
 const WEBP = Buffer.from("RIFF\x04\x00\x00\x00WEBP", "ascii")
 
+const isWithinPosixTmp = (candidate: string): boolean => {
+  if (process.platform === "win32") return false
+  try {
+    const rel = relative(realpathSync("/tmp"), realpathSync(candidate))
+    return (
+      rel === "" ||
+      (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+    )
+  } catch {
+    return false
+  }
+}
+
+const mkTempOutsidePosixTmp = (prefix: string): string => {
+  const candidates =
+    process.platform === "win32"
+      ? [tmpdir()]
+      : [tmpdir(), "/var/tmp", homedir(), process.cwd()]
+  for (const parent of candidates) {
+    if (!parent) continue
+    try {
+      if (isWithinPosixTmp(parent)) continue
+      return mkdtempSync(join(parent, prefix))
+    } catch {
+      // Try next candidate parent directory.
+    }
+  }
+  throw new Error("Could not create temp directory outside /tmp")
+}
+
 describe("inlineLocalImages", () => {
   let dir: string
+  let cleanupDirs: string[]
 
   beforeEach(() => {
+    cleanupDirs = []
     dir = mkdtempSync(join(tmpdir(), "local-images-"))
     mkdirSync(join(dir, "out"))
     writeFileSync(join(dir, "out", "chart.png"), PNG)
@@ -32,6 +65,9 @@ describe("inlineLocalImages", () => {
 
   afterEach(() => {
     vi.unstubAllEnvs()
+    for (const extra of cleanupDirs) {
+      rmSync(extra, { recursive: true, force: true })
+    }
     rmSync(dir, { recursive: true, force: true })
   })
 
@@ -123,15 +159,17 @@ describe("inlineLocalImages", () => {
   })
 
   it("confines images to cwd and tmpdir, rejects symlinks, and validates magic bytes", () => {
-    // Given workspace, tmpdir, and outside directories plus invalid/symlinked files
-    const workspace = join(dir, "workspace")
-    const tempRoot = join(dir, "tmp-real")
-    const outside = join(dir, "outside")
+    // Given workspace, tmpdir, and outside directories outside /tmp plus invalid/symlinked files
+    const base = mkTempOutsidePosixTmp("local-images-roots-")
+    cleanupDirs.push(base)
+    const workspace = join(base, "workspace")
+    const tempRoot = join(base, "tmp-real")
+    const outside = join(base, "outside")
     mkdirSync(workspace)
     mkdirSync(tempRoot)
     mkdirSync(outside)
     const tempEnv =
-      process.platform === "win32" ? tempRoot : join(dir, "tmp-link")
+      process.platform === "win32" ? tempRoot : join(base, "tmp-link")
     if (process.platform !== "win32") symlinkSync(tempRoot, tempEnv)
     vi.stubEnv("TMPDIR", tempEnv)
     vi.stubEnv("TMP", tempEnv)
@@ -196,6 +234,66 @@ describe("inlineLocalImages", () => {
     // And plain links, out-of-root paths, symlinks, and non-matching bytes stay literal
     expect(rejectedOut).toBe(rejected)
   })
+
+  it.skipIf(process.platform === "win32")(
+    "inlines images under /tmp on POSIX when TMPDIR points elsewhere while rejecting out-of-root files",
+    () => {
+      // Given a workspace, custom TMPDIR, and outside directory all outside /tmp (matching macOS TMPDIR)
+      const base = mkTempOutsidePosixTmp("local-images-posix-")
+      cleanupDirs.push(base)
+      const workspace = join(base, "workspace")
+      const tempRoot = join(base, "custom-tmpdir")
+      const outside = join(base, "outside")
+      mkdirSync(workspace)
+      mkdirSync(tempRoot)
+      mkdirSync(outside)
+      vi.stubEnv("TMPDIR", tempRoot)
+      vi.stubEnv("TMP", tempRoot)
+      vi.stubEnv("TEMP", tempRoot)
+      expect(realpathSync(tmpdir())).not.toBe(realpathSync("/tmp"))
+
+      const posixTmpDir = mkdtempSync(join("/tmp", "local-images-posix-tmp-"))
+      cleanupDirs.push(posixTmpDir)
+      const posixTmpImage = join(posixTmpDir, "price-chart.png")
+      const tmpdirImage = join(tempRoot, "tmpdir-chart.png")
+      const outsideImage = join(outside, "secret.png")
+      const posixTmpEscape = join(posixTmpDir, "escape.png")
+      writeFileSync(posixTmpImage, PNG)
+      writeFileSync(tmpdirImage, PNG)
+      writeFileSync(join(workspace, "workspace-chart.png"), PNG)
+      writeFileSync(outsideImage, PNG)
+      symlinkSync(outsideImage, posixTmpEscape)
+
+      const valid = [
+        `![Price chart](${posixTmpImage})`,
+        `![Price chart URL](${pathToFileURL(posixTmpImage).href})`,
+        `![Tmpdir chart](${tmpdirImage})`,
+        "![Workspace chart](workspace-chart.png)",
+      ].join("\n")
+      const rejected = [
+        `![Outside](${outsideImage})`,
+        `![Outside URL](${pathToFileURL(outsideImage).href})`,
+        `![Symlink in /tmp](${posixTmpEscape})`,
+        `![Relative to /tmp](${relative(workspace, posixTmpImage)})`,
+      ].join("\n")
+
+      // When inlining valid and rejected image references
+      const validOut = inlineLocalImages(valid, workspace)
+      const rejectedOut = inlineLocalImages(rejected, workspace)
+
+      // Then images under /tmp, $TMPDIR, and cwd inline cleanly
+      expect(validOut).toBe(
+        [
+          `![Price chart](${PNG_DATA})`,
+          `![Price chart URL](${PNG_DATA})`,
+          `![Tmpdir chart](${PNG_DATA})`,
+          `![Workspace chart](${PNG_DATA})`,
+        ].join("\n"),
+      )
+      // And out-of-root files, symlinks inside /tmp, and relative escapes to /tmp stay literal
+      expect(rejectedOut).toBe(rejected)
+    },
+  )
 
   it("stops inlining once the per-turn image count or byte budget is reached", () => {
     // Given an 8-byte PNG and a 12-byte PNG inside cwd

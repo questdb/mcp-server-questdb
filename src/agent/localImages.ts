@@ -151,11 +151,14 @@ const isWithinRoot = (candidate: string, root: string): boolean => {
 
 const allowedRootsFor = (cwd: string, relativeToCwd: boolean): string[] => {
   const roots: string[] = []
-  const canonicalCwd = canonicalRoot(cwd)
-  if (canonicalCwd) roots.push(canonicalCwd)
+  const addRoot = (dir: string) => {
+    const canonical = canonicalRoot(dir)
+    if (canonical && !roots.includes(canonical)) roots.push(canonical)
+  }
+  addRoot(cwd)
   if (!relativeToCwd) {
-    const canonicalTmp = canonicalRoot(tmpdir())
-    if (canonicalTmp && !roots.includes(canonicalTmp)) roots.push(canonicalTmp)
+    addRoot(tmpdir())
+    if (process.platform !== "win32") addRoot("/tmp")
   }
   return roots
 }

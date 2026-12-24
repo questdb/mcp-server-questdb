@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 // The bridge on Windows: paths follow win32 rules, and every file the bridge
 // would open is recorded instead of opened.
@@ -83,8 +83,14 @@ vi.mock("node:fs", async () => {
   }
 })
 
+const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")
+
 describe("inlineLocalImages on Windows", () => {
   beforeEach(() => {
+    Object.defineProperty(process, "platform", {
+      value: "win32",
+      configurable: true,
+    })
     opened.length = 0
     openFds = 0
     reads = 0
@@ -93,6 +99,12 @@ describe("inlineLocalImages on Windows", () => {
     realpathOverride = null
     lstatBigintCalls = []
     fstatBigintCalls = []
+  })
+
+  afterEach(() => {
+    if (originalPlatform) {
+      Object.defineProperty(process, "platform", originalPlatform)
+    }
   })
 
   it("never opens a path on another machine, which would hand it the user's credentials", async () => {
@@ -113,17 +125,17 @@ describe("inlineLocalImages on Windows", () => {
     expect(text).toBe(references)
   })
 
-  it("reads rooted drive images inside cwd or tmpdir and refuses drive-relative or outside paths", async () => {
+  it("reads rooted drive images inside cwd or tmpdir and refuses drive-relative, POSIX /tmp, or outside paths", async () => {
     // Given
     const { inlineLocalImages } = await import("../agent/localImages.js")
 
     // When
     const text = inlineLocalImages(
-      "![a](C:\\work\\a.png) ![b](C:/work/b.png) ![t](C:\\Temp\\t.png) ![c](C:relative.png) ![out](D:\\outside\\secret.png)",
+      "![a](C:\\work\\a.png) ![b](C:/work/b.png) ![t](C:\\Temp\\t.png) ![c](C:relative.png) ![posix](/tmp/posix.png) ![out](D:\\outside\\secret.png)",
       "C:\\work",
     )
 
-    // Then paths inside cwd or tmpdir are inlined; drive-relative and outside paths are never opened
+    // Then paths inside cwd or tmpdir are inlined; drive-relative, /tmp, and outside paths are never opened
     expect(opened.filter((p) => p.endsWith(".png"))).toEqual([
       "C:\\work\\a.png",
       "C:\\work\\a.png",
@@ -134,7 +146,7 @@ describe("inlineLocalImages on Windows", () => {
     ])
     expect(openFds).toBe(0)
     expect(text).toBe(
-      `![a](${PNG_DATA}) ![b](${PNG_DATA}) ![t](${PNG_DATA}) ![c](C:relative.png) ![out](D:\\outside\\secret.png)`,
+      `![a](${PNG_DATA}) ![b](${PNG_DATA}) ![t](${PNG_DATA}) ![c](C:relative.png) ![posix](/tmp/posix.png) ![out](D:\\outside\\secret.png)`,
     )
   })
 

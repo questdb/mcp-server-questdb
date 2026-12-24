@@ -14,7 +14,7 @@ import { CHAT_TOOL_RETRY } from "../bundledTools.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { tokensMatch } from "../sessionStore.js"
 import { toolResultSummary } from "../toolLog.js"
-import { toolResultLogContent } from "../toolResults.js"
+import { scopedToolContent, toolResultLogContent } from "../toolResults.js"
 import type { Log, ToolResultPayload } from "../types.js"
 
 const MCP_PATH_PREFIX = "/mcp/"
@@ -57,10 +57,13 @@ export const AGENT_MODE_INSTRUCTIONS = [
   "    server (often named questdb), do not use it here: it needs its own",
   "    connection, and this console is already connected to you.",
   "  • To show the user an image, save it as a PNG, JPEG, GIF or WebP file",
-  "    under 5 MB and write it into your reply as a markdown image with its",
-  "    absolute path: ![Price chart](/tmp/price-chart.png). The console",
-  "    cannot open other local files: name their path instead of linking",
-  "    them. Images from the web are only linked, never loaded.",
+  "    under 5 MB inside your workspace (cwd) or the system temp directory",
+  "    ($TMPDIR), and write it into your reply as a markdown image, e.g.",
+  "    ![Price chart](price-chart.png) or a path inside $TMPDIR. Only",
+  "    images inside your workspace or the system temp directory can be",
+  "    displayed. The console cannot open other local files: name their",
+  "    path instead of linking them. Images from the web are only linked,",
+  "    never loaded.",
 ].join("\n")
 
 // What a tool call made while the console is away tells the agent. Agent
@@ -138,7 +141,11 @@ const createQuestdbMcpServer = (
     // with the reason, not ERROR.
     log(
       result.isError === true ? "WARN" : "INFO",
-      `agent ${toolResultSummary(name, result, Date.now() - startedAt)}`,
+      `agent ${toolResultSummary(
+        name,
+        { ...result, content: scopedToolContent(name, result.content) },
+        Date.now() - startedAt,
+      )}`,
     )
     const content = toolResultLogContent(name, result.content)
     if (content !== null) log("DEBUG", `  content: ${content}`)
