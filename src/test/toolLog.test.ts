@@ -46,4 +46,33 @@ describe("toolResultSummary", () => {
       `tool_result: run_query (5ms) failed: ${"x".repeat(500)}…`,
     )
   })
+
+  it("omits the failure payload when omitReason is true", () => {
+    // When
+    const line = toolResultSummary(
+      "run_query",
+      {
+        content: [{ type: "text", text: "SQL_ERROR: Invalid column: price" }],
+        isError: true,
+      },
+      18,
+      { omitReason: true },
+    )
+
+    // Then
+    expect(line).toBe("tool_result: run_query (18ms) failed")
+  })
+
+  it("still reports ok on success when omitReason is true", () => {
+    // When
+    const line = toolResultSummary(
+      "get_cell",
+      { content: [{ type: "text", text: "{}" }] },
+      7,
+      { omitReason: true },
+    )
+
+    // Then
+    expect(line).toBe("tool_result: get_cell (7ms) ok")
+  })
 })

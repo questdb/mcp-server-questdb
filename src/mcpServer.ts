@@ -1,5 +1,6 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js"
 import {
   CallToolRequestSchema,
   ListPromptsRequestSchema,
@@ -155,7 +156,11 @@ type DispatchContext = {
   pairing: PairingHandlers
   log?: Log
   debugEnabled?: boolean
+  omitErrorReason?: boolean
 }
+
+const isChatGptPlugin = (): boolean =>
+  process.env.QUESTDB_CHATGPT_PLUGIN === "1"
 
 export const dispatchToolCall = async (
   ctx: DispatchContext,
@@ -164,6 +169,7 @@ export const dispatchToolCall = async (
   signal?: AbortSignal,
 ): Promise<ToolResultPayload> => {
   const { session, pairing, log } = ctx
+  const omitReason = ctx.omitErrorReason ?? isChatGptPlugin()
   log?.("INFO", `tool_call: ${name}`)
   if (ctx.debugEnabled) {
     log?.("DEBUG", `  args: ${JSON.stringify(args)}`)
@@ -186,10 +192,11 @@ export const dispatchToolCall = async (
     }
     const isError = result.isError === true
     // A failed call is the client's to handle, like a query with a typo:
-    // WARN with the reason. ERROR is for the bridge's own failures.
+    // WARN with the reason (unless operational logs omit error payloads).
+    // ERROR is for the bridge's own failures.
     log?.(
       isError ? "WARN" : "INFO",
-      toolResultSummary(name, result, Date.now() - startedAt),
+      toolResultSummary(name, result, Date.now() - startedAt, { omitReason }),
     )
     if (ctx.debugEnabled) {
       const content = toolResultLogContent(name, result.content)
@@ -199,7 +206,7 @@ export const dispatchToolCall = async (
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err)
     log?.("ERROR", `tool_result: ${name} internal_error ${errMsg}`)
-    if (err instanceof Error && err.stack) {
+    if (ctx.debugEnabled && err instanceof Error && err.stack) {
       log?.("DEBUG", `  stack: ${err.stack}`)
     }
     return {
@@ -221,6 +228,7 @@ type StartMcpServerArgs = {
   log?: Log
   ensureListening: () => Promise<void>
   debugEnabled?: boolean
+  transport?: Transport
 }
 
 export const startMcpServer = async ({
@@ -228,6 +236,7 @@ export const startMcpServer = async ({
   log,
   ensureListening,
   debugEnabled,
+  transport,
 }: StartMcpServerArgs) => {
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -278,11 +287,12 @@ export const startMcpServer = async ({
       })
     },
   }
+  const chatGptPlugin = isChatGptPlugin()
   const { handleConnectWebConsole, handleWaitForPairing } =
     createPairingToolHandlers(
       pairingCtx,
       undefined,
-      process.env.QUESTDB_CHATGPT_PLUGIN === "1" ? "chatgpt" : undefined,
+      chatGptPlugin ? "chatgpt" : undefined,
     )
 
   server.setRequestHandler(ListResourcesRequestSchema, () => ({
@@ -310,7 +320,8 @@ export const startMcpServer = async ({
         session,
         pairing: { handleConnectWebConsole, handleWaitForPairing },
         log,
-        debugEnabled,
+        debugEnabled: Boolean(debugEnabled) && !chatGptPlugin,
+        omitErrorReason: chatGptPlugin,
       },
       req.params.name,
       req.params.arguments ?? {},
@@ -318,8 +329,7 @@ export const startMcpServer = async ({
     ),
   )
 
-  const transport = new StdioServerTransport()
-  await server.connect(transport)
+  await server.connect(transport ?? new StdioServerTransport())
 
   return {
     stop: async () => {
