@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, win32 } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   configChanges,
@@ -45,6 +45,7 @@ import {
   needsWindowsShell,
   spawnArgsOf,
   spawnCommandOf,
+  windowsTaskkillPath,
 } from "../agent/acpAgentProcess.js"
 import { agentLabelOf, mcpAuthorizationFor } from "../agent/connect.js"
 import {
@@ -902,6 +903,96 @@ describe("spawnCommandOf", () => {
       await expect(proc.connection()).rejects.toThrow(/Windows \.cmd\/\.bat/)
     }
     expect(handlers.onExit).not.toHaveBeenCalled()
+  })
+})
+
+describe("windowsTaskkillPath", () => {
+  it.each([
+    [
+      "SystemRoot on C:",
+      { SystemRoot: "C:\\Windows" },
+      "C:\\Windows\\System32\\taskkill.exe",
+    ],
+    [
+      "SystemRoot on D:",
+      { SystemRoot: "D:\\Windows" },
+      "D:\\Windows\\System32\\taskkill.exe",
+    ],
+    [
+      "lowercase SystemRoot",
+      { SystemRoot: "e:\\windows" },
+      "e:\\windows\\System32\\taskkill.exe",
+    ],
+    [
+      "uppercase SYSTEMROOT",
+      { SYSTEMROOT: "F:\\WINDOWS" },
+      "F:\\WINDOWS\\System32\\taskkill.exe",
+    ],
+    [
+      "SystemRoot before SYSTEMROOT",
+      { SystemRoot: "D:\\Windows", SYSTEMROOT: "E:\\Windows" },
+      "D:\\Windows\\System32\\taskkill.exe",
+    ],
+  ] as const)(
+    "resolves valid %s under System32\\taskkill.exe",
+    (_label, env, expected) => {
+      // When resolving taskkill.exe from a valid Windows SystemRoot
+      const resolved = windowsTaskkillPath(env)
+
+      // Then it returns an absolute path under <SystemRoot>\System32
+      expect(resolved).toBe(expected)
+      expect(win32.isAbsolute(resolved)).toBe(true)
+      expect(win32.isAbsolute(win32.dirname(resolved))).toBe(true)
+    },
+  )
+
+  it.each([
+    ["SystemRoot is missing", {}],
+    ["SystemRoot is empty", { SystemRoot: "" }],
+    ["SYSTEMROOT is empty", { SYSTEMROOT: "" }],
+    ["SystemRoot is whitespace", { SystemRoot: "   " }],
+    ["SystemRoot is a bare relative name", { SystemRoot: "Windows" }],
+    ["SystemRoot is a dot-relative path", { SystemRoot: ".\\Windows" }],
+    ["SystemRoot is a parent-relative path", { SystemRoot: "..\\Windows" }],
+    ["SystemRoot has a trailing backslash", { SystemRoot: "D:\\Windows\\" }],
+    [
+      "SystemRoot points to a subdirectory",
+      { SystemRoot: "D:\\Windows\\System32" },
+    ],
+    [
+      "SystemRoot contains traversal segments",
+      { SystemRoot: "C:\\Windows\\..\\Temp" },
+    ],
+    [
+      "SystemRoot points to a non-root directory",
+      { SystemRoot: "C:\\Temp\\Windows" },
+    ],
+    ["SystemRoot uses forward slashes", { SystemRoot: "D:/Windows" }],
+    ["SystemRoot is a UNC path", { SystemRoot: "\\\\server\\share\\Windows" }],
+    ["SystemRoot has a trailing newline", { SystemRoot: "D:\\Windows\n" }],
+    ["SystemRoot has a non-letter drive", { SystemRoot: "1:\\Windows" }],
+    ["SYSTEMROOT is malformed", { SYSTEMROOT: "relative\\Windows" }],
+  ] as const)(
+    "falls back to C:\\Windows\\System32\\taskkill.exe when %s",
+    (_label, env) => {
+      // When SystemRoot is missing, empty, relative, or malformed
+      const resolved = windowsTaskkillPath(env)
+
+      // Then it falls back to C:\Windows\System32\taskkill.exe and is always absolute
+      expect(resolved).toBe("C:\\Windows\\System32\\taskkill.exe")
+      expect(win32.isAbsolute(resolved)).toBe(true)
+      expect(win32.dirname(resolved)).toBe("C:\\Windows\\System32")
+    },
+  )
+
+  it("always returns an absolute System32 taskkill.exe path for default process.env", () => {
+    // When using the ambient environment
+    const resolved = windowsTaskkillPath()
+
+    // Then the path and its System32 cwd directory are absolute Windows paths
+    expect(win32.isAbsolute(resolved)).toBe(true)
+    expect(resolved).toMatch(/^[A-Za-z]:\\Windows\\System32\\taskkill\.exe$/i)
+    expect(win32.dirname(resolved)).toMatch(/^[A-Za-z]:\\Windows\\System32$/i)
   })
 })
 

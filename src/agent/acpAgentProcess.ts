@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process"
+import { win32 } from "node:path"
 import { Readable, Writable } from "node:stream"
 import * as acp from "@agentclientprotocol/sdk"
 import { BRIDGE_PACKAGE } from "../bridgePackage.js"
@@ -80,6 +81,21 @@ const withTimeout = async <T>(
 }
 
 const isWindows = process.platform === "win32"
+
+const WINDOWS_SYSTEM_ROOT_RE = /^[A-Za-z]:\\Windows$/i
+const DEFAULT_WINDOWS_SYSTEM_ROOT = "C:\\Windows"
+
+// Pin taskkill.exe under a validated %SystemRoot%\System32 path so Windows
+// teardown never resolves an unqualified executable from process.cwd() or PATH.
+export const windowsTaskkillPath = (
+  env: NodeJS.ProcessEnv = process.env,
+): string => {
+  const raw = env.SystemRoot ?? env.SYSTEMROOT ?? DEFAULT_WINDOWS_SYSTEM_ROOT
+  const root = WINDOWS_SYSTEM_ROOT_RE.test(raw)
+    ? raw
+    : DEFAULT_WINDOWS_SYSTEM_ROOT
+  return win32.join(root, "System32", "taskkill.exe")
+}
 
 // Windows .cmd/.bat shims cannot be spawned directly without a shell; with a
 // shell enabled, Node joins the command and args with spaces without quoting
@@ -279,7 +295,9 @@ const waitForWindowsExit = (
     }
   }
   try {
-    const killer = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+    const taskkill = windowsTaskkillPath()
+    const killer = spawn(taskkill, ["/pid", String(child.pid), "/T", "/F"], {
+      cwd: win32.dirname(taskkill),
       stdio: "ignore",
       windowsHide: true,
     })
