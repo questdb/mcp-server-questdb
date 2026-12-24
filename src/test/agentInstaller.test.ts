@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events"
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -11,13 +12,33 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
+  type Stats,
 } from "node:fs"
+import { chmod, lstat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { build as esbuild } from "esbuild"
 import { afterEach, describe, expect, it, vi } from "vitest"
+
+const { realFsPromises } = vi.hoisted(() => ({
+  realFsPromises: {} as {
+    -readonly [K in "chmod" | "lstat"]: (typeof import("node:fs/promises"))[K]
+  },
+}))
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>()
+  realFsPromises.chmod = actual.chmod
+  realFsPromises.lstat = actual.lstat
+  return {
+    ...actual,
+    chmod: vi.fn(actual.chmod),
+    lstat: vi.fn(actual.lstat),
+  }
+})
 
 type SpawnOverride = (
   command: string,
@@ -50,6 +71,7 @@ import {
   isAgentInstalled,
   NPM_MISSING,
   npmFailureReason,
+  packageBinPath,
   type AgentInstall,
 } from "../agent/agentInstaller.js"
 import {
@@ -62,6 +84,8 @@ const folders: string[] = []
 
 afterEach(() => {
   spawnOverride = null
+  vi.mocked(chmod).mockReset().mockImplementation(realFsPromises.chmod)
+  vi.mocked(lstat).mockReset().mockImplementation(realFsPromises.lstat)
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
   for (const folder of folders.splice(0)) {
@@ -957,4 +981,525 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     )
     expect(existsSync(stagingInfo.cwd)).toBe(false)
   })
+})
+
+const withStatsPatch = (stats: Stats, patch: Partial<Stats>): Stats =>
+  Object.assign(
+    Object.create(Object.getPrototypeOf(stats) as object) as Stats,
+    stats,
+    patch,
+  )
+
+const canonicalJson = (value: unknown): string =>
+  JSON.stringify(value, (_key, v: unknown) => {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const record = v as Record<string, unknown>
+      return Object.fromEntries(
+        Object.keys(record)
+          .sort()
+          .map((k) => [k, record[k]]),
+      )
+    }
+    return v
+  })
+
+const expectedInstallKey = (install: AgentInstall): string => {
+  const digest = createHash("sha256")
+    .update(
+      canonicalJson({
+        package: install.package,
+        version: install.version,
+        packageJson: install.packageJson,
+        packageLock: install.packageLock,
+      }),
+    )
+    .digest("hex")
+    .slice(0, 12)
+  return `${install.version}-${digest}`
+}
+
+const seedAdapterRoot = (
+  dir: string,
+  install: AgentInstall,
+  mode = 0o755,
+): void => {
+  const pkgDir = join(dir, "node_modules", install.package)
+  mkdirSync(join(pkgDir, "dist"), { recursive: true })
+  writeFileSync(
+    join(pkgDir, "package.json"),
+    JSON.stringify({ bin: { adapter: "dist/index.js" } }),
+  )
+  writeFileSync(join(pkgDir, "dist", "index.js"), "console.log('ok')\n")
+  writeFileSync(join(dir, ".installed"), expectedInstallKey(install))
+  chmodSync(dir, mode)
+}
+
+describe.skipIf(process.platform === "win32")(
+  "POSIX fail-closed directory hardening",
+  () => {
+    it("rejects a symlinked installsDir without modifying or pruning its target", async () => {
+      // Given bridgeHome()/agents is a symlink to another folder with an abandoned staging dir
+      const npm = fakeNpm(INSTALLS_CLAUDE)
+      const home = process.env.QUESTDB_MCP_SERVER_HOME!
+      const targetDir = tempFolder()
+      chmodSync(targetDir, 0o755)
+      const stoppedPid = spawnSync(process.execPath, ["-e", ""]).pid
+      const staged = join(targetDir, `claude-0.1.0.staging-${stoppedPid}-abc`)
+      mkdirSync(staged, { recursive: true })
+      symlinkSync(targetDir, join(home, "agents"))
+      vi.mocked(chmod).mockClear()
+
+      // When installing an adapter
+      const installing = ensureAgentInstalled(
+        "claude",
+        agentInstallOf("claude"),
+        vi.fn(),
+      )
+
+      // Then ensureAgentInstalled fails closed and leaves the symlink target untouched
+      await expect(installing).rejects.toThrow(/is not a private directory/)
+      expect(chmod).not.toHaveBeenCalled()
+      expect(statSync(targetDir).mode & 0o777).toBe(0o755)
+      expect(existsSync(staged)).toBe(true)
+      expect(npm.calls()).toEqual([])
+    })
+
+    it("rejects a sticky-bit installsDir without calling chmod or installing", async () => {
+      // Given a sticky-bit agents directory
+      const npm = fakeNpm(INSTALLS_CLAUDE)
+      const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+      mkdirSync(agentsDir, { recursive: true })
+      chmodSync(agentsDir, 0o1755)
+      vi.mocked(chmod).mockClear()
+
+      // When installing an adapter
+      const installing = ensureAgentInstalled(
+        "claude",
+        agentInstallOf("claude"),
+        vi.fn(),
+      )
+
+      // Then it fails closed without calling chmod or running npm
+      await expect(installing).rejects.toThrow(/is not a private directory/)
+      expect(chmod).not.toHaveBeenCalled()
+      expect(lstatSync(agentsDir).mode & 0o1777).toBe(0o1755)
+      expect(npm.calls()).toEqual([])
+    })
+
+    it("rejects a foreign-owned installsDir without calling chmod", async () => {
+      // Given an installsDir whose lstat reports a different owner UID
+      const npm = fakeNpm(INSTALLS_CLAUDE)
+      const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+      mkdirSync(agentsDir, { recursive: true })
+      chmodSync(agentsDir, 0o755)
+      const foreignUid = (process.getuid?.() ?? 0) + 1
+      vi.mocked(chmod).mockClear()
+      vi.mocked(lstat).mockImplementation(async (target, options) => {
+        const stats = await realFsPromises.lstat(target, options)
+        return target === agentsDir
+          ? withStatsPatch(stats as Stats, { uid: foreignUid })
+          : stats
+      })
+
+      // When installing an adapter
+      const installing = ensureAgentInstalled(
+        "claude",
+        agentInstallOf("claude"),
+        vi.fn(),
+      )
+
+      // Then it fails closed without calling chmod or running npm
+      await expect(installing).rejects.toThrow(/not owned by the current user/)
+      expect(chmod).not.toHaveBeenCalled()
+      expect(statSync(agentsDir).mode & 0o777).toBe(0o755)
+      expect(npm.calls()).toEqual([])
+    })
+
+    it("rejects an un-tightenable installsDir on no-op chmod, chmod error, and inode swap", async () => {
+      const npm = fakeNpm(INSTALLS_CLAUDE)
+      const install = agentInstallOf("claude")
+      const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+      mkdirSync(agentsDir, { recursive: true })
+      chmodSync(agentsDir, 0o755)
+
+      // Case 1: chmod succeeds as a no-op leaving mode 0o755
+      vi.mocked(chmod).mockImplementation(async (target, mode) => {
+        if (target === agentsDir) return undefined
+        return realFsPromises.chmod(target, mode)
+      })
+      await expect(
+        ensureAgentInstalled("claude", install, vi.fn()),
+      ).rejects.toThrow(/permissions could not be locked to 0700/)
+      expect(npm.calls()).toEqual([])
+
+      // Case 2: chmod throws EPERM (not swallowed)
+      vi.mocked(chmod).mockImplementation(async (target, mode) => {
+        if (target === agentsDir) {
+          const err = Object.assign(new Error("operation not permitted"), {
+            code: "EPERM",
+          })
+          throw err
+        }
+        return realFsPromises.chmod(target, mode)
+      })
+      await expect(
+        ensureAgentInstalled("claude", install, vi.fn()),
+      ).rejects.toThrow(/operation not permitted/)
+      expect(npm.calls()).toEqual([])
+
+      // Case 3: post-chmod lstat reports a different inode
+      vi.mocked(chmod).mockImplementation(realFsPromises.chmod)
+      chmodSync(agentsDir, 0o755)
+      let calls = 0
+      vi.mocked(lstat).mockImplementation(async (target, options) => {
+        const stats = await realFsPromises.lstat(target, options)
+        if (target === agentsDir) {
+          calls += 1
+          if (calls === 2) {
+            return withStatsPatch(stats as Stats, {
+              ino: (stats as Stats).ino + 1,
+            })
+          }
+        }
+        return stats
+      })
+      await expect(
+        ensureAgentInstalled("claude", install, vi.fn()),
+      ).rejects.toThrow(/permissions could not be locked to 0700/)
+      expect(npm.calls()).toEqual([])
+    })
+
+    it("rejects a symlinked install root before trusting .installed or marking in use", async () => {
+      // Given a valid installsDir containing a symlink at the expected install root
+      // pointing to a pre-seeded directory with .installed
+      const npm = fakeNpm(INSTALLS_CLAUDE)
+      const install = agentInstallOf("claude")
+      const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+      mkdirSync(agentsDir, { recursive: true, mode: 0o700 })
+      const targetRoot = tempFolder()
+      seedAdapterRoot(targetRoot, install, 0o755)
+      const rootLink = join(agentsDir, `claude-${expectedInstallKey(install)}`)
+      symlinkSync(targetRoot, rootLink)
+      vi.mocked(chmod).mockClear()
+
+      // When ensuring the adapter is installed
+      const installing = ensureAgentInstalled("claude", install, vi.fn())
+
+      // Then it fails closed before trusting .installed or writing .in-use-<pid>
+      await expect(installing).rejects.toThrow(/is not a private directory/)
+      expect(chmod).not.toHaveBeenCalled()
+      expect(statSync(targetRoot).mode & 0o777).toBe(0o755)
+      expect(existsSync(join(targetRoot, `.in-use-${process.pid}`))).toBe(false)
+      expect(npm.calls()).toEqual([])
+    })
+
+    it("rejects a sticky-bit install root before trusting .installed or marking in use", async () => {
+      // Given a pre-seeded install root with the sticky bit set
+      const npm = fakeNpm(INSTALLS_CLAUDE)
+      const install = agentInstallOf("claude")
+      const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+      mkdirSync(agentsDir, { recursive: true, mode: 0o700 })
+      const root = join(agentsDir, `claude-${expectedInstallKey(install)}`)
+      seedAdapterRoot(root, install, 0o1755)
+      vi.mocked(chmod).mockClear()
+
+      // When ensuring the adapter is installed
+      const installing = ensureAgentInstalled("claude", install, vi.fn())
+
+      // Then it fails closed without calling chmod or writing .in-use-<pid>
+      await expect(installing).rejects.toThrow(/is not a private directory/)
+      expect(chmod).not.toHaveBeenCalled()
+      expect(lstatSync(root).mode & 0o1777).toBe(0o1755)
+      expect(existsSync(join(root, `.in-use-${process.pid}`))).toBe(false)
+      expect(npm.calls()).toEqual([])
+    })
+
+    it("rejects a foreign-owned install root without calling chmod or marking in use", async () => {
+      // Given a pre-seeded install root whose lstat reports a foreign owner UID
+      const npm = fakeNpm(INSTALLS_CLAUDE)
+      const install = agentInstallOf("claude")
+      const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+      mkdirSync(agentsDir, { recursive: true, mode: 0o700 })
+      const root = join(agentsDir, `claude-${expectedInstallKey(install)}`)
+      seedAdapterRoot(root, install, 0o755)
+      const foreignUid = (process.getuid?.() ?? 0) + 1
+      vi.mocked(chmod).mockClear()
+      vi.mocked(lstat).mockImplementation(async (target, options) => {
+        const stats = await realFsPromises.lstat(target, options)
+        return target === root
+          ? withStatsPatch(stats as Stats, { uid: foreignUid })
+          : stats
+      })
+
+      // When ensuring the adapter is installed
+      const installing = ensureAgentInstalled("claude", install, vi.fn())
+
+      // Then it rejects before calling chmod or writing .in-use-<pid>
+      await expect(installing).rejects.toThrow(/not owned by the current user/)
+      expect(chmod).not.toHaveBeenCalled()
+      expect(statSync(root).mode & 0o777).toBe(0o755)
+      expect(existsSync(join(root, `.in-use-${process.pid}`))).toBe(false)
+      expect(npm.calls()).toEqual([])
+    })
+
+    it("rejects an un-tightenable install root on no-op chmod or chmod error", async () => {
+      // Given a loose pre-seeded install root where chmod fails to lock to 0o700
+      const npm = fakeNpm(INSTALLS_CLAUDE)
+      const install = agentInstallOf("claude")
+      const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+      mkdirSync(agentsDir, { recursive: true, mode: 0o700 })
+      const root = join(agentsDir, `claude-${expectedInstallKey(install)}`)
+      seedAdapterRoot(root, install, 0o755)
+
+      vi.mocked(chmod).mockImplementation(async (target, mode) => {
+        if (target === root) return undefined
+        return realFsPromises.chmod(target, mode)
+      })
+      await expect(
+        ensureAgentInstalled("claude", install, vi.fn()),
+      ).rejects.toThrow(/permissions could not be locked to 0700/)
+      expect(existsSync(join(root, `.in-use-${process.pid}`))).toBe(false)
+
+      vi.mocked(chmod).mockImplementation(async (target, mode) => {
+        if (target === root) {
+          throw Object.assign(new Error("chmod blocked"), { code: "EPERM" })
+        }
+        return realFsPromises.chmod(target, mode)
+      })
+      await expect(
+        ensureAgentInstalled("claude", install, vi.fn()),
+      ).rejects.toThrow(/chmod blocked/)
+      expect(existsSync(join(root, `.in-use-${process.pid}`))).toBe(false)
+      expect(npm.calls()).toEqual([])
+    })
+
+    it("refuses symlink .in-use markers without truncating their target and creates regular markers with 0o600", async () => {
+      // Given a valid pre-seeded adapter root containing a symlink .in-use-<pid>
+      fakeNpm(INSTALLS_CLAUDE)
+      const install = agentInstallOf("claude")
+      const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+      mkdirSync(agentsDir, { recursive: true, mode: 0o700 })
+      const root = join(agentsDir, `claude-${expectedInstallKey(install)}`)
+      seedAdapterRoot(root, install, 0o700)
+      const targetFile = join(tempFolder(), "keep.txt")
+      writeFileSync(targetFile, "untouched")
+      const marker = join(root, `.in-use-${process.pid}`)
+      symlinkSync(targetFile, marker)
+      const log = vi.fn()
+
+      // When ensuring the adapter is installed
+      await ensureAgentInstalled("claude", install, log)
+
+      // Then O_NOFOLLOW refuses the symlink without modifying targetFile
+      expect(readFileSync(targetFile, "utf8")).toBe("untouched")
+      expect(lstatSync(marker).isSymbolicLink()).toBe(true)
+      expect(log).toHaveBeenCalledWith(
+        "WARN",
+        expect.stringContaining(`could not mark ${root} as in use`),
+      )
+
+      // And when the symlink is removed, markInUse creates a regular 0o600 file
+      rmSync(marker)
+      log.mockClear()
+      await ensureAgentInstalled("claude", install, log)
+      expect(lstatSync(marker).isSymbolicLink()).toBe(false)
+      expect(lstatSync(marker).isFile()).toBe(true)
+      expect(lstatSync(marker).mode & 0o777).toBe(0o600)
+      expect(log).not.toHaveBeenCalled()
+    })
+  },
+)
+
+describe("packageBinPath", () => {
+  const createPackageFixture = (
+    packageName: string,
+    manifest: unknown,
+  ): { root: string; packageDir: string } => {
+    const root = tempFolder()
+    const packageDir = join(root, "node_modules", packageName)
+    mkdirSync(join(packageDir, "dist"), { recursive: true })
+    writeFileSync(join(packageDir, "package.json"), JSON.stringify(manifest))
+    return { root, packageDir }
+  }
+
+  it("accepts a valid in-package regular file for string and object manifest.bin", async () => {
+    // Given packages with string, relative ./, and object bin declarations pointing to regular files
+    for (const [pkg, manifest] of [
+      ["demo-str", { bin: "dist/index.js" }],
+      ["demo-dot", { bin: "./dist/index.js" }],
+      ["@scope/demo-obj", { bin: { "demo-cli": "dist/index.js" } }],
+    ] as const) {
+      const { root, packageDir } = createPackageFixture(pkg, manifest)
+      const entry = join(packageDir, "dist", "index.js")
+      writeFileSync(entry, "console.log('ok')\n")
+
+      // When resolving packageBinPath
+      const resolved = await packageBinPath(root, pkg)
+
+      // Then it returns the canonical realpath inside packageDir
+      expect(resolved).toBe(realpathSync(entry))
+    }
+  })
+
+  it("throws when manifest.bin is absent or an empty object", async () => {
+    for (const manifest of [{}, { bin: {} }]) {
+      const { root } = createPackageFixture("demo-nobin", manifest)
+      await expect(packageBinPath(root, "demo-nobin")).rejects.toThrow(
+        "demo-nobin declares no executable",
+      )
+    }
+  })
+
+  it.each([
+    ["null manifest", null],
+    ["array manifest", []],
+    ["numeric bin", { bin: 123 }],
+    ["boolean bin", { bin: true }],
+    ["null bin", { bin: null }],
+    ["array bin", { bin: ["dist/index.js"] }],
+    ["empty string bin", { bin: "" }],
+    ["whitespace string bin", { bin: "   " }],
+    ["object bin with number", { bin: { cli: 123 } }],
+    ["object bin with boolean", { bin: { cli: true } }],
+    ["object bin with null", { bin: { cli: null } }],
+    [
+      "object bin with nested object",
+      { bin: { cli: { nested: "dist/index.js" } } },
+    ],
+    ["object bin with empty string", { bin: { cli: "" } }],
+    ["object bin with whitespace", { bin: { cli: "   " } }],
+  ])("returns null for %s without throwing", async (_label, manifest) => {
+    const { root } = createPackageFixture("demo-bad-bin", manifest)
+    await expect(packageBinPath(root, "demo-bad-bin")).resolves.toBeNull()
+  })
+
+  it("returns null on parent traversal, sibling-prefix escape, package root, and absolute paths", async () => {
+    // Given benign files placed outside packageDir in parent, root, sibling-prefix, and external folders
+    const externalFile = join(tempFolder(), "external.js")
+    writeFileSync(externalFile, "console.log('external')\n")
+
+    for (const bin of [
+      "../outside.js",
+      "../../outside.js",
+      "dist/../../outside.js",
+      "../demo-pkg-sibling/index.js",
+      ".",
+      "./",
+      externalFile,
+    ]) {
+      const { root } = createPackageFixture("demo-pkg", { bin: { cli: bin } })
+      writeFileSync(join(root, "node_modules", "outside.js"), "")
+      writeFileSync(join(root, "outside.js"), "")
+      mkdirSync(join(root, "node_modules", "demo-pkg-sibling"), {
+        recursive: true,
+      })
+      writeFileSync(
+        join(root, "node_modules", "demo-pkg-sibling", "index.js"),
+        "",
+      )
+
+      await expect(packageBinPath(root, "demo-pkg")).resolves.toBeNull()
+    }
+  })
+
+  it("returns null when manifest.bin resolves to a directory", async () => {
+    const { root } = createPackageFixture("demo-dir", {
+      bin: { cli: "dist" },
+    })
+    await expect(packageBinPath(root, "demo-dir")).resolves.toBeNull()
+  })
+
+  it.skipIf(process.platform === "win32")(
+    "returns null for symlink bin files, escaping symlinked subdirectories, and symlinked packageDir",
+    async () => {
+      const outsideDir = tempFolder()
+      const outsideFile = join(outsideDir, "index.js")
+      writeFileSync(outsideFile, "console.log('outside')\n")
+
+      // Case 1: symlink bin file pointing outside packageDir
+      const outsideLink = createPackageFixture("demo-symlink-out", {
+        bin: { cli: "dist/index.js" },
+      })
+      symlinkSync(outsideFile, join(outsideLink.packageDir, "dist", "index.js"))
+      await expect(
+        packageBinPath(outsideLink.root, "demo-symlink-out"),
+      ).resolves.toBeNull()
+
+      // Case 2: symlink bin file pointing to another regular file inside packageDir
+      const insideLink = createPackageFixture("demo-symlink-in", {
+        bin: { cli: "dist/link.js" },
+      })
+      const realInside = join(insideLink.packageDir, "dist", "real.js")
+      writeFileSync(realInside, "console.log('inside')\n")
+      symlinkSync(realInside, join(insideLink.packageDir, "dist", "link.js"))
+      await expect(
+        packageBinPath(insideLink.root, "demo-symlink-in"),
+      ).resolves.toBeNull()
+
+      // Case 3: regular file reached through a symlinked subdirectory pointing outside packageDir
+      const dirEscape = createPackageFixture("demo-dir-escape", {
+        bin: { cli: "linked/index.js" },
+      })
+      symlinkSync(outsideDir, join(dirEscape.packageDir, "linked"))
+      await expect(
+        packageBinPath(dirEscape.root, "demo-dir-escape"),
+      ).resolves.toBeNull()
+
+      // Case 4: symlinked packageDir pointing outside root
+      const pkgEscapeRoot = tempFolder()
+      const externalPkg = tempFolder()
+      mkdirSync(join(externalPkg, "dist"), { recursive: true })
+      writeFileSync(
+        join(externalPkg, "package.json"),
+        JSON.stringify({ bin: { cli: "dist/index.js" } }),
+      )
+      writeFileSync(join(externalPkg, "dist", "index.js"), "")
+      mkdirSync(join(pkgEscapeRoot, "node_modules"), { recursive: true })
+      symlinkSync(externalPkg, join(pkgEscapeRoot, "node_modules", "demo-ext"))
+      await expect(
+        packageBinPath(pkgEscapeRoot, "demo-ext"),
+      ).resolves.toBeNull()
+
+      // Case 5: broken symlink bin file
+      const brokenLink = createPackageFixture("demo-broken-link", {
+        bin: { cli: "dist/index.js" },
+      })
+      symlinkSync(
+        join(outsideDir, "missing.js"),
+        join(brokenLink.packageDir, "dist", "index.js"),
+      )
+      await expect(
+        packageBinPath(brokenLink.root, "demo-broken-link"),
+      ).resolves.toBeNull()
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "reinstalls cleanly when an existing install has a corrupted non-string manifest.bin",
+    async () => {
+      // Given an installed Claude adapter whose package.json bin entry was corrupted to a number
+      const npm = fakeNpm(INSTALLS_CLAUDE)
+      const initial = await resolveClaude()
+      const pkgJsonPath = join(
+        dirname(dirname(initial.args[0])),
+        "package.json",
+      )
+      writeFileSync(
+        pkgJsonPath,
+        JSON.stringify({ bin: { "claude-agent-acp": 42 } }),
+      )
+      const notify = vi.fn()
+
+      // When resolving Claude again
+      const repaired = await resolveClaude(notify)
+
+      // Then adapterEntry triggers a clean reinstall instead of throwing TypeError
+      expect(notify).toHaveBeenCalledWith(
+        "Reinstalling the Claude Code ACP adapter because its executable is missing.",
+      )
+      expect(npm.calls()).toHaveLength(2)
+      expect(repaired.args[0]).toBe(initial.args[0])
+      expect(existsSync(repaired.args[0])).toBe(true)
+    },
+  )
 })

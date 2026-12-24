@@ -1,20 +1,22 @@
 import { execFile, spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { promisify } from "node:util"
-import { existsSync, rmSync } from "node:fs"
+import { constants, existsSync, rmSync, type Stats } from "node:fs"
 import {
   chmod,
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   writeFile,
 } from "node:fs/promises"
 import { createRequire } from "node:module"
-import { join } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import lockfile from "proper-lockfile"
 import type { Log } from "../types.js"
 import { agentInstallsDir } from "./bridgeHome.js"
@@ -36,17 +38,57 @@ type AgentInstalls = Record<string, AgentInstall>
 
 const INSTALLED_MARKER = ".installed"
 const INSTALL_DIR_MODE = 0o700
+const IN_USE_FILE_MODE = 0o600
+const IN_USE_OPEN_FLAGS =
+  constants.O_WRONLY |
+  constants.O_CREAT |
+  constants.O_TRUNC |
+  (constants.O_NOFOLLOW ?? 0) |
+  (constants.O_NONBLOCK ?? 0)
 
-const tightenDirMode = async (path: string): Promise<void> => {
-  if (process.platform === "win32") return
+const verifyPrivateDir = async (
+  dir: string,
+  { allowMissing = false }: { allowMissing?: boolean } = {},
+): Promise<boolean> => {
+  let stats: Stats
   try {
-    const stats = await lstat(path)
-    if (!stats.isDirectory() || (stats.mode & 0o1000) !== 0) return
-    const next = stats.mode & INSTALL_DIR_MODE
-    if ((stats.mode & 0o777) !== next) await chmod(path, next)
-  } catch {
-    // Ignore permission tightening failures on unsupported filesystems.
+    stats = await lstat(dir)
+  } catch (err) {
+    if (allowMissing && (err as NodeJS.ErrnoException).code === "ENOENT") {
+      return false
+    }
+    throw err
   }
+  if (
+    stats.isSymbolicLink() ||
+    !stats.isDirectory() ||
+    (stats.mode & 0o1000) !== 0
+  ) {
+    throw new Error(`agent directory ${dir} is not a private directory`)
+  }
+  if (process.platform === "win32") return true
+  const uid = process.getuid?.()
+  if (uid !== undefined && stats.uid !== uid) {
+    throw new Error(`agent directory ${dir} is not owned by the current user`)
+  }
+  if ((stats.mode & 0o777) !== INSTALL_DIR_MODE) {
+    await chmod(dir, INSTALL_DIR_MODE)
+    const post = await lstat(dir)
+    if (
+      post.isSymbolicLink() ||
+      !post.isDirectory() ||
+      (post.mode & 0o1000) !== 0 ||
+      (uid !== undefined && post.uid !== uid) ||
+      post.dev !== stats.dev ||
+      post.ino !== stats.ino ||
+      (post.mode & 0o777) !== INSTALL_DIR_MODE
+    ) {
+      throw new Error(
+        `agent directory ${dir} permissions could not be locked to 0700`,
+      )
+    }
+  }
+  return true
 }
 
 // Same split as bundledTools: a relative require from beside a downloaded
@@ -231,7 +273,7 @@ const installCodexAdapter = async (
   const destRel = join("node_modules", install.package)
   const dest = join(dir, destRel)
   await mkdir(dest, { recursive: true, mode: INSTALL_DIR_MODE })
-  await tightenDirMode(dest)
+  await verifyPrivateDir(dest)
   try {
     // Run from `dir` with relative paths so GNU tar on Windows does not
     // misinterpret a drive-letter colon as a remote host (and bsdtar rejects
@@ -275,28 +317,92 @@ const installCodexAdapter = async (
   await rm(archive)
 }
 
+const isStrictlyWithin = (dir: string, candidate: string): boolean => {
+  const rel = relative(dir, candidate)
+  return (
+    rel !== "" &&
+    rel !== ".." &&
+    !rel.startsWith(`..${sep}`) &&
+    !isAbsolute(rel)
+  )
+}
+
 // The entry script an installed package declares as its executable; null
-// when the install is missing it.
+// when the install is missing it or its manifest/target is invalid.
 export const packageBinPath = async (
   root: string,
   packageName: string,
 ): Promise<string | null> => {
-  const packageDir = join(root, "node_modules", packageName)
-  let manifest: { bin?: string | Record<string, string> }
+  const resolvedPackageDir = resolve(root, "node_modules", packageName)
+  let manifest: unknown
   try {
     manifest = JSON.parse(
-      await readFile(join(packageDir, "package.json"), "utf8"),
-    ) as typeof manifest
+      await readFile(join(resolvedPackageDir, "package.json"), "utf8"),
+    ) as unknown
   } catch {
     return null
   }
-  const bin =
-    typeof manifest.bin === "string"
-      ? manifest.bin
-      : Object.values(manifest.bin ?? {})[0]
-  if (!bin) throw new Error(`${packageName} declares no executable`)
-  const entry = join(packageDir, bin)
-  return existsSync(entry) ? entry : null
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return null
+  }
+  const rawBin = (manifest as Record<string, unknown>).bin
+  if (rawBin === undefined) {
+    throw new Error(`${packageName} declares no executable`)
+  }
+  let bin: unknown
+  if (typeof rawBin === "string") {
+    bin = rawBin
+  } else if (
+    rawBin !== null &&
+    typeof rawBin === "object" &&
+    !Array.isArray(rawBin)
+  ) {
+    const values = Object.values(rawBin as Record<string, unknown>)
+    if (values.length === 0) {
+      throw new Error(`${packageName} declares no executable`)
+    }
+    bin = values[0]
+  } else {
+    return null
+  }
+  if (
+    typeof bin !== "string" ||
+    bin.trim() === "" ||
+    bin.includes("\0") ||
+    isAbsolute(bin)
+  ) {
+    return null
+  }
+  const entry = resolve(resolvedPackageDir, bin)
+  if (!isStrictlyWithin(resolvedPackageDir, entry)) return null
+  try {
+    const entryStats = await lstat(entry)
+    if (entryStats.isSymbolicLink() || !entryStats.isFile()) return null
+    const [realRoot, realPackageDir, realEntry] = await Promise.all([
+      realpath(root),
+      realpath(resolvedPackageDir),
+      realpath(entry),
+    ])
+    if (
+      !isStrictlyWithin(realRoot, realPackageDir) ||
+      !isStrictlyWithin(realPackageDir, realEntry)
+    ) {
+      return null
+    }
+    return realEntry
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (
+      code === "ENOENT" ||
+      code === "ENOTDIR" ||
+      code === "ELOOP" ||
+      code === "ENAMETOOLONG" ||
+      code === "EINVAL"
+    ) {
+      return null
+    }
+    throw err
+  }
 }
 
 const hasInstalledMarker = (root: string): boolean =>
@@ -352,7 +458,24 @@ const removeInUseMarkers = () => {
 const markInUse = async (root: string, log: Log): Promise<void> => {
   const marker = join(root, `.in-use-${process.pid}`)
   try {
-    await writeFile(marker, "")
+    if (typeof constants.O_NOFOLLOW !== "number") {
+      try {
+        if ((await lstat(marker)).isSymbolicLink()) {
+          throw new Error(`in-use marker ${marker} must not be a symbolic link`)
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err
+      }
+    }
+    const handle = await open(marker, IN_USE_OPEN_FLAGS, IN_USE_FILE_MODE)
+    try {
+      const stats = await handle.stat()
+      if (!stats.isFile()) {
+        throw new Error(`in-use marker ${marker} is not a regular file`)
+      }
+    } finally {
+      await handle.close()
+    }
   } catch (err) {
     log("WARN", `could not mark ${root} as in use: ${String(err)}`)
     return
@@ -427,7 +550,7 @@ export const ensureAgentInstalled = async (
   const key = installKey(install)
   const root = join(installsDir, `${id}-${key}`)
   await mkdir(installsDir, { recursive: true, mode: INSTALL_DIR_MODE })
-  await tightenDirMode(installsDir)
+  await verifyPrivateDir(installsDir)
   await removeAbandonedStaging(log)
   const release = await lockfile.lock(root, {
     realpath: false,
@@ -440,8 +563,9 @@ export const ensureAgentInstalled = async (
     },
   })
   try {
-    if (replace || !hasInstalledMarker(root)) {
-      if (await isInUse(root, process.pid)) {
+    const rootExists = await verifyPrivateDir(root, { allowMissing: true })
+    if (replace || !rootExists || !hasInstalledMarker(root)) {
+      if (rootExists && (await isInUse(root, process.pid))) {
         log(
           "WARN",
           `skipping reinstall of ${id}-${key}: in use by another running process`,
@@ -451,7 +575,7 @@ export const ensureAgentInstalled = async (
           join(installsDir, `${id}-${key}.staging-${process.pid}-`),
         )
         try {
-          await tightenDirMode(staging)
+          await verifyPrivateDir(staging)
           await writeFile(
             join(staging, "package.json"),
             JSON.stringify(install.packageJson),
@@ -463,22 +587,27 @@ export const ensureAgentInstalled = async (
           if (id === "codex") await installCodexAdapter(staging, install, log)
           else await runNpmCi(staging, log)
           await writeFile(join(staging, INSTALLED_MARKER), key)
+          const currentRootExists = await verifyPrivateDir(root, {
+            allowMissing: true,
+          })
           if (
-            (replace || !hasInstalledMarker(root)) &&
-            !(await isInUse(root, process.pid))
+            (replace || !currentRootExists || !hasInstalledMarker(root)) &&
+            !(currentRootExists && (await isInUse(root, process.pid)))
           ) {
             // A root without the marker is an interrupted install; replace it.
             await rm(root, { recursive: true, force: true })
-            await rename(staging, root).catch((err: unknown) => {
-              if (!isAlreadyThere(err) || !hasInstalledMarker(root)) throw err
+            await rename(staging, root).catch(async (err: unknown) => {
+              if (!isAlreadyThere(err)) throw err
+              await verifyPrivateDir(root)
+              if (!hasInstalledMarker(root)) throw err
             })
           }
         } finally {
           await rm(staging, { recursive: true, force: true })
         }
       }
+      await verifyPrivateDir(root)
     }
-    await tightenDirMode(root)
     await markInUse(root, log)
   } finally {
     await release()
