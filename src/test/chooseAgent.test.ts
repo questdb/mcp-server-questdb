@@ -83,6 +83,17 @@ describe("choosing the agent connect runs", () => {
     // Then
     expect(before).toBeNull()
     expect(after).toBe("codex")
+
+    for (const invalid of [
+      "not-an-agent\n",
+      "",
+      "   \n",
+      "codex\nextra\n",
+      "toString\n",
+    ]) {
+      writeFileSync(path, invalid, "utf8")
+      expect(await readLastAgent(path)).toBeNull()
+    }
   })
 
   it("asks with the installed agents first, and Enter takes the preselected one", async () => {
