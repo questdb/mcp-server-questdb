@@ -144,18 +144,25 @@ const consoleUrlOf = (
 const resolveAgentChoice = (
   agent: string | undefined,
   agentCommand: string | undefined,
-  agentName: string,
+  agentName: string | undefined,
   workspace: string,
 ): AgentChoice | null | string => {
   if (agent !== undefined && agentCommand !== undefined) {
     return "use either --agent or --agent-command, not both"
   }
   if (agentCommand !== undefined) {
-    const launch = customAgentLaunch(agentCommand, agentName, workspace)
+    const launch = customAgentLaunch(
+      agentCommand,
+      agentName ?? DEFAULT_AGENT_NAME,
+      workspace,
+    )
     if (!launch.command.trim()) {
       return "--agent-command must not be empty"
     }
     return { kind: "custom", launch }
+  }
+  if (agentName !== undefined) {
+    return "--agent-name can only be used with --agent-command"
   }
   if (agent === undefined) return null
   const id = agent === AGENT_PRESETS.antigravity.cli ? "antigravity" : agent
@@ -218,7 +225,7 @@ export const parseConnectOptions = (
   if (values["agent-name"] !== undefined && !values["agent-name"].trim()) {
     return { kind: "error", error: "--agent-name must not be empty" }
   }
-  const agentName = values["agent-name"]?.trim() ?? DEFAULT_AGENT_NAME
+  const agentName = values["agent-name"]?.trim()
 
   const agent = resolveAgentChoice(
     values.agent,

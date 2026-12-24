@@ -181,6 +181,11 @@ it.each([
   ["--workspace", "", "--workspace must not be empty"],
   ["--port", "", "--port must be an integer"],
   ["--agent-name", "", "--agent-name must not be empty"],
+  [
+    "--agent-name",
+    "My agent",
+    "--agent-name can only be used with --agent-command",
+  ],
 ])(
   "connect %s %j exits 2 without logging",
   async (flag, value, expectedError) => {

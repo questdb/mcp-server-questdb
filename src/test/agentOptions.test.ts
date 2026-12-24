@@ -528,6 +528,67 @@ describe("parseConnectOptions", () => {
     if (parsed.kind === "error") expect(parsed.error).toMatch(pattern)
   })
 
+  it("rejects --agent-name without --agent-command while keeping empty-value validation first", () => {
+    // When
+    const withPreset = parseConnectOptions(
+      ["--agent", "claude", "--agent-name", "My agent"],
+      {},
+      "/",
+    )
+    const withUnknownPreset = parseConnectOptions(
+      ["--agent", "invalid", "--agent-name", "My agent"],
+      {},
+      "/",
+    )
+    const alone = parseConnectOptions(["--agent-name", "My agent"], {}, "/")
+    const emptyAlone = parseConnectOptions(["--agent-name", ""], {}, "/")
+    const emptyWithPreset = parseConnectOptions(
+      ["--agent", "claude", "--agent-name", ""],
+      {},
+      "/",
+    )
+    const customDefault = connectOptionsOf([
+      "--agent-command",
+      "node agent.mjs",
+    ])
+    const customNamed = connectOptionsOf([
+      "--agent-command",
+      "node agent.mjs",
+      "--agent-name",
+      "My agent",
+    ])
+
+    // Then
+    expect(withPreset).toEqual({
+      kind: "error",
+      error: "--agent-name can only be used with --agent-command",
+    })
+    expect(withUnknownPreset).toEqual({
+      kind: "error",
+      error: "--agent-name can only be used with --agent-command",
+    })
+    expect(alone).toEqual({
+      kind: "error",
+      error: "--agent-name can only be used with --agent-command",
+    })
+    expect(emptyAlone).toEqual({
+      kind: "error",
+      error: "--agent-name must not be empty",
+    })
+    expect(emptyWithPreset).toEqual({
+      kind: "error",
+      error: "--agent-name must not be empty",
+    })
+    expect(customDefault.agent).toMatchObject({
+      kind: "custom",
+      launch: { label: "Custom agent" },
+    })
+    expect(customNamed.agent).toMatchObject({
+      kind: "custom",
+      launch: { label: "My agent" },
+    })
+  })
+
   it("rejects empty --port even when MCP_BRIDGE_PORT is set, while empty MCP_BRIDGE_PORT still auto-allocates", () => {
     // When
     const emptyFlag = parseConnectOptions(
