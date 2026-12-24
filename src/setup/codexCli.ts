@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process"
-import { delimiter, resolve } from "node:path"
 import {
   needsWindowsShell,
   spawnArgsOf,
@@ -17,8 +16,6 @@ export { winQuote }
 // no network). Both commands validate the config before writing and exit
 // nonzero on a broken file, so every failure surfaces as a clean error instead
 // of a corrupt write.
-
-const WINDOWS = process.platform === "win32"
 
 export type ExecResult = { code: number; stdout: string; stderr: string }
 // Injectable for tests; production always spawns the real `codex` binary with
@@ -48,23 +45,17 @@ export const isWindowsCommandNotFound = (
   platform === "win32" &&
   (code === 9009 || stderr.toLowerCase().includes("is not recognized"))
 
-// Setup and upgrade run in the caller's directory, not an agent workspace.
-// Preserve POSIX PATH order for non-empty directories (including relative
-// ones), match POSIX execvp by searching nothing when PATH is "", and never
-// resolve an empty PATH segment to process.cwd().
+// Setup and upgrade run in the caller's directory, not an agent workspace, so
+// relative PATH folders count, except on Windows. Like execvp, an empty PATH
+// finds nothing, not even in the user install directories.
 export const findSetupCodex = (
   env: NodeJS.ProcessEnv = process.env,
   cwd = process.cwd(),
   home?: string,
-): string | undefined => {
-  if (WINDOWS || env.CODEX_PATH) return findAgentCli("codex", home, env)
-  if (env.PATH === "") return undefined
-  const path = env.PATH?.split(delimiter)
-    .filter(Boolean)
-    .map((dir) => resolve(cwd, dir))
-    .join(delimiter)
-  return findAgentCli("codex", home, { PATH: path })
-}
+): string | undefined =>
+  env.PATH === "" && !env.CODEX_PATH
+    ? undefined
+    : findAgentCli("codex", home, env, cwd)
 
 // Upgrade treats a missing installation as absent. A CLI we found or the
 // user explicitly selected but couldn't run must instead fail the upgrade.

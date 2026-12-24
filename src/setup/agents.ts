@@ -1,6 +1,6 @@
 import { homedir } from "node:os"
 import { join } from "node:path"
-import type { AgentPresetId } from "../agent/agentPresets.js"
+import { piAgentDir, type AgentPresetId } from "../agent/agentPresets.js"
 import { BRIDGE_PACKAGE } from "../bridgePackage.js"
 import {
   DISTRIBUTION_CHANNEL,
@@ -50,11 +50,6 @@ const claudeGlobalConfigPath = (): string =>
 
 const codexHome = (): string =>
   process.env.CODEX_HOME || join(homedir(), ".codex")
-
-// Pi reads user-level MCP servers from <agent dir>/mcp.json; PI_CODING_AGENT_DIR
-// moves the agent dir, as Pi itself honors it.
-const piAgentDir = (): string =>
-  process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent")
 
 export const buildAgents = (
   channel: DistributionChannel = DISTRIBUTION_CHANNEL,

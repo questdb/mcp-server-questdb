@@ -9,7 +9,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { select } from "@inquirer/prompts"
 import { render } from "@inquirer/testing"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   agentOptionsOf,
   agentQuestionOf,
@@ -37,10 +37,10 @@ afterEach(() => {
 describe("choosing the agent connect runs", () => {
   it("finds runnable CLIs on PATH or in a user bin directory, including fresh installs", () => {
     const home = homeWith(".gemini", ".local/bin", "tools")
-    const suffix = process.platform === "win32" ? ".cmd" : ""
+    const windows = process.platform === "win32"
     for (const file of [
-      join(home, "tools", "codex" + suffix),
-      join(home, ".local/bin", "claude" + suffix),
+      join(home, "tools", windows ? "codex.cmd" : "codex"),
+      join(home, ".local/bin", windows ? "claude.exe" : "claude"),
     ]) {
       writeFileSync(file, "", { mode: 0o755 })
     }
@@ -60,6 +60,41 @@ describe("choosing the agent connect runs", () => {
       expect(installedAgents(home, { PATH: join(home, "bin") }).size).toBe(0)
     },
   )
+
+  it("runs the claude.exe behind an npm shim on Windows, never the shim", async () => {
+    // Given npm's global folder, and a shim whose package is elsewhere
+    const home = homeWith(
+      "other",
+      "npm/node_modules/@anthropic-ai/claude-code/bin",
+    )
+    const exe = join(
+      home,
+      "npm/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+    )
+    const shim = join(home, "npm", "claude.cmd")
+    for (const file of [join(home, "other", "claude.cmd"), shim, exe])
+      writeFileSync(file, "", { mode: 0o755 })
+    const platform = vi.spyOn(process, "platform", "get")
+    try {
+      // When connect looks for Claude Code on Windows
+      platform.mockReturnValue("win32")
+      vi.resetModules()
+      const { findAgentCli } = await import("../agent/agentPresets.js")
+      const env = { PATH: join(home, "npm") }
+
+      // Then it finds a file the adapter can spawn, unless the user names one
+      expect(findAgentCli("claude", home, env)).toBe(exe)
+      expect(
+        findAgentCli("claude", home, { PATH: join(home, "other") }),
+      ).toBeUndefined()
+      expect(
+        findAgentCli("claude", home, { ...env, CLAUDE_CODE_EXECUTABLE: shim }),
+      ).toBe(shim)
+    } finally {
+      platform.mockRestore()
+      vi.resetModules()
+    }
+  })
 
   it("offers the installed agents first, and preselects the last choice", () => {
     // When

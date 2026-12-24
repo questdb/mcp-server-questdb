@@ -9,8 +9,9 @@ import {
   statSync,
 } from "node:fs"
 import { homedir } from "node:os"
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path"
+import { dirname, isAbsolute, join } from "node:path"
 import type { Log } from "../types.js"
+import { pathFolders, resolveUserPath } from "../userPaths.js"
 import {
   needsWindowsShell,
   spawnArgsOf,
@@ -133,7 +134,7 @@ export type AgentChoice =
   | { kind: "preset"; id: AgentPresetId }
   | { kind: "custom"; launch: AgentLaunch }
 
-const customExecutablePaths = (path: string) =>
+const executablePaths = (path: string) =>
   isWindows && !/\.(exe|cmd|bat)$/i.test(path)
     ? [path + ".exe", path + ".cmd", path + ".bat"]
     : [path]
@@ -168,7 +169,7 @@ export const customAgentLaunch = (
   const wholePath =
     /[\\/]/.test(line) &&
     /\s/.test(line) &&
-    customExecutablePaths(resolve(workspace, line)).some(executable)
+    executablePaths(resolveUserPath(line, workspace)).some(executable)
   const [command = "", ...args] = wholePath ? [line] : commandWords(line)
   // The console keeps model and effort per agent id, and the session store
   // keys on it, so each command gets its own. The hash keeps the command's
@@ -186,29 +187,43 @@ const cliOverride = ({ adapterEnv }: AgentPreset, env: NodeJS.ProcessEnv) => {
   return path ? { name: adapterEnv, path } : undefined
 }
 
+// Pi expands a leading ~ in PI_CODING_AGENT_DIR itself.
+export const piAgentDir = (env = process.env, home = homedir()): string =>
+  resolveUserPath(
+    env.PI_CODING_AGENT_DIR || join(home, ".pi", "agent"),
+    undefined,
+    home,
+  )
+
+// The Claude adapter spawns its CLI without a shell, which Windows refuses for
+// npm's claude.cmd. Only the claude.exe that the shim runs can be used.
+const CLAUDE_WINDOWS_CLIS = [
+  "claude.exe",
+  join("node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"),
+]
+
 // Both the picker and connect must resolve the same runnable file. A settings
 // folder outlives an uninstall and a freshly installed CLI may have none.
+// Relative PATH folders are skipped unless `cwd` says where they start.
 export const findAgentCli = (
   id: AgentPresetId,
   home = homedir(),
   env = process.env,
+  cwd?: string,
 ): string | undefined => {
   const preset = AGENT_PRESETS[id]
   const override = cliOverride(preset, env)
   if (override) return executable(override.path) ? override.path : undefined
-  const name = preset.cli
-  const names = isWindows
-    ? [name + ".exe", name + ".cmd", name + ".bat"]
-    : [name]
-  const dirs = (env.PATH ?? "").split(delimiter).filter(isAbsolute)
+  const names =
+    isWindows && id === "claude" ? CLAUDE_WINDOWS_CLIS : [preset.cli]
+  const dirs = pathFolders(env.PATH, cwd)
   dirs.push(join(home, ".local", "bin"))
   if (id === "opencode") dirs.push(join(home, ".opencode", "bin"))
-  if (id === "pi")
-    dirs.push(
-      join(env.PI_CODING_AGENT_DIR || join(home, ".pi", "agent"), "bin"),
-    )
+  if (id === "pi") dirs.push(join(piAgentDir(env, home), "bin"))
   if (isWindows && env.APPDATA) dirs.push(join(env.APPDATA, "npm"))
-  const paths = dirs.flatMap((dir) => names.map((file) => join(dir, file)))
+  const paths = dirs.flatMap((dir) =>
+    names.flatMap((name) => executablePaths(join(dir, name))),
+  )
   if (id === "cursor")
     paths.push(join(home, ".local", "bin", isWindows ? "agent.exe" : "agent"))
   return paths.find(executable)
@@ -310,12 +325,9 @@ export const resolveAgentLaunch = async (
   if (choice.kind === "custom") {
     const { command } = choice.launch
     const paths = /[\\/]/.test(command)
-      ? [resolve(context.workspace ?? process.cwd(), command)]
-      : (process.env.PATH ?? "")
-          .split(delimiter)
-          .filter(isAbsolute)
-          .map((dir) => join(dir, command))
-    const found = paths.flatMap(customExecutablePaths).find(executable)
+      ? [resolveUserPath(command, context.workspace)]
+      : pathFolders(process.env.PATH).map((dir) => join(dir, command))
+    const found = paths.flatMap(executablePaths).find(executable)
     if (!found)
       throw new AgentNotRunnable(
         `Could not find the custom agent command '${command}'. Check the executable path and run connect again.`,

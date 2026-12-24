@@ -1,5 +1,6 @@
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { resolveUserPath } from "../userPaths.js"
 
 // Everything the agent mode keeps on disk lives under one folder:
 //   agents/<id>-<version>/  pinned adapter installs
@@ -7,8 +8,10 @@ import { join } from "node:path"
 //   sessions.json           conversation → agent session map
 //   last-agent              the agent `connect` ran last, preselected next time
 export const bridgeHome = (): string =>
-  process.env.QUESTDB_MCP_SERVER_HOME ??
-  join(homedir(), ".questdb", "mcp-server")
+  resolveUserPath(
+    process.env.QUESTDB_MCP_SERVER_HOME ??
+      join(homedir(), ".questdb", "mcp-server"),
+  )
 
 export const agentInstallsDir = (): string => join(bridgeHome(), "agents")
 

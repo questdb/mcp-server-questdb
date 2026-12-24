@@ -1,5 +1,5 @@
 import { homedir } from "node:os"
-import { resolve, sep } from "node:path"
+import { sep } from "node:path"
 import { parseArgs } from "node:util"
 import { ENV_PORT_PIN, type PortPin } from "../bindWithRetry.js"
 import { parsePort } from "../cli.js"
@@ -9,6 +9,7 @@ import {
   parseConsoleUrl,
   redactUrlCredentials,
 } from "../consoleOrigin.js"
+import { resolveUserPath } from "../userPaths.js"
 import {
   AGENT_FLAGS,
   customAgentLaunch,
@@ -241,7 +242,7 @@ export const parseConnectOptions = (
   }
   const workspace =
     values.workspace !== undefined
-      ? resolve(cwd, values.workspace)
+      ? resolveUserPath(values.workspace, cwd)
       : defaultAgentWorkspace()
 
   if (values["agent-name"] !== undefined && !values["agent-name"].trim()) {

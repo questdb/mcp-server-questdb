@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import {
   codexNotFoundError,
   findSetupCodex,
@@ -376,6 +376,40 @@ describe.skipIf(process.platform === "win32")("findSetupCodex", () => {
         findSetupCodex({ PATH: `tools${delimiter}${otherBin}` }, cwd, home),
       ).toBe(relCli)
     } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    ["a quoted entry", (dir: string) => `C:\\Windows;"${dir}"`, true],
+    ["a relative entry", () => "tools;bin", false],
+    ["an empty PATH", () => "", false],
+  ] as const)("looks up %s on Windows", async (_label, pathOf, found) => {
+    // Given codex.cmd in a folder whose name holds the PATH separator
+    const root = mkdtempSync(join(tmpdir(), "qdb-codex-path-"))
+    const bin = join(root, "bin;1")
+    const platform = vi.spyOn(process, "platform", "get")
+    try {
+      for (const dir of [bin, join(root, "tools"), join(root, "npm")])
+        mkdirSync(dir)
+      const cli = touchExecutable(join(bin, "codex.cmd"))
+      touchExecutable(join(root, "tools", "codex.cmd"))
+
+      // When setup or upgrade looks for Codex on Windows
+      platform.mockReturnValue("win32")
+      vi.resetModules()
+      const windows = await import("../setup/codexCli.js")
+      const env = { PATH: pathOf(bin), APPDATA: root }
+      if (env.PATH === "") touchExecutable(join(root, "npm", "codex.cmd"))
+
+      // Then quotes are not part of the folder, and nothing under the current
+      // folder runs
+      expect(windows.findSetupCodex(env, root, root)).toBe(
+        found ? cli : undefined,
+      )
+    } finally {
+      platform.mockRestore()
+      vi.resetModules()
       rmSync(root, { recursive: true, force: true })
     }
   })

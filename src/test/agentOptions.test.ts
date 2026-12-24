@@ -10,8 +10,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs"
-import { tmpdir } from "node:os"
-import { join, win32 } from "node:path"
+import { homedir, tmpdir } from "node:os"
+import { join, resolve, win32 } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   configChanges,
@@ -451,11 +451,14 @@ describe("parseConnectOptions", () => {
       mkdirSync(bin)
       writeFileSync(command, "", { mode: 0o755 })
       vi.stubEnv("PATH", bin)
+      vi.stubEnv("HOME", workspace)
+      vi.stubEnv("USERPROFILE", workspace)
 
       // When the shell has removed the outer quotes around --agent-command
       for (const [value, args] of [
         [command, []],
         [join("Agent Tools", name), []],
+        [`~/Agent Tools/${name}`, []],
         [`"${command}" --profile 'Main agent'`, ["--profile", "Main agent"]],
         [`'${command}' --name="Other agent" ""`, ["--name=Other agent", ""]],
         [`${name} --flag`, ["--flag"]],
@@ -481,6 +484,19 @@ describe("parseConnectOptions", () => {
       vi.unstubAllEnvs()
       rmSync(workspace, { recursive: true, force: true })
     }
+  })
+
+  it.each([
+    ["~", homedir()],
+    ["~/proj", join(homedir(), "proj")],
+    ["~other/proj", resolve("/work", "~other/proj")],
+    ["a/~/proj", resolve("/work", "a/~/proj")],
+  ])("runs the agent of --workspace=%s in %s", (value, expected) => {
+    // When the shell leaves the ~ in an option written with `=`
+    const options = connectOptionsOf([`--workspace=${value}`], {}, "/work")
+
+    // Then only a leading ~ stands for the home folder
+    expect(options.workspace).toBe(expected)
   })
 
   it("asks for help with --help or -h, and rejects the options it does not know", () => {

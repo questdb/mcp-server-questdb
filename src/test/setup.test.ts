@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { access } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { parseCli } from "../cli.js"
 import { ALL_AGENT_IDS } from "../agent/agentPresets.js"
@@ -114,29 +114,35 @@ describe("agents — buildEntry", () => {
 })
 
 describe("agents — Pi", () => {
-  it("writes Pi's user-level mcp.json, in the dir PI_CODING_AGENT_DIR names", () => {
-    // Given Pi's agent dir moved by PI_CODING_AGENT_DIR
-    const saved = process.env.PI_CODING_AGENT_DIR
-    process.env.PI_CODING_AGENT_DIR = "/tmp/pi-home/agent"
-    try {
-      // When building the agents
-      const pi = buildAgents().pi
+  it.each([
+    [resolve("/tmp/pi-home/agent"), resolve("/tmp/pi-home/agent")],
+    ["~/pi-work", join(homedir(), "pi-work")],
+  ])(
+    "writes Pi's user-level mcp.json, in the dir PI_CODING_AGENT_DIR=%s names",
+    (value, dir) => {
+      // Given Pi's agent dir moved by PI_CODING_AGENT_DIR, where Pi expands ~
+      const saved = process.env.PI_CODING_AGENT_DIR
+      process.env.PI_CODING_AGENT_DIR = value
+      try {
+        // When building the agents
+        const pi = buildAgents().pi
 
-      // Then setup edits <dir>/mcp.json under mcpServers, like Claude's entry
-      expect(pi.displayName).toBe("Pi")
-      expect(pi.configPaths).toEqual([join("/tmp/pi-home/agent", "mcp.json")])
-      expect(pi.configKey).toBe("mcpServers")
-      expect(pi.detectPaths).toEqual(["/tmp/pi-home/agent"])
-      expect(pi.buildEntry({ MCP_BRIDGE_PORT: "9123" })).toEqual({
-        command: "npx",
-        args: ["-y", BRIDGE_PACKAGE_SPEC],
-        env: { MCP_BRIDGE_PORT: "9123" },
-      })
-    } finally {
-      if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR
-      else process.env.PI_CODING_AGENT_DIR = saved
-    }
-  })
+        // Then setup edits <dir>/mcp.json under mcpServers, like Claude's entry
+        expect(pi.displayName).toBe("Pi")
+        expect(pi.configPaths).toEqual([join(dir, "mcp.json")])
+        expect(pi.configKey).toBe("mcpServers")
+        expect(pi.detectPaths).toEqual([dir])
+        expect(pi.buildEntry({ MCP_BRIDGE_PORT: "9123" })).toEqual({
+          command: "npx",
+          args: ["-y", BRIDGE_PACKAGE_SPEC],
+          env: { MCP_BRIDGE_PORT: "9123" },
+        })
+      } finally {
+        if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR
+        else process.env.PI_CODING_AGENT_DIR = saved
+      }
+    },
+  )
 })
 
 describe("setup agent registry", () => {
