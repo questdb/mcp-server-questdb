@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   agentInstallOf,
   ensureAgentInstalled,
+  isAgentInstalled,
   NPM_MISSING,
   npmFailureReason,
   type AgentInstall,
@@ -52,6 +53,37 @@ const isolate = (bin: string): void => {
   vi.stubEnv("PATH", [bin, "/bin", "/usr/bin"].join(delimiter))
 }
 
+const readRecordedCalls = (callsFile: string): string[] =>
+  existsSync(callsFile)
+    ? readFileSync(callsFile, "utf8").trim().split("\n")
+    : []
+
+const expectNpmCiCall = (call: string): void => {
+  const args = call.split(" ")
+  expect(args[0]).toBe("ci")
+  expect(args).toEqual(
+    expect.arrayContaining([
+      "ci",
+      "--ignore-scripts",
+      "--omit=optional",
+      "--no-audit",
+      "--no-fund",
+    ]),
+  )
+}
+
+const expectCodexPackCall = (call: string, install: AgentInstall): void => {
+  const args = call.split(" ")
+  expect(args[0]).toBe("pack")
+  expect(args).toEqual(
+    expect.arrayContaining([
+      "pack",
+      "--ignore-scripts",
+      `${install.package}@${install.version}`,
+    ]),
+  )
+}
+
 // An `npm` that runs `script` in the folder it installs into, and records
 // each run in the returned file.
 const fakeNpm = (script: string): { calls: () => string[] } => {
@@ -65,10 +97,7 @@ const fakeNpm = (script: string): { calls: () => string[] } => {
   writeFileSync(join(bin, "claude"), "", { mode: 0o755 })
   isolate(bin)
   return {
-    calls: () =>
-      existsSync(callsFile)
-        ? readFileSync(callsFile, "utf8").trim().split("\n")
-        : [],
+    calls: () => readRecordedCalls(callsFile),
   }
 }
 
@@ -134,12 +163,20 @@ const writeCodexFakeNpm = (
   bin: string,
   archivePath: string,
   archiveName: string,
-): void => {
+): { calls: () => string[] } => {
+  const callsFile = join(bin, "calls")
   writeFileSync(
     join(bin, "npm"),
-    `#!/bin/sh\n"${process.execPath}" -e 'require("node:fs").copyFileSync(process.argv[1], process.argv[2])' "${archivePath}" "./${archiveName}"\n`,
+    [
+      "#!/bin/sh",
+      `echo "$*" >> "${callsFile}"`,
+      `"${process.execPath}" -e 'require("node:fs").copyFileSync(process.argv[1], process.argv[2])' "${archivePath}" "./${archiveName}"`,
+    ].join("\n") + "\n",
     { mode: 0o755 },
   )
+  return {
+    calls: () => readRecordedCalls(callsFile),
+  }
 }
 
 describe("npmFailureReason", () => {
@@ -287,6 +324,7 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
 
     // Then
     expect(npm.calls()).toHaveLength(1)
+    expectNpmCiCall(npm.calls()[0])
     expect(firstNotify).toHaveBeenCalledWith(
       `Installing the Claude Code ACP adapter (@agentclientprotocol/claude-agent-acp@${agentInstallOf("claude").version}).`,
     )
@@ -374,6 +412,7 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
       "Reinstalling the Claude Code ACP adapter because its executable is missing.",
     )
     expect(npm.calls()).toHaveLength(2)
+    for (const call of npm.calls()) expectNpmCiCall(call)
     expect(resolved.args[0]).toBe(entry)
     expect(existsSync(entry)).toBe(true)
   })
@@ -406,6 +445,7 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     // Then only one install ran
     expect(first).toBe(second)
     expect(npm.calls()).toHaveLength(1)
+    expectNpmCiCall(npm.calls()[0])
 
     // And when another live process marks the install in use, replace refuses to delete it
     const sibling = spawn(process.execPath, [
@@ -471,7 +511,7 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     const bin = tempFolder()
     const tarCwdFile = join(bin, "tar-cwd")
     const tarArgsFile = join(bin, "tar-args")
-    writeCodexFakeNpm(bin, archivePath, archiveName)
+    const npm = writeCodexFakeNpm(bin, archivePath, archiveName)
     writeFileSync(
       join(bin, "tar"),
       [
@@ -490,6 +530,8 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     const root = await ensureAgentInstalled("codex", install, vi.fn())
 
     // Then tar ran inside the staging directory with relative paths (no colons)
+    expect(npm.calls()).toHaveLength(1)
+    expectCodexPackCall(npm.calls()[0], install)
     const tarCwd = readFileSync(tarCwdFile, "utf8").trim()
     const tarArgs = readFileSync(tarArgsFile, "utf8").trim().split("\n")
     expect(tarCwd).toContain("C:questdb-home")
@@ -520,6 +562,56 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
       ),
     ).toBe(true)
     expect(existsSync(join(root, archiveName))).toBe(false)
+    expect(isAgentInstalled("codex", install)).toBe(true)
+  })
+
+  it("rejects the Codex adapter when the downloaded tarball fails its SHA-512 integrity check", async () => {
+    // Given a Codex fixture whose pinned SHA-512 integrity does not match the archive
+    const { archivePath, archiveName, install } = createCodexFixture()
+    const wrongIntegrity = `sha512-${createHash("sha512")
+      .update("mismatched archive contents")
+      .digest("base64")}`
+    const mismatchedInstall: AgentInstall = {
+      ...install,
+      packageLock: {
+        ...install.packageLock,
+        packages: {
+          [`node_modules/${install.package}`]: { integrity: wrongIntegrity },
+        },
+      },
+    }
+    const bin = tempFolder()
+    const tarCalledFile = join(bin, "tar-called")
+    const npm = writeCodexFakeNpm(bin, archivePath, archiveName)
+    writeFileSync(
+      join(bin, "tar"),
+      ["#!/bin/sh", `echo called > "${tarCalledFile}"`, "exit 0"].join("\n") +
+        "\n",
+      { mode: 0o755 },
+    )
+    isolate(bin)
+
+    // When
+    const installing = ensureAgentInstalled("codex", mismatchedInstall, vi.fn())
+
+    // Then the mismatch fails before tar runs and leaves the adapter uninstalled
+    await expect(installing).rejects.toThrow(
+      "The Codex ACP adapter download failed its integrity check. Try again.",
+    )
+    expect(npm.calls()).toHaveLength(1)
+    expectCodexPackCall(npm.calls()[0], mismatchedInstall)
+    expect(existsSync(tarCalledFile)).toBe(false)
+    expect(isAgentInstalled("codex", mismatchedInstall)).toBe(false)
+    expect(
+      existsSync(
+        join(
+          process.env.QUESTDB_MCP_SERVER_HOME!,
+          "agents",
+          `codex-${mismatchedInstall.version}`,
+          ".installed",
+        ),
+      ),
+    ).toBe(false)
   })
 
   it("logs tar stderr and preserves error cause when unpacking the Codex adapter fails", async () => {
