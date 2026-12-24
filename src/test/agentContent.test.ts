@@ -55,6 +55,22 @@ describe("contentMarkdown", () => {
     expect(markdown).toBe("\n\n`a.sql`\n\n````sql\nselect '```'\n````\n\n")
   })
 
+  it("emits an unlabeled code fence for extensions matching Object.prototype properties", () => {
+    // When
+    const ctor = contentMarkdown({
+      type: "resource",
+      resource: { uri: "file:///tmp/foo.constructor", text: "hello" },
+    })
+    const toString = contentMarkdown({
+      type: "resource",
+      resource: { uri: "file:///tmp/foo.toString", text: "hello" },
+    })
+
+    // Then
+    expect(ctor).toBe("\n\n`foo.constructor`\n\n```\nhello\n```\n\n")
+    expect(toString).toBe("\n\n`foo.toString`\n\n```\nhello\n```\n\n")
+  })
+
   it("cuts a long embedded file, and does not show a binary one", () => {
     const long = contentMarkdown({
       type: "resource",

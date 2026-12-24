@@ -116,23 +116,23 @@ const imageMarkdown = (
 const fenceFor = (text: string): string =>
   "`".repeat(Math.max(2, longestBacktickRun(text)) + 1)
 
-const LANGUAGES: Record<string, string> = {
-  ts: "typescript",
-  tsx: "typescript",
-  js: "javascript",
-  jsx: "javascript",
-  py: "python",
-  sql: "sql",
-  json: "json",
-  md: "markdown",
-  sh: "bash",
-  yml: "yaml",
-  yaml: "yaml",
-}
+const LANGUAGES: ReadonlyMap<string, string> = new Map([
+  ["ts", "typescript"],
+  ["tsx", "typescript"],
+  ["js", "javascript"],
+  ["jsx", "javascript"],
+  ["py", "python"],
+  ["sql", "sql"],
+  ["json", "json"],
+  ["md", "markdown"],
+  ["sh", "bash"],
+  ["yml", "yaml"],
+  ["yaml", "yaml"],
+])
 
 const languageOf = (uri: string): string => {
   const extension = /\.([a-z0-9]+)$/i.exec(baseName(uri))?.[1]?.toLowerCase()
-  return (extension && LANGUAGES[extension]) ?? ""
+  return extension ? (LANGUAGES.get(extension) ?? "") : ""
 }
 
 const embeddedMarkdown = (
