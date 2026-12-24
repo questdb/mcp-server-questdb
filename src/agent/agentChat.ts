@@ -17,7 +17,11 @@ import type {
 } from "../agentProtocol.js"
 import { questionAnswerError } from "../agentProtocol.js"
 import type { Log } from "../types.js"
-import type { AcpAgentConnection, AcpAgentProcess } from "./acpAgentProcess.js"
+import {
+  agentStopped,
+  type AcpAgentConnection,
+  type AcpAgentProcess,
+} from "./acpAgentProcess.js"
 import type { InboundRejection } from "./inboundMessages.js"
 import {
   configChanges,
@@ -281,6 +285,8 @@ export class AgentChat implements AgentChannel {
   private outboxBytes = 0
   private readonly maxBufferedBytes: number
   private graceTimer: ReturnType<typeof setTimeout> | null = null
+  private stopped = false
+  private restartCount = 0
 
   constructor(private config: AgentChatConfig) {
     this.info = config.info
@@ -311,6 +317,7 @@ export class AgentChat implements AgentChannel {
   // Starts the agent before the first message: the console learns the
   // agent's models and effort levels, and the first turn starts instantly.
   start(): void {
+    if (this.stopped) return
     this.discardWarm(this.warm)
     this.openWarmSession()
   }
@@ -328,6 +335,7 @@ export class AgentChat implements AgentChannel {
   }
 
   handleBrowserMessage(msg: AgentInboundMessage): void {
+    if (this.stopped) return
     switch (msg.type) {
       case "agent_prompt":
         void this.runTurn(msg)
@@ -348,6 +356,7 @@ export class AgentChat implements AgentChannel {
   }
 
   onBrowserAttached(sameConsole: boolean): void {
+    if (this.stopped) return
     this.browserAttached = true
     if (this.graceTimer) clearTimeout(this.graceTimer)
     this.graceTimer = null
@@ -376,6 +385,7 @@ export class AgentChat implements AgentChannel {
   // A console frame that failed validation still gets an answer, so the
   // console never waits on a turn or a question the agent never saw.
   handleRejectedMessage(rejection: InboundRejection): void {
+    if (this.stopped) return
     switch (rejection.type) {
       case "agent_prompt":
         this.sendTurnEnd(rejection.conversationId, rejection.turnId, {
@@ -390,10 +400,12 @@ export class AgentChat implements AgentChannel {
   }
 
   onBrowserDetached(): void {
+    if (this.stopped) return
     this.browserAttached = false
     if (this.graceTimer) clearTimeout(this.graceTimer)
     this.graceTimer = setTimeout(() => {
       this.graceTimer = null
+      if (this.stopped) return
       // Completed turns are no longer in activeTurns. Expire their content,
       // but keep an end for the returning console so it can offer Retry.
       this.replaceOutbox(
@@ -423,7 +435,21 @@ export class AgentChat implements AgentChannel {
   }
 
   stop(): Promise<void> {
+    this.stopped = true
     if (this.graceTimer) clearTimeout(this.graceTimer)
+    this.graceTimer = null
+    for (const [conversationId, turn] of [...this.activeTurns]) {
+      turn.cancellation.abort()
+      this.endTurn(conversationId, {
+        outcome: "failed",
+        error: agentStopped().message,
+      })
+    }
+    for (const [requestId, pending] of this.pendingQuestions) {
+      this.pendingQuestions.delete(requestId)
+      pending.resolve({ kind: "closed" })
+    }
+    this.clearOutbox()
     this.forgetLiveSessions()
     return this.processes.stopAll()
   }
@@ -431,11 +457,13 @@ export class AgentChat implements AgentChannel {
   // ---- Lifecycle ------------------------------------------------------------
 
   private setStatus(next: Partial<AgentStatus>): void {
+    if (this.stopped) return
     this.status = { ...this.status, ...next }
     this.sendStatus()
   }
 
   private sendStatus(): void {
+    if (this.stopped) return
     this.deliver({
       v: MCP_BRIDGE_VERSION,
       type: "agent_status",
@@ -453,6 +481,7 @@ export class AgentChat implements AgentChannel {
   }
 
   private openWarmSession(): void {
+    if (this.stopped) return
     const attempt = ++this.warmAttempt
     const route = this.newRoute()
     const agentProcess = this.processes.forWarmSession()
@@ -460,18 +489,18 @@ export class AgentChat implements AgentChannel {
     const session = (async (): Promise<WarmSession | null> => {
       try {
         const connection = await agentProcess.connection()
-        if (attempt !== this.warmAttempt) {
+        if (this.stopped || attempt !== this.warmAttempt) {
           this.routes.delete(route)
           return null
         }
         const created = await this.newSession(connection, route)
-        if (attempt !== this.warmAttempt) {
+        if (this.stopped || attempt !== this.warmAttempt) {
           this.routes.delete(route)
           return null
         }
         const acceptsImages =
           connection.capabilities.promptCapabilities?.image === true
-        if (this.configConversationId === null) {
+        if (this.configConversationId === null || this.status.config === null) {
           this.setStatus({
             state: "ready",
             config: created.config,
@@ -488,7 +517,7 @@ export class AgentChat implements AgentChannel {
         return { ...created, route }
       } catch (err) {
         this.routes.delete(route)
-        if (attempt !== this.warmAttempt) return null
+        if (this.stopped || attempt !== this.warmAttempt) return null
         if (isAuthError(err) || err instanceof GeminiToolsUnavailable)
           this.freshProcessNeeded = true
         this.setStatus({
@@ -502,12 +531,18 @@ export class AgentChat implements AgentChannel {
   }
 
   private async restart(): Promise<void> {
+    if (this.stopped) return
     this.freshProcessNeeded = false
     this.forgetLiveSessions()
     this.configConversationId = null
     const attempt = this.warmAttempt
-    await this.processes.stopAll()
-    if (attempt !== this.warmAttempt) return
+    this.restartCount++
+    try {
+      await this.processes.stopAll({ dispose: false })
+    } finally {
+      this.restartCount--
+    }
+    if (this.stopped || attempt !== this.warmAttempt) return
     this.start()
   }
 
@@ -535,6 +570,7 @@ export class AgentChat implements AgentChannel {
   // With a process per conversation, one ending only affects its own
   // conversation, which starts it again on its next message.
   private handleAgentExit(generation: number): void {
+    if (this.stopped) return
     if (this.processes.perConversation) {
       for (const [conversationId, session] of this.sessions) {
         if (session.generation === generation) {
@@ -692,6 +728,7 @@ export class AgentChat implements AgentChannel {
   ): Promise<LiveSession> {
     const { store } = this.config
     const saved = await store.get(conversationId)
+    if (this.stopped) throw agentStopped()
     const live = this.sessions.get(conversationId)
     if (
       live?.generation === connection.generation &&
@@ -720,8 +757,10 @@ export class AgentChat implements AgentChannel {
           warmCandidate,
         )) ?? (await this.newSession(connection, this.routeFor(conversationId)))
     }
+    if (this.stopped) throw agentStopped()
 
     const conflict = await store.compareAndSet(conversationId, saved, session)
+    if (this.stopped) throw agentStopped()
     if (conflict) {
       const { current } = conflict
       if (session.reopened && current?.sessionId === session.sessionId) {
@@ -813,6 +852,7 @@ export class AgentChat implements AgentChannel {
   // ---- Turns ----------------------------------------------------------------
 
   private async runTurn(msg: AgentPromptMessage): Promise<void> {
+    if (this.stopped) return
     const { conversationId, turnId } = msg
     // The model and effort chosen when the message was sent: a later change,
     // like one from another tab, applies to the next message.
@@ -840,7 +880,8 @@ export class AgentChat implements AgentChannel {
     }
     // Stop during setup ends the turn at once (see cancelTurn). The setup
     // returns after the step in progress, which this turn's setup waits for.
-    const ended = () => this.activeTurns.get(conversationId) !== turn
+    const ended = () =>
+      this.stopped || this.activeTurns.get(conversationId) !== turn
     const stoppedSetup = this.stoppedSetups.get(conversationId)
     this.activeTurns.set(conversationId, turn)
     this.configConversationId = conversationId
@@ -855,7 +896,8 @@ export class AgentChat implements AgentChannel {
       if (this.freshProcessNeeded && this.activeTurns.size === 1) {
         this.freshProcessNeeded = false
         this.forgetLiveSessions()
-        await this.processes.stopAll()
+        await this.processes.stopAll({ dispose: false })
+        if (this.stopped) return
         if (!this.processes.perConversation) this.start()
         if (ended()) return
       } else if (
@@ -875,7 +917,7 @@ export class AgentChat implements AgentChannel {
         if (ended()) {
           this.discardWarm(warmToClaim)
           warmToClaim = null
-          await agentProcess.stop()
+          if (!this.stopped) await agentProcess.stop()
           return
         }
         if (saved) {
@@ -890,7 +932,7 @@ export class AgentChat implements AgentChannel {
         if (warmToClaim) {
           this.discardWarm(warmToClaim)
           warmToClaim = null
-          await agentProcess.stop()
+          if (!this.stopped) await agentProcess.stop()
         }
         return
       }
@@ -903,6 +945,7 @@ export class AgentChat implements AgentChannel {
       )
       if (ended()) return
       await this.applySettings(turn.connection, session, desired)
+      if (this.stopped) return
       const readsImages =
         turn.connection.capabilities.promptCapabilities?.image === true
       if (this.configConversationId === conversationId) {
@@ -910,6 +953,13 @@ export class AgentChat implements AgentChannel {
         this.setStatus({
           state: "ready",
           config: session.config,
+          error: null,
+          acceptsImages: readsImages,
+        })
+      } else if (this.status.state === "starting") {
+        this.setStatus({
+          state: "ready",
+          ...(this.status.config === null ? { config: session.config } : {}),
           error: null,
           acceptsImages: readsImages,
         })
@@ -959,6 +1009,7 @@ export class AgentChat implements AgentChannel {
       } finally {
         turn.prompting = false
       }
+      if (ended()) return
       if (sendingInstructions) {
         session.instructionsPending = false
         await this.config.store.compareAndSet(
@@ -967,6 +1018,7 @@ export class AgentChat implements AgentChannel {
           session,
         )
       }
+      if (ended()) return
       this.config.log("INFO", `agent turn finished: ${response.stopReason}`)
       this.endTurn(conversationId, {
         outcome: "completed",
@@ -975,18 +1027,41 @@ export class AgentChat implements AgentChannel {
         usage: toTokenUsage(response),
       })
     } catch (err) {
+      if (this.stopped) return
+      if (warmToClaim) {
+        this.discardWarm(warmToClaim)
+        warmToClaim = null
+      }
       const error = describeAgentError(err, this.config.launch)
-      if (isAuthError(err) || err instanceof GeminiToolsUnavailable) {
-        this.freshProcessNeeded = true
+      const wasEnded = ended()
+      const authOrTools =
+        isAuthError(err) || err instanceof GeminiToolsUnavailable
+      if (authOrTools) this.freshProcessNeeded = true
+      if (
+        this.restartCount === 0 &&
+        (authOrTools ||
+          (!wasEnded && this.status.state === "starting" && this.warm === null))
+      ) {
+        if (this.status.config === null) this.configConversationId = null
         this.setStatus({ state: "error", error })
       }
       this.config.log("ERROR", `agent turn failed: ${error}`)
-      if (!ended()) this.endTurn(conversationId, { outcome: "failed", error })
+      if (!wasEnded) this.endTurn(conversationId, { outcome: "failed", error })
     } finally {
       if (warmToClaim) this.discardWarm(warmToClaim)
       settle()
       if (this.stoppedSetups.get(conversationId) === turn.settled) {
         this.stoppedSetups.delete(conversationId)
+      }
+      if (
+        !this.stopped &&
+        this.restartCount === 0 &&
+        this.status.state === "starting" &&
+        this.warm === null &&
+        this.activeTurns.size === 0
+      ) {
+        if (this.status.config === null) this.configConversationId = null
+        this.openWarmSession()
       }
     }
   }
@@ -1037,7 +1112,7 @@ export class AgentChat implements AgentChannel {
     this.activeTurns.delete(conversationId)
     this.cancelQuestionsOf(conversationId)
     // All processes may have been busy when the last one was added.
-    this.processes.retireExtra()
+    if (!this.stopped) this.processes.retireExtra()
     if (!turn) return
     // A turn the expiry stopped ends as expired; one the user stopped first
     // still ends as their Stop. Overflow lost part of the reply, so a turn
@@ -1091,6 +1166,7 @@ export class AgentChat implements AgentChannel {
     notification: acp.SessionNotification,
     generation: number,
   ): void {
+    if (this.stopped) return
     // The agent's commands are the same for every session; they arrive when a
     // session opens, before any conversation claims it.
     if (notification.update.sessionUpdate === "available_commands_update") {
@@ -1222,7 +1298,7 @@ export class AgentChat implements AgentChannel {
     sessionId: unknown,
     generation: number,
   ): string | null {
-    if (typeof sessionId !== "string") return null
+    if (this.stopped || typeof sessionId !== "string") return null
     const conversationId = this.conversationBySession.get(
       sessionKey({ generation, sessionId }),
     )
@@ -1341,6 +1417,7 @@ export class AgentChat implements AgentChannel {
   }
 
   private closeLinkRequest(elicitationId: string, generation: number): void {
+    if (this.stopped) return
     for (const [requestId, pending] of this.pendingQuestions) {
       if (
         !elicitationId ||
@@ -1464,6 +1541,7 @@ export class AgentChat implements AgentChannel {
         : undefined
     if (turn?.replayError) return
     if (this.browserAttached && this.config.send(msg)) return
+    if (this.stopped) return
     if (msg.type === "agent_status" || msg.type === "agent_question") return
     const bytes = messageBytes(msg)
     // Never let a full update buffer swallow a turn end or a question closure.

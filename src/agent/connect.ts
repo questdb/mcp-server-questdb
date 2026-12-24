@@ -43,7 +43,11 @@ export class ConnectionCancelled extends Error {
 }
 
 const printLines = (lines: string[]): void => {
-  writeSync(process.stderr.fd, `${lines.join("\n")}\n`)
+  try {
+    writeSync(process.stderr.fd, `${lines.join("\n")}\n`)
+  } catch {
+    // Closed or broken stderr must never crash connect or bypass shutdown.
+  }
 }
 
 // External Claude executables receive MCP configuration on the command line.
@@ -68,16 +72,17 @@ export const CONSOLE_AGENT_CHAT_WAIT_MS = 5_000
 export const watchConsoleAgentChat = (
   channel: AgentChannel,
   report: (supported: boolean) => void,
-): AgentChannel => {
+): AgentChannel & { stop: () => void } => {
   let reported: boolean | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
+  let stopped = false
   const stopWaiting = () => {
     if (timer) clearTimeout(timer)
     timer = null
   }
   const update = (supported: boolean) => {
     stopWaiting()
-    if (reported === supported) return
+    if (stopped || reported === supported) return
     reported = supported
     report(supported)
   }
@@ -85,23 +90,32 @@ export const watchConsoleAgentChat = (
     info: channel.info,
     turnSignalFor: (conversationId) => channel.turnSignalFor(conversationId),
     handleBrowserMessage: (msg) => {
+      if (stopped) return
       update(true)
       channel.handleBrowserMessage(msg)
     },
     handleRejectedMessage: (rejection) => {
+      if (stopped) return
       update(true)
       channel.handleRejectedMessage(rejection)
     },
     onBrowserAttached: (sameConsole) => {
+      if (stopped) return
       stopWaiting()
       if (!(sameConsole && reported === true)) {
         timer = setTimeout(() => update(false), CONSOLE_AGENT_CHAT_WAIT_MS)
+        timer.unref()
       }
       channel.onBrowserAttached(sameConsole)
     },
     onBrowserDetached: () => {
       stopWaiting()
+      if (stopped) return
       channel.onBrowserDetached()
+    },
+    stop: () => {
+      stopped = true
+      stopWaiting()
     },
   }
 }
@@ -155,6 +169,11 @@ export const runConnect = async (
     notPairedRecovery: AGENT_MODE_NOT_PAIRED_RECOVERY,
   })
 
+  let fatalShutdown: (kind: string, err: Error) => void = (kind, err) => {
+    log("ERROR", `fatal (${kind}) before shutdown wired:`, err)
+    process.exit(3)
+  }
+
   // The port comes first, so a taken one fails before the agent is installed
   // or started. No console can pair yet: the token is printed only below,
   // once the agent is attached.
@@ -168,11 +187,27 @@ export const runConnect = async (
         token: browserToken,
         session,
         log,
+        onFatalError: (kind, err) => fatalShutdown(kind, err),
       }),
     findFreePort,
     log,
   })
   port = ws.port
+  let wsStopPromise: Promise<void> | null = null
+  const stopWsOnce = (): Promise<void> => {
+    if (!wsStopPromise) {
+      try {
+        wsStopPromise = Promise.resolve(ws.stop())
+      } catch (err) {
+        wsStopPromise = Promise.reject(
+          err instanceof Error ? err : new Error(String(err)),
+        )
+      }
+      // Rejection is surfaced when createShutdownController awaits stopWsOnce.
+      wsStopPromise.catch(() => undefined)
+    }
+    return wsStopPromise
+  }
 
   const logFile = logger.getFilePath()
   const resolvedLaunch =
@@ -206,6 +241,7 @@ export const runConnect = async (
     log,
   })
 
+  let shuttingDown = false
   const activeChat = new AgentChat({
     info: { id: launch.id, label, cwd: options.workspace },
     launch,
@@ -216,27 +252,31 @@ export const runConnect = async (
       headers: [{ name: "Authorization", value: authorization }],
     }),
     store,
-    send: (msg) => session.sendToBrowser(msg),
+    send: (msg) => (shuttingDown ? false : session.sendToBrowser(msg)),
     log,
   })
   chat = activeChat
-  session.attachAgentChannel(
-    watchConsoleAgentChat(activeChat, (supported) =>
-      printLines(
-        supported
-          ? [`Connected: ${label} works in the Web Console's AI Assistant.`]
-          : [
-              `This Web Console does not support agent chat, so ${label} cannot work in its AI Assistant.`,
-              "Update QuestDB to a version whose Web Console supports agent chat, then open the link again.",
-            ],
-      ),
+  const watchedChannel = watchConsoleAgentChat(activeChat, (supported) =>
+    printLines(
+      supported
+        ? [`Connected: ${label} works in the Web Console's AI Assistant.`]
+        : [
+            `This Web Console does not support agent chat, so ${label} cannot work in its AI Assistant.`,
+            "Update QuestDB to a version whose Web Console supports agent chat, then open the link again.",
+          ],
     ),
   )
+  session.attachAgentChannel(watchedChannel)
 
   // Register termination handlers before starting the agent so a signal
   // arriving during startup or browser launch stops its process group.
-  const { shutdown } = createShutdownController({
+  const { shutdown, requestFatal } = createShutdownController({
     stopMcp: async () => {
+      shuttingDown = true
+      watchedChannel.stop()
+      // Close the WebSocket before stopping the agent so teardown errors cannot
+      // reach the console over an open socket and trigger queued follow-ups.
+      void stopWsOnce()
       try {
         await activeChat.stop()
       } finally {
@@ -244,12 +284,13 @@ export const runConnect = async (
       }
     },
     settleWs: () => Promise.resolve(),
-    getStopWs: () => ws.stop,
+    getStopWs: () => stopWsOnce,
     exit: (code) => process.exit(code),
     log,
     stepBudgetMs: 2_000,
     hardBudgetMs: 5_000,
   })
+  fatalShutdown = (kind, err) => void requestFatal(kind, err)
   process.on("SIGINT", () => void shutdown("received SIGINT"))
   process.on("SIGTERM", () => void shutdown("received SIGTERM"))
   // Without this the terminal closing would kill the bridge without stopping

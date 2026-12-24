@@ -130,7 +130,7 @@ export const spawnArgsOf = (
   launch: Pick<AgentLaunch, "args" | "shell">,
 ): string[] => (launch.shell ? launch.args.map(winQuote) : launch.args)
 
-const agentStopped = (): Error => new Error("The coding agent stopped.")
+export const agentStopped = (): Error => new Error("The coding agent stopped.")
 
 // An agent that ends can break its pipes before Node reports the exit. Without
 // this, the user would read "write EPIPE" or "ACP connection closed" then.
@@ -356,6 +356,7 @@ const authenticateWith = async (
 export class AcpAgentProcess {
   private live: Promise<LiveAgent> | null = null
   private generation = ++lastGeneration
+  private disposed = false
   // The running process, known from the moment it spawns, so stop() and a
   // failed start can always end it.
   private running: { child: ChildProcess; close: () => void } | null = null
@@ -378,6 +379,7 @@ export class AcpAgentProcess {
   }
 
   connection(): Promise<AcpAgentConnection> {
+    if (this.disposed) return Promise.reject(agentStopped())
     if (!this.live) {
       // A start that fails after stop() must not drop the process started
       // since: only the failed start clears its own promise.
@@ -400,6 +402,13 @@ export class AcpAgentProcess {
     await Promise.all([this.endRunning(), ...this.pendingStops])
   }
 
+  // Permanently stops this process slot so later connection() calls cannot
+  // spawn a new child during or after shutdown or eviction.
+  async dispose(): Promise<void> {
+    this.disposed = true
+    await this.stop()
+  }
+
   private authenticate(
     agent: acp.ClientContext,
     initialized: acp.InitializeResponse,
@@ -417,6 +426,7 @@ export class AcpAgentProcess {
   }
 
   private async spawnAndInitialize(): Promise<LiveAgent> {
+    if (this.disposed) throw agentStopped()
     const { launch, cwd, handlers, log } = this.config
     const generation = (this.generation = ++lastGeneration)
     log("INFO", `starting agent: ${launch.label}`)
@@ -502,6 +512,9 @@ export class AcpAgentProcess {
         await this.endRunning()
       }
       throw err
+    }
+    if (this.disposed || this.generation !== generation) {
+      throw agentStopped()
     }
     log(
       "INFO",

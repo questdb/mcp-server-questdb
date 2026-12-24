@@ -1,4 +1,8 @@
-import { AcpAgentProcess, type AcpAgentHandlers } from "./acpAgentProcess.js"
+import {
+  AcpAgentProcess,
+  agentStopped,
+  type AcpAgentHandlers,
+} from "./acpAgentProcess.js"
 import type { AgentLaunch } from "./agentPresets.js"
 import type { Log } from "../types.js"
 
@@ -28,6 +32,10 @@ export class AgentProcesses {
   private readonly byConversation = new Map<string, AcpAgentProcess>()
   // Started before the first message; the first conversation adopts it.
   private spare: AcpAgentProcess | null = null
+  private stopped = false
+  // In-flight teardowns from stopAll() and retireExtra() so shutdown always
+  // waits for every evicted or concurrent stop to finish exiting.
+  private readonly pendingStops = new Set<Promise<void>>()
 
   constructor(private readonly config: AgentProcessesConfig) {
     this.shared = config.launch.processPerConversation ? null : this.create()
@@ -39,12 +47,14 @@ export class AgentProcesses {
 
   // The process that opens the session started before the first message.
   forWarmSession(): AcpAgentProcess {
+    if (this.stopped) throw agentStopped()
     if (this.shared) return this.shared
     this.spare ??= this.create()
     return this.spare
   }
 
   forConversation(conversationId: string): AcpAgentProcess {
+    if (this.stopped) throw agentStopped()
     if (this.shared) return this.shared
     const existing = this.byConversation.get(conversationId)
     if (existing) {
@@ -59,7 +69,8 @@ export class AgentProcesses {
     return agentProcess
   }
 
-  async stopAll(): Promise<void> {
+  async stopAll({ dispose = true }: { dispose?: boolean } = {}): Promise<void> {
+    if (dispose) this.stopped = true
     const all = [
       ...(this.shared ? [this.shared] : []),
       ...(this.spare ? [this.spare] : []),
@@ -67,20 +78,36 @@ export class AgentProcesses {
     ]
     this.spare = null
     this.byConversation.clear()
-    await Promise.all(all.map((agentProcess) => agentProcess.stop()))
+    for (const agentProcess of all) {
+      const shouldDispose = this.stopped || agentProcess !== this.shared
+      void this.trackStop(
+        shouldDispose ? agentProcess.dispose() : agentProcess.stop(),
+      )
+    }
+    await Promise.all([...this.pendingStops])
+  }
+
+  private trackStop(stopping: Promise<void>): Promise<void> {
+    const tracked = stopping.finally(() => {
+      this.pendingStops.delete(tracked)
+    })
+    this.pendingStops.add(tracked)
+    return tracked
   }
 
   private create(): AcpAgentProcess {
+    if (this.stopped) throw agentStopped()
     const { launch, cwd, handlers, log } = this.config
     return new AcpAgentProcess({ launch, cwd, handlers, log })
   }
 
   retireExtra(): void {
+    if (this.stopped) return
     for (const [conversationId, agentProcess] of this.byConversation) {
       if (this.byConversation.size <= MAX_CONVERSATION_PROCESSES) return
       if (this.config.isBusy(conversationId)) continue
       this.byConversation.delete(conversationId)
-      void agentProcess.stop()
+      void this.trackStop(agentProcess.dispose())
       this.config.onRetired(conversationId)
       this.config.log(
         "INFO",
