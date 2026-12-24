@@ -187,11 +187,11 @@ export const startQuestdbMcpHttpServer = (
     // Clients can probe for OAuth metadata outside the MCP endpoint.
     if (!path.startsWith(MCP_PATH_PREFIX))
       return respondWith(res, 404, "Not found")
-    const route = config.routeOf(path.slice(MCP_PATH_PREFIX.length))
-    if (!route) return respondWith(res, 404, "Not found", config.log)
     if (!hasValidBearer(req, config.token)) {
       return respondWith(res, 401, "Unauthorized", config.log)
     }
+    const route = config.routeOf(path.slice(MCP_PATH_PREFIX.length))
+    if (!route) return respondWith(res, 404, "Not found", config.log)
     if (req.method !== "POST")
       return respondWith(res, 405, "Method not allowed", config.log)
     if (Number(req.headers["content-length"] ?? 0) > MAX_REQUEST_BYTES) {

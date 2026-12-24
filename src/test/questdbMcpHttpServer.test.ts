@@ -5,6 +5,7 @@ import { BridgeSession } from "../bridgeSession.js"
 import {
   AGENT_MODE_INSTRUCTIONS,
   AGENT_MODE_NOT_PAIRED_RECOVERY,
+  type QuestdbMcpRoute,
   startQuestdbMcpHttpServer,
 } from "../agent/questdbMcpHttpServer.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
@@ -20,6 +21,13 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => server.stop()))
 })
 
+const defaultRouteOf = (route: string): QuestdbMcpRoute | null =>
+  route === ROUTE
+    ? { conversationId: "conversation-1", toolsListed: false }
+    : route === UNCLAIMED_ROUTE
+      ? { conversationId: null, toolsListed: false }
+      : null
+
 const startServer = async (
   session = new BridgeSession({
     token: "browser-token",
@@ -30,6 +38,7 @@ const startServer = async (
   log: Log = () => undefined,
   turnSignalFor: (conversationId: string) => AbortSignal | undefined = (id) =>
     id === "conversation-1" ? new AbortController().signal : undefined,
+  routeOf: (route: string) => QuestdbMcpRoute | null = defaultRouteOf,
 ) => {
   session.attachAgentChannel({
     info: { id: "fake", label: "Fake Agent", cwd: "/tmp" },
@@ -42,12 +51,7 @@ const startServer = async (
   const server = await startQuestdbMcpHttpServer({
     session,
     token: TOKEN,
-    routeOf: (route) =>
-      route === ROUTE
-        ? { conversationId: "conversation-1", toolsListed: false }
-        : route === UNCLAIMED_ROUTE
-          ? { conversationId: null, toolsListed: false }
-          : null,
+    routeOf,
     log,
   })
   servers.push(server)
@@ -203,6 +207,44 @@ describe("questdb MCP HTTP server", () => {
     expect(wrongToken.status).toBe(401)
     expect(foreignHost).toBe(403)
     expect(oversized.status).toBe(413)
+  })
+
+  it("authenticates before looking up /mcp/ routes while keeping non-/mcp/ paths 404", async () => {
+    // Given
+    const routeOf = vi.fn(defaultRouteOf)
+    const server = await startServer(undefined, undefined, undefined, routeOf)
+    const activeUrl = server.urlFor(ROUTE)
+    const unknownUrl = server.urlFor("unknown-route")
+    const outsideUrl = new URL(
+      "/.well-known/oauth-protected-resource",
+      activeUrl,
+    ).href
+
+    // When
+    const missingAuthActive = await fetch(activeUrl, { method: "POST" })
+    const missingAuthUnknown = await fetch(unknownUrl, { method: "POST" })
+    const wrongAuthActive = await listTools(activeUrl, {
+      authorization: "Bearer wrong-token",
+    })
+    const wrongAuthUnknown = await listTools(unknownUrl, {
+      authorization: "Bearer wrong-token",
+    })
+    const outsidePrefix = await fetch(outsideUrl)
+
+    // Then unauthenticated /mcp/ requests all fail with 401 before route lookup,
+    // while requests outside /mcp/ still return 404.
+    expect(missingAuthActive.status).toBe(401)
+    expect(missingAuthUnknown.status).toBe(401)
+    expect(wrongAuthActive.status).toBe(401)
+    expect(wrongAuthUnknown.status).toBe(401)
+    expect(outsidePrefix.status).toBe(404)
+    expect(routeOf).not.toHaveBeenCalled()
+
+    // And an authenticated unknown route still returns 404 after route lookup.
+    const authedUnknown = await listTools(unknownUrl)
+    expect(authedUnknown.status).toBe(404)
+    expect(routeOf).toHaveBeenCalledTimes(1)
+    expect(routeOf).toHaveBeenCalledWith("unknown-route")
   })
 
   it("returns 401 without logging an error when a non-ASCII bearer token matches UTF-16 length", async () => {
