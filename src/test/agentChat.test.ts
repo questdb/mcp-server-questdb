@@ -429,16 +429,47 @@ describe("AgentChat", () => {
   })
 
   it.each([
-    ["username in authority", "https://alice@example.com/authorize"],
-    ["username and password", "https://alice:secret@example.com/authorize"],
-    ["password without username", "https://:secret@example.com/authorize"],
-    ["whitespace in address", "https://example.com/authorize?next=a b"],
-    ["backslash in address", "https://example.com\\authorize"],
-    ["missing host", "https:///authorize"],
-    ["non-HTTP scheme", "javascript:alert(1)"],
-  ])(
+    [
+      "username in authority",
+      "https://alice@example.com/authorize",
+      "https://[redacted]@example.com/authorize",
+      ["alice"],
+    ],
+    [
+      "username and password",
+      "https://alice:secret@example.com/authorize",
+      "https://[redacted]@example.com/authorize",
+      ["alice", "secret"],
+    ],
+    [
+      "password without username",
+      "https://:secret@example.com/authorize",
+      "https://[redacted]@example.com/authorize",
+      ["secret"],
+    ],
+    [
+      "username with port, query, and fragment",
+      "https://alice@example.com:8443/authorize?client=questdb#step",
+      "https://[redacted]@example.com:8443/authorize?client=questdb#step",
+      ["alice"],
+    ],
+    [
+      "whitespace in address",
+      "https://example.com/authorize?next=a b",
+      "https://example.com/authorize?next=a b",
+      [],
+    ],
+    [
+      "backslash in address",
+      "https://example.com\\authorize",
+      "https://example.com\\authorize",
+      [],
+    ],
+    ["missing host", "https:///authorize", "https:///authorize", []],
+    ["non-HTTP scheme", "javascript:alert(1)", "javascript:alert(1)", []],
+  ] as const)(
     "declines a link request with %s at the bridge without forwarding it to the console",
-    async (_label, badUrl) => {
+    async (_label, badUrl, expectedLoggedUrl, redactedTokens) => {
       // Given an agent that requests opening a disallowed or malformed link
       const results: acp.CreateElicitationResponse[] = []
       const app = acp
@@ -478,9 +509,17 @@ describe("AgentChat", () => {
       const warnings = log.mock.calls
         .filter(([level]) => level === "WARN")
         .map(([, message]) => message)
-      expect(warnings.length).toBeGreaterThan(0)
-      for (const warning of warnings) {
-        expect(warning).not.toContain("secret")
+      expect(warnings).toEqual([
+        `agent asked to open a link that is not a web page: ${expectedLoggedUrl}`,
+      ])
+      const nonDebugLogs = log.mock.calls
+        .filter(([level]) => level !== "DEBUG")
+        .map(([, message]) => message)
+      for (const token of redactedTokens) {
+        expect(badUrl).toContain(token)
+        for (const message of nonDebugLogs) {
+          expect(message).not.toContain(token)
+        }
       }
     },
   )
