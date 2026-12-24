@@ -160,10 +160,8 @@ const installCodexAdapter = async (
     }
     throw err
   }
-  const archive = join(
-    dir,
-    `agentclientprotocol-codex-acp-${install.version}.tgz`,
-  )
+  const archiveName = `agentclientprotocol-codex-acp-${install.version}.tgz`
+  const archive = join(dir, archiveName)
   if (!existsSync(archive))
     throw new Error("npm returned an unexpected Codex ACP adapter archive.")
   const digest = createHash("sha512")
@@ -173,21 +171,47 @@ const installCodexAdapter = async (
     throw new Error(
       "The Codex ACP adapter download failed its integrity check. Try again.",
     )
-  const dest = join(dir, "node_modules", install.package)
+  const destRel = join("node_modules", install.package)
+  const dest = join(dir, destRel)
   await mkdir(dest, { recursive: true })
   try {
-    await exec("tar", [
-      "-xf",
-      archive,
-      "-C",
-      dest,
-      "--strip-components=1",
-      "package/package.json",
-      "package/dist/index.js",
-    ])
-  } catch {
+    // Run from `dir` with relative paths so GNU tar on Windows does not
+    // misinterpret a drive-letter colon as a remote host (and bsdtar rejects
+    // --force-local).
+    await exec(
+      "tar",
+      [
+        "-xf",
+        archiveName,
+        "-C",
+        destRel,
+        "--strip-components=1",
+        "package/package.json",
+        "package/dist/index.js",
+      ],
+      { cwd: dir },
+    )
+  } catch (err) {
+    const execErr = err as { stderr?: unknown; stdout?: unknown } | null
+    const output = [execErr?.stderr, execErr?.stdout]
+      .map((chunk) =>
+        typeof chunk === "string"
+          ? chunk
+          : Buffer.isBuffer(chunk)
+            ? chunk.toString("utf8")
+            : "",
+      )
+      .filter((chunk) => chunk.trim() !== "")
+      .join("\n")
+    log(
+      "ERROR",
+      output
+        ? `tar failed:\n${output}`
+        : `tar failed: ${err instanceof Error ? err.message : String(err)}`,
+    )
     throw new Error(
       "Could not unpack the Codex ACP adapter. Make sure tar is available on PATH and try again.",
+      { cause: err },
     )
   }
   await rm(archive)

@@ -1,21 +1,24 @@
 import { spawn, spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { delimiter, dirname, join } from "node:path"
+import { basename, delimiter, dirname, join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   agentInstallOf,
   ensureAgentInstalled,
   NPM_MISSING,
   npmFailureReason,
+  type AgentInstall,
 } from "../agent/agentInstaller.js"
 import {
   AGENT_PRESETS,
@@ -80,6 +83,62 @@ const resolveClaude = (notify = vi.fn()) =>
     { kind: "preset", id: "claude" },
     { log: () => undefined, notify },
   )
+
+const createCodexFixture = (): {
+  archivePath: string
+  archiveName: string
+  install: AgentInstall
+} => {
+  const work = tempFolder()
+  const pkgRoot = join(work, "package")
+  mkdirSync(join(pkgRoot, "dist"), { recursive: true })
+  writeFileSync(
+    join(pkgRoot, "package.json"),
+    JSON.stringify({ bin: { "codex-acp": "dist/index.js" } }),
+  )
+  writeFileSync(join(pkgRoot, "dist", "index.js"), "console.log('ok')\n")
+  const base = agentInstallOf("codex")
+  const archiveName = `agentclientprotocol-codex-acp-${base.version}.tgz`
+  const archivePath = join(work, archiveName)
+  const packed = spawnSync("tar", ["-czf", archiveName, "package"], {
+    cwd: work,
+    encoding: "utf8",
+    env: { ...process.env, PATH: ["/bin", "/usr/bin"].join(delimiter) },
+  })
+  if (packed.status !== 0) {
+    throw new Error(
+      `failed to create test tarball: ${packed.error?.message ?? packed.stderr}`,
+    )
+  }
+  const integrity = `sha512-${createHash("sha512")
+    .update(readFileSync(archivePath))
+    .digest("base64")}`
+  return {
+    archivePath,
+    archiveName,
+    install: {
+      ...base,
+      packageLock: {
+        ...base.packageLock,
+        packages: {
+          [`node_modules/${base.package}`]: { integrity },
+        },
+      },
+    },
+  }
+}
+
+const writeCodexFakeNpm = (
+  bin: string,
+  archivePath: string,
+  archiveName: string,
+): void => {
+  writeFileSync(
+    join(bin, "npm"),
+    `#!/bin/sh\n"${process.execPath}" -e 'require("node:fs").copyFileSync(process.argv[1], process.argv[2])' "${archivePath}" "./${archiveName}"\n`,
+    { mode: 0o755 },
+  )
+}
 
 describe("npmFailureReason", () => {
   it("keeps npm's own reason, without its codes and log notice", () => {
@@ -354,4 +413,136 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
       await expect(installing).rejects.toThrow(NPM_MISSING)
     },
   )
+
+  it("unpacks the Codex adapter from its staging folder with relative tar paths", async () => {
+    // Given a Codex tarball and a colon-containing home path, with a spy tar
+    const { archivePath, archiveName, install } = createCodexFixture()
+    const realTar = spawnSync("sh", ["-c", "command -v tar"], {
+      encoding: "utf8",
+      env: { ...process.env, PATH: ["/bin", "/usr/bin"].join(delimiter) },
+    }).stdout.trim()
+    expect(realTar).not.toBe("")
+    const bin = tempFolder()
+    const tarCwdFile = join(bin, "tar-cwd")
+    const tarArgsFile = join(bin, "tar-args")
+    writeCodexFakeNpm(bin, archivePath, archiveName)
+    writeFileSync(
+      join(bin, "tar"),
+      [
+        "#!/bin/sh",
+        `pwd > "${tarCwdFile}"`,
+        `printf '%s\\n' "$@" > "${tarArgsFile}"`,
+        `exec "${realTar}" "$@"`,
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    )
+    isolate(bin)
+    const colonHome = join(realpathSync(tempFolder()), "C:questdb-home")
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", colonHome)
+
+    // When
+    const root = await ensureAgentInstalled("codex", install, vi.fn())
+
+    // Then tar ran inside the staging directory with relative paths (no colons)
+    const tarCwd = readFileSync(tarCwdFile, "utf8").trim()
+    const tarArgs = readFileSync(tarArgsFile, "utf8").trim().split("\n")
+    expect(tarCwd).toContain("C:questdb-home")
+    expect(realpathSync(dirname(tarCwd))).toBe(
+      realpathSync(join(colonHome, "agents")),
+    )
+    expect(basename(tarCwd)).toMatch(
+      new RegExp(
+        `^codex-${install.version.replaceAll(".", "\\.")}\\.staging-\\d+-\\d+$`,
+      ),
+    )
+    expect(tarArgs).toEqual([
+      "-xf",
+      archiveName,
+      "-C",
+      join("node_modules", install.package),
+      "--strip-components=1",
+      "package/package.json",
+      "package/dist/index.js",
+    ])
+    expect(tarArgs.every((arg) => !arg.includes(":"))).toBe(true)
+    expect(
+      existsSync(join(root, "node_modules", install.package, "package.json")),
+    ).toBe(true)
+    expect(
+      existsSync(
+        join(root, "node_modules", install.package, "dist", "index.js"),
+      ),
+    ).toBe(true)
+    expect(existsSync(join(root, archiveName))).toBe(false)
+  })
+
+  it("logs tar stderr and preserves error cause when unpacking the Codex adapter fails", async () => {
+    // Given a tar binary that fails with diagnostic stderr
+    const { archivePath, archiveName, install } = createCodexFixture()
+    const bin = tempFolder()
+    writeCodexFakeNpm(bin, archivePath, archiveName)
+    writeFileSync(
+      join(bin, "tar"),
+      [
+        "#!/bin/sh",
+        'echo "tar: Error opening archive: simulated failure" >&2',
+        "exit 1",
+      ].join("\n") + "\n",
+      { mode: 0o755 },
+    )
+    isolate(bin)
+    const log = vi.fn()
+
+    // When
+    let caught: unknown
+    try {
+      await ensureAgentInstalled("codex", install, log)
+    } catch (err) {
+      caught = err
+    }
+
+    // Then the error is logged and rethrown with its cause preserved
+    expect(caught).toBeInstanceOf(Error)
+    const error = caught as Error
+    expect(error.message).toBe(
+      "Could not unpack the Codex ACP adapter. Make sure tar is available on PATH and try again.",
+    )
+    expect(error.cause).toBeInstanceOf(Error)
+    expect((error.cause as { stderr?: string }).stderr).toContain(
+      "tar: Error opening archive: simulated failure",
+    )
+    expect(log).toHaveBeenCalledWith(
+      "ERROR",
+      expect.stringContaining("tar: Error opening archive: simulated failure"),
+    )
+  })
+
+  it("logs tar spawn error and preserves cause when tar is missing from PATH", async () => {
+    // Given a PATH with npm but without tar
+    const { archivePath, archiveName, install } = createCodexFixture()
+    const bin = tempFolder()
+    writeCodexFakeNpm(bin, archivePath, archiveName)
+    vi.stubEnv("HOME", tempFolder())
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", tempFolder())
+    vi.stubEnv("PATH", bin)
+    const log = vi.fn()
+
+    // When
+    let caught: unknown
+    try {
+      await ensureAgentInstalled("codex", install, log)
+    } catch (err) {
+      caught = err
+    }
+
+    // Then the spawn error is logged and rethrown with ENOENT cause preserved
+    expect(caught).toBeInstanceOf(Error)
+    const error = caught as Error
+    expect(error.message).toBe(
+      "Could not unpack the Codex ACP adapter. Make sure tar is available on PATH and try again.",
+    )
+    expect(error.cause).toBeInstanceOf(Error)
+    expect((error.cause as NodeJS.ErrnoException).code).toBe("ENOENT")
+    expect(log).toHaveBeenCalledWith("ERROR", expect.stringContaining("ENOENT"))
+  })
 })
