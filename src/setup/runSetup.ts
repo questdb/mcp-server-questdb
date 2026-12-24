@@ -58,7 +58,7 @@ const runEnvAndConfirm = async (
         message: "CONSOLE_ORIGIN",
         default: values.consoleOrigin,
         description:
-          "QuestDB Web Console URL (leave blank to choose during terminal pairing)",
+          "QuestDB Web Console URL (leave blank to choose when connecting from your terminal)",
         validate: validateConsoleOrigin,
         theme: brandTheme,
       })

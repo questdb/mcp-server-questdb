@@ -33,11 +33,11 @@ It asks which agent to run, with the agents you already use first and your
 last choice preselected. `--agent codex` skips the question; a script must
 name the agent.
 
-1. Install and sign in to the coding agent you want to use. The bridge looks for
+1. Install and sign in to the coding agent you want to use. The MCP server looks for
    its executable on PATH and in known user install directories. If it cannot
    find the selected CLI, the command exits. Cursor, Antigravity, OpenCode,
    GitHub Copilot, and Gemini CLI run their own ACP mode directly. Claude Code, Codex, and Pi
-   also need an ACP adapter. On first use the bridge downloads the pinned adapter
+   also need an ACP adapter. On first use the MCP server downloads the pinned adapter
    into `~/.questdb/mcp-server/agents`. Claude Code and Codex use the selected
    executable; Pi loads the SDK from the user's Pi installation. Pi's adapter
    requires Node.js 22.19 or later and a Pi SDK version from 1.3.0 up to 2.0.0
@@ -63,7 +63,7 @@ The agent runs in `~/.questdb/mcp-server/workspace` unless you pass
 | `gemini`   | Gemini CLI     | `@google/gemini-cli --acp`              | Sign in through Gemini CLI or set `GEMINI_API_KEY`                      |
 
 Antigravity CLI 1.5.0 or later includes ACP. When `GEMINI_API_KEY` is set in
-the terminal running `connect`, the bridge selects Antigravity's Gemini API
+the terminal running `connect`, the MCP server selects Antigravity's Gemini API
 key sign-in method. Otherwise Antigravity uses its existing sign-in.
 
 For Gemini CLI, `connect` checks workspace trust before starting the agent
@@ -84,7 +84,7 @@ March 2026 or later, which has ACP; `cursor-agent update` updates an older
 one.
 
 OpenCode shares MCP servers across sessions. To keep tool calls in the right
-conversation, the bridge runs one process per conversation for OpenCode and
+conversation, the MCP server runs one process per conversation for OpenCode and
 for custom agents launched with `--agent-command`. It keeps up to four
 processes, retiring idle ones first. A retired conversation resumes its
 session on the next message.
@@ -152,8 +152,13 @@ Or add it to your MCP client's config by hand (e.g. `~/.claude/.mcp.json`):
 Environments that can't run `npx` (no npm registry access, vet-then-vendor
 policies) can use the standalone bundle attached to each supported version's
 [GitHub Release](https://github.com/questdb/mcp-server-questdb/releases):
-a single self-contained `.mjs` file needing only Node ≥ 22, making no
-network connections except the local WebSocket to your Web Console.
+a single self-contained `.mjs` file needing only Node ≥ 22. In MCP (`start`)
+mode, it makes no network connections except the local WebSocket to your Web
+Console. In `connect` mode, it also listens on a loopback HTTP port for
+QuestDB tools; direct-CLI agents (Cursor, Antigravity, OpenCode, GitHub
+Copilot, Gemini CLI) require no outbound downloads from the MCP server, while
+Claude Code, Codex, and Pi install their locked ACP adapter via `npm` on
+first use.
 
 Standalone bundles are available starting with MCP server version 0.4.0. All
 supported QuestDB Web Console versions request MCP server version 0.4.0 or later.
@@ -240,8 +245,8 @@ At default `INFO`:
 
 ```
 2026-05-15T12:29:27.142Z [INFO] tool_call: run_query
-2026-05-15T12:29:27.318Z [INFO] tool_result: run_query ok
-2026-05-15T12:29:28.011Z [ERROR] tool_result: update_cell internal_error timeout after 15000ms
+2026-05-15T12:29:27.318Z [INFO] tool_result: run_query (176ms) ok
+2026-05-15T12:29:43.011Z [WARN] tool_result: update_cell (15003ms) failed: timeout: the tool call exceeded 15000ms before the paired console returned a result. ...
 ```
 
 At `DEBUG` (full payloads as continuation lines):
@@ -249,7 +254,7 @@ At `DEBUG` (full payloads as continuation lines):
 ```
 2026-05-15T12:29:27.142Z [INFO] tool_call: run_query
 2026-05-15T12:29:27.142Z [DEBUG]   args: {"query":"SELECT count() FROM trades"}
-2026-05-15T12:29:27.318Z [INFO] tool_result: run_query ok
+2026-05-15T12:29:27.318Z [INFO] tool_result: run_query (176ms) ok
 2026-05-15T12:29:27.318Z [DEBUG]   content: [{"type":"text","text":"..."}]
 ```
 
