@@ -190,14 +190,14 @@ binary you run: a bundle writes file-path configs; npx writes npx configs.
 Your coding agent starts the MCP server for you from the config above, so
 you rarely run it by hand. The commands you run:
 
-| Command                                                 | Description                                                              |
-| ------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `npx @questdb/mcp-server-questdb [start]`               | Start the MCP server. This is the default when called without arguments. |
-| `npx @questdb/mcp-server-questdb connect [console-url]` | Let your coding agent work in the Web Console's AI Assistant. See below. |
-| `npx @questdb/mcp-server-questdb setup`                 | Set up your coding agents to work from your terminal (interactive).      |
-| `npx @questdb/mcp-server-questdb upgrade`               | Update the version your coding agents use.                               |
-| `npx @questdb/mcp-server-questdb --version`             | Print the version and exit. Alias: `-v`.                                 |
-| `npx @questdb/mcp-server-questdb --help`                | Print the commands and their options, and exit. Alias: `-h`.             |
+| Command                                                 | Description                                                                                                                                      |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `npx @questdb/mcp-server-questdb [start]`               | Start the MCP server. This is the default when called without arguments.                                                                         |
+| `npx @questdb/mcp-server-questdb connect [console-url]` | Let your coding agent work in the Web Console's AI Assistant. [See above.](#let-your-coding-agent-work-in-the-web-consoles-ai-assistant-connect) |
+| `npx @questdb/mcp-server-questdb setup`                 | Set up your coding agents to work from your terminal (interactive).                                                                              |
+| `npx @questdb/mcp-server-questdb upgrade`               | Update the version your coding agents use.                                                                                                       |
+| `npx @questdb/mcp-server-questdb --version`             | Print the version and exit. Alias: `-v`.                                                                                                         |
+| `npx @questdb/mcp-server-questdb --help`                | Print the commands and their options, and exit. Alias: `-h`.                                                                                     |
 
 An unknown command exits non-zero with a short error. Pin a version with
 `npx @questdb/mcp-server-questdb@<version>`. (Installed on your `PATH`, the
