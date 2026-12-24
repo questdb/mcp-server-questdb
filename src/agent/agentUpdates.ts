@@ -118,11 +118,31 @@ export const toAgentUpdate = (
 export const MAX_TOOL_OUTPUT_CHARS = 8_000
 export const MAX_DIFF_CHARS = 200_000
 
-// Some agents wrap a command's output in a markdown code fence; the chat
-// shows it as output already.
-const FENCED = /^(`{3,})[\w-]*\n([\s\S]*?)\n?\1\s*$/
+// Some agents wrap a command's output in a single markdown code fence; the
+// chat shows it as output already. Only unwrap when the opening backtick fence
+// stays open until the final closing fence line, leaving multi-block output
+// intact.
+const OPENING_BACKTICK_FENCE = /^(`{3,})[^`]*$/
+const CLOSING_BACKTICK_FENCE = /^ {0,3}(`+)[ \t]*$/
 
-const unfenced = (text: string): string => FENCED.exec(text)?.[2] ?? text
+const closesBacktickFence = (line: string, length: number): boolean => {
+  const match = CLOSING_BACKTICK_FENCE.exec(line)
+  return match !== null && match[1].length >= length
+}
+
+const unfenced = (text: string): string => {
+  if (!text.startsWith("```")) return text
+  const lines = text.split(/\r?\n/)
+  if (lines.length < 2) return text
+  const opening = OPENING_BACKTICK_FENCE.exec(lines[0])
+  if (!opening) return text
+  const fenceLength = opening[1].length
+  if (!closesBacktickFence(lines[lines.length - 1], fenceLength)) return text
+  for (let i = 1; i < lines.length - 1; i += 1) {
+    if (closesBacktickFence(lines[i], fenceLength)) return text
+  }
+  return lines.slice(1, -1).join("\n")
+}
 
 const cut = (text: string, limit: number): string =>
   text.length > limit ? `${text.slice(0, limit)}\n…` : text

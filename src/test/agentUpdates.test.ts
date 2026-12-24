@@ -153,6 +153,12 @@ describe("what a tool call shows", () => {
       ],
     },
     {
+      label: "empty back-to-back fenced text",
+      content: [
+        { type: "content", content: { type: "text", text: "```sh\n```" } },
+      ],
+    },
+    {
       label: "whitespace-only fenced text",
       content: [
         { type: "content", content: { type: "text", text: "```sh\n   \n```" } },
@@ -218,6 +224,115 @@ describe("a command's output", () => {
         ],
       }),
     ).toMatchObject({ content: [{ type: "text", text: "SELECT 2" }] })
+  })
+
+  it.each<{ label: string; input: string; expected: string }>([
+    {
+      label: "a 4-backtick outer wrapper around nested 3-backtick blocks",
+      input:
+        "````md\n```sql\nSELECT 1;\n```\nOutput:\n```json\n[1]\n```\n````\n",
+      expected: "```sql\nSELECT 1;\n```\nOutput:\n```json\n[1]\n```",
+    },
+    {
+      label: "a single block closed by a longer closing fence",
+      input: "```sql\nSELECT 1;\n````",
+      expected: "SELECT 1;",
+    },
+    {
+      label: "a single block with CRLF line endings and a complex info string",
+      input: '```c++ title="query"\r\nSELECT 1;\r\n```',
+      expected: "SELECT 1;",
+    },
+    {
+      label: "a single block containing a 4-space indented backtick line",
+      input: "```md\n    ```\nstill inside\n```",
+      expected: "    ```\nstill inside",
+    },
+  ])("unwraps $label", ({ input, expected }) => {
+    // Given
+    const update: acp.SessionUpdate = {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call-1",
+      content: [{ type: "content", content: { type: "text", text: input } }],
+    }
+
+    // When
+    const result = toAgentUpdate(update)
+
+    // Then
+    expect(result).toMatchObject({
+      content: [{ type: "text", text: expected }],
+    })
+  })
+
+  it.each<{
+    label: string
+    sessionUpdate: "tool_call" | "tool_call_update"
+    input: string
+  }>([
+    {
+      label: "two 3-backtick blocks in tool_call_update",
+      sessionUpdate: "tool_call_update",
+      input: "```sql\nSELECT 1;\n```\nOutput:\n```json\n[1]\n```",
+    },
+    {
+      label: "two adjacent 3-backtick blocks in tool_call",
+      sessionUpdate: "tool_call",
+      input: "```bash\necho one\n```\n\n```bash\necho two\n```",
+    },
+    {
+      label: "a 3-backtick block followed by a 4-backtick block",
+      sessionUpdate: "tool_call_update",
+      input: "```sql\nSELECT 1;\n```\nOutput:\n````md\n```json\n[1]\n```\n````",
+    },
+    {
+      label:
+        "a 3-backtick block closed by a 4-backtick fence before a second block",
+      sessionUpdate: "tool_call_update",
+      input: "```sql\nSELECT 1;\n````\nOutput:\n```json\n[1]\n```",
+    },
+    {
+      label: "two blocks where the first closing fence is indented 2 spaces",
+      sessionUpdate: "tool_call_update",
+      input: "```sql\nSELECT 1;\n  ```\nOutput:\n```json\n[1]\n```",
+    },
+    {
+      label: "an unclosed fence whose last line ends with trailing backticks",
+      sessionUpdate: "tool_call_update",
+      input: "```sh\necho ```",
+    },
+    {
+      label: "an opening line whose info string contains a backtick",
+      sessionUpdate: "tool_call_update",
+      input: "```foo`bar\nSELECT 1;\n```",
+    },
+  ])("leaves $label intact", ({ sessionUpdate, input }) => {
+    // Given
+    const update: acp.SessionUpdate =
+      sessionUpdate === "tool_call"
+        ? {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-1",
+            title: "Run query",
+            content: [
+              { type: "content", content: { type: "text", text: input } },
+            ],
+          }
+        : {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call-1",
+            content: [
+              { type: "content", content: { type: "text", text: input } },
+            ],
+          }
+
+    // When
+    const result = toAgentUpdate(update)
+
+    // Then
+    expect(result).toMatchObject({
+      content: [{ type: "text", text: input }],
+    })
   })
 })
 
