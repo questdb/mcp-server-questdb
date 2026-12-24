@@ -1409,6 +1409,174 @@ describe("packageBinPath", () => {
     await expect(packageBinPath(root, "demo-dir")).resolves.toBeNull()
   })
 
+  it("returns null when package.json is a directory instead of a regular file", async () => {
+    // Given a package whose package.json path is a directory
+    const root = tempFolder()
+    const packageDir = join(root, "node_modules", "demo-dir-manifest")
+    mkdirSync(join(packageDir, "package.json"), { recursive: true })
+    mkdirSync(join(packageDir, "dist"), { recursive: true })
+    writeFileSync(join(packageDir, "dist", "index.js"), "console.log('ok')\n")
+
+    // When / Then
+    await expect(packageBinPath(root, "demo-dir-manifest")).resolves.toBeNull()
+  })
+
+  it("returns null for traversal or NUL-containing package names", async () => {
+    const root = tempFolder()
+    mkdirSync(join(root, "node_modules"), { recursive: true })
+    writeFileSync(
+      join(root, "package.json"),
+      JSON.stringify({ bin: { cli: "index.js" } }),
+    )
+    writeFileSync(join(root, "index.js"), "console.log('root')\n")
+
+    for (const pkg of ["", ".", "..", "../outside", "demo\0pkg"]) {
+      await expect(packageBinPath(root, pkg)).resolves.toBeNull()
+    }
+  })
+
+  it.skipIf(process.platform === "win32")(
+    "returns null for symlinked package.json and symlinked package roots pointing to no-bin manifests",
+    async () => {
+      const outsideDir = tempFolder()
+      const outsideManifestWithBin = join(outsideDir, "package-with-bin.json")
+      writeFileSync(
+        outsideManifestWithBin,
+        JSON.stringify({ bin: { cli: "dist/index.js" } }),
+      )
+
+      // Case 1: symlinked package.json pointing outside root, even with a valid in-package bin target
+      const rootOutManifest = tempFolder()
+      const pkgOutManifest = join(
+        rootOutManifest,
+        "node_modules",
+        "demo-manifest-out",
+      )
+      mkdirSync(join(pkgOutManifest, "dist"), { recursive: true })
+      writeFileSync(
+        join(pkgOutManifest, "dist", "index.js"),
+        "console.log('ok')\n",
+      )
+      symlinkSync(outsideManifestWithBin, join(pkgOutManifest, "package.json"))
+      await expect(
+        packageBinPath(rootOutManifest, "demo-manifest-out"),
+      ).resolves.toBeNull()
+
+      // Case 2: symlinked package.json pointing to another regular file inside packageDir
+      const rootInManifest = tempFolder()
+      const pkgInManifest = join(
+        rootInManifest,
+        "node_modules",
+        "demo-manifest-in",
+      )
+      mkdirSync(join(pkgInManifest, "dist"), { recursive: true })
+      writeFileSync(
+        join(pkgInManifest, "dist", "index.js"),
+        "console.log('ok')\n",
+      )
+      const realManifest = join(pkgInManifest, "real-package.json")
+      writeFileSync(
+        realManifest,
+        JSON.stringify({ bin: { cli: "dist/index.js" } }),
+      )
+      symlinkSync(realManifest, join(pkgInManifest, "package.json"))
+      await expect(
+        packageBinPath(rootInManifest, "demo-manifest-in"),
+      ).resolves.toBeNull()
+
+      // Case 3: broken symlink package.json
+      const rootBrokenManifest = tempFolder()
+      const pkgBrokenManifest = join(
+        rootBrokenManifest,
+        "node_modules",
+        "demo-manifest-broken",
+      )
+      mkdirSync(pkgBrokenManifest, { recursive: true })
+      symlinkSync(
+        join(outsideDir, "missing-package.json"),
+        join(pkgBrokenManifest, "package.json"),
+      )
+      await expect(
+        packageBinPath(rootBrokenManifest, "demo-manifest-broken"),
+      ).resolves.toBeNull()
+
+      // Case 4: symlinked packageDir pointing outside root to manifests with no bin field
+      for (const manifest of [{}, { bin: {} }]) {
+        const externalNoBinPkg = tempFolder()
+        writeFileSync(
+          join(externalNoBinPkg, "package.json"),
+          JSON.stringify(manifest),
+        )
+        const rootPkgLink = tempFolder()
+        mkdirSync(join(rootPkgLink, "node_modules"), { recursive: true })
+        symlinkSync(
+          externalNoBinPkg,
+          join(rootPkgLink, "node_modules", "demo-ext-nobin"),
+        )
+        await expect(
+          packageBinPath(rootPkgLink, "demo-ext-nobin"),
+        ).resolves.toBeNull()
+      }
+
+      // Case 5: symlinked node_modules and symlinked @scope pointing outside root to a no-bin manifest
+      const externalNodeModules = tempFolder()
+      mkdirSync(join(externalNodeModules, "@scope", "demo-nobin"), {
+        recursive: true,
+      })
+      writeFileSync(
+        join(externalNodeModules, "@scope", "demo-nobin", "package.json"),
+        JSON.stringify({}),
+      )
+      const rootNodeModulesLink = tempFolder()
+      symlinkSync(
+        externalNodeModules,
+        join(rootNodeModulesLink, "node_modules"),
+      )
+      await expect(
+        packageBinPath(rootNodeModulesLink, "@scope/demo-nobin"),
+      ).resolves.toBeNull()
+
+      const rootScopeLink = tempFolder()
+      mkdirSync(join(rootScopeLink, "node_modules"), { recursive: true })
+      symlinkSync(
+        join(externalNodeModules, "@scope"),
+        join(rootScopeLink, "node_modules", "@scope"),
+      )
+      await expect(
+        packageBinPath(rootScopeLink, "@scope/demo-nobin"),
+      ).resolves.toBeNull()
+
+      // Case 6: symlinked packageDir pointing up to root itself (where root/package.json has no bin)
+      const rootSelfLink = tempFolder()
+      writeFileSync(join(rootSelfLink, "package.json"), JSON.stringify({}))
+      mkdirSync(join(rootSelfLink, "node_modules"), { recursive: true })
+      symlinkSync(
+        rootSelfLink,
+        join(rootSelfLink, "node_modules", "demo-self-root"),
+      )
+      await expect(
+        packageBinPath(rootSelfLink, "demo-self-root"),
+      ).resolves.toBeNull()
+
+      // Case 7: symlinked packageDir pointing to another package inside node_modules
+      const { root: siblingRoot, packageDir: siblingTarget } =
+        createPackageFixture("demo-sibling-target", {
+          bin: { cli: "dist/index.js" },
+        })
+      writeFileSync(
+        join(siblingTarget, "dist", "index.js"),
+        "console.log('sibling')\n",
+      )
+      symlinkSync(
+        siblingTarget,
+        join(siblingRoot, "node_modules", "demo-sibling-link"),
+      )
+      await expect(
+        packageBinPath(siblingRoot, "demo-sibling-link"),
+      ).resolves.toBeNull()
+    },
+  )
+
   it.skipIf(process.platform === "win32")(
     "returns null for symlink bin files, escaping symlinked subdirectories, and symlinked packageDir",
     async () => {
@@ -1500,6 +1668,39 @@ describe("packageBinPath", () => {
       expect(npm.calls()).toHaveLength(2)
       expect(repaired.args[0]).toBe(initial.args[0])
       expect(existsSync(repaired.args[0])).toBe(true)
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "reinstalls cleanly when an existing install has a symlinked packageDir pointing to a no-bin manifest outside root",
+    async () => {
+      // Given an installed Claude adapter whose packageDir was replaced with a symlink to an external no-bin package
+      const npm = fakeNpm(INSTALLS_CLAUDE)
+      const initial = await resolveClaude()
+      const packageDir = dirname(dirname(initial.args[0]))
+      const externalDir = tempFolder()
+      const externalManifest = join(externalDir, "package.json")
+      writeFileSync(externalManifest, JSON.stringify({ name: "external" }))
+      rmSync(packageDir, { recursive: true, force: true })
+      symlinkSync(externalDir, packageDir)
+      const notify = vi.fn()
+
+      // When resolving Claude again
+      const repaired = await resolveClaude(notify)
+
+      // Then adapterEntry triggers a clean reinstall instead of throwing declares no executable
+      expect(notify).toHaveBeenCalledWith(
+        "Reinstalling the Claude Code ACP adapter because its executable is missing.",
+      )
+      expect(npm.calls()).toHaveLength(2)
+      expect(repaired.args[0]).toBe(initial.args[0])
+      expect(lstatSync(packageDir).isSymbolicLink()).toBe(false)
+      expect(lstatSync(join(packageDir, "package.json")).isSymbolicLink()).toBe(
+        false,
+      )
+      expect(readFileSync(externalManifest, "utf8")).toBe(
+        JSON.stringify({ name: "external" }),
+      )
     },
   )
 })

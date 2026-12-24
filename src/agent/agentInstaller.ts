@@ -45,6 +45,8 @@ const IN_USE_OPEN_FLAGS =
   constants.O_TRUNC |
   (constants.O_NOFOLLOW ?? 0) |
   (constants.O_NONBLOCK ?? 0)
+const MANIFEST_OPEN_FLAGS =
+  constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
 
 const verifyPrivateDir = async (
   dir: string,
@@ -327,18 +329,79 @@ const isStrictlyWithin = (dir: string, candidate: string): boolean => {
   )
 }
 
+const isMissingOrInvalidPathError = (err: unknown): boolean => {
+  const code = (err as NodeJS.ErrnoException | null)?.code
+  return (
+    code === "ENOENT" ||
+    code === "ENOTDIR" ||
+    code === "EISDIR" ||
+    code === "ELOOP" ||
+    code === "EMLINK" ||
+    code === "ENAMETOOLONG" ||
+    code === "EINVAL"
+  )
+}
+
 // The entry script an installed package declares as its executable; null
 // when the install is missing it or its manifest/target is invalid.
 export const packageBinPath = async (
   root: string,
   packageName: string,
 ): Promise<string | null> => {
-  const resolvedPackageDir = resolve(root, "node_modules", packageName)
+  if (root.includes("\0") || packageName.includes("\0")) return null
+  const resolvedRoot = resolve(root)
+  const resolvedNodeModules = join(resolvedRoot, "node_modules")
+  const resolvedPackageDir = resolve(resolvedNodeModules, packageName)
+  if (!isStrictlyWithin(resolvedNodeModules, resolvedPackageDir)) return null
+  const packageSegments = relative(
+    resolvedNodeModules,
+    resolvedPackageDir,
+  ).split(sep)
+
+  let realRoot: string
+  let realPackageDir: string
+  let rawManifest: string
+  try {
+    const canonicalRoot = await realpath(resolvedRoot)
+    let currentDir = canonicalRoot
+    for (const segment of ["node_modules", ...packageSegments]) {
+      currentDir = join(currentDir, segment)
+      const dirStats = await lstat(currentDir)
+      if (dirStats.isSymbolicLink() || !dirStats.isDirectory()) return null
+    }
+    const manifestPath = join(currentDir, "package.json")
+    const manifestStats = await lstat(manifestPath)
+    if (manifestStats.isSymbolicLink() || !manifestStats.isFile()) return null
+
+    const [canonicalPackageDir, realManifestPath] = await Promise.all([
+      realpath(currentDir),
+      realpath(manifestPath),
+    ])
+    if (
+      !isStrictlyWithin(canonicalRoot, canonicalPackageDir) ||
+      !isStrictlyWithin(canonicalPackageDir, realManifestPath)
+    ) {
+      return null
+    }
+
+    realRoot = canonicalRoot
+    realPackageDir = canonicalPackageDir
+    const handle = await open(realManifestPath, MANIFEST_OPEN_FLAGS)
+    try {
+      const handleStats = await handle.stat()
+      if (!handleStats.isFile()) return null
+      rawManifest = await handle.readFile("utf8")
+    } finally {
+      await handle.close()
+    }
+  } catch (err) {
+    if (isMissingOrInvalidPathError(err)) return null
+    throw err
+  }
+
   let manifest: unknown
   try {
-    manifest = JSON.parse(
-      await readFile(join(resolvedPackageDir, "package.json"), "utf8"),
-    ) as unknown
+    manifest = JSON.parse(rawManifest) as unknown
   } catch {
     return null
   }
@@ -373,34 +436,21 @@ export const packageBinPath = async (
   ) {
     return null
   }
-  const entry = resolve(resolvedPackageDir, bin)
-  if (!isStrictlyWithin(resolvedPackageDir, entry)) return null
+  const entry = resolve(realPackageDir, bin)
+  if (!isStrictlyWithin(realPackageDir, entry)) return null
   try {
     const entryStats = await lstat(entry)
     if (entryStats.isSymbolicLink() || !entryStats.isFile()) return null
-    const [realRoot, realPackageDir, realEntry] = await Promise.all([
-      realpath(root),
-      realpath(resolvedPackageDir),
-      realpath(entry),
-    ])
+    const realEntry = await realpath(entry)
     if (
-      !isStrictlyWithin(realRoot, realPackageDir) ||
+      !isStrictlyWithin(realRoot, realEntry) ||
       !isStrictlyWithin(realPackageDir, realEntry)
     ) {
       return null
     }
     return realEntry
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code
-    if (
-      code === "ENOENT" ||
-      code === "ENOTDIR" ||
-      code === "ELOOP" ||
-      code === "ENAMETOOLONG" ||
-      code === "EINVAL"
-    ) {
-      return null
-    }
+    if (isMissingOrInvalidPathError(err)) return null
     throw err
   }
 }
