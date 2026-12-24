@@ -17,22 +17,29 @@ import { customAgentLaunch } from "../agent/agentPresets.js"
 import type { Log } from "../types.js"
 
 const fsOriginals = vi.hoisted(() => ({
+  readFile: null as typeof import("node:fs/promises").readFile | null,
   rename: null as typeof import("node:fs/promises").rename | null,
   writeFile: null as typeof import("node:fs/promises").writeFile | null,
 }))
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>()
+  fsOriginals.readFile = actual.readFile
   fsOriginals.rename = actual.rename
   fsOriginals.writeFile = actual.writeFile
   return {
     ...actual,
+    readFile: vi.fn(actual.readFile),
     rename: vi.fn(actual.rename),
     writeFile: vi.fn(actual.writeFile),
   }
 })
 
 afterEach(() => {
+  if (fsOriginals.readFile) {
+    vi.mocked(readFile).mockReset()
+    vi.mocked(readFile).mockImplementation(fsOriginals.readFile)
+  }
   if (fsOriginals.rename) {
     vi.mocked(rename).mockReset()
     vi.mocked(rename).mockImplementation(fsOriginals.rename)
@@ -260,6 +267,141 @@ it("uses exclusive wx staging writes and cleans up partial staging files on writ
     expect(await readFile(collidingStaging, "utf8")).toBe("sentinel")
     expect(log).toHaveBeenCalledWith("WARN", expect.stringContaining("EEXIST"))
     expect(await store.get("colliding")).toBeUndefined()
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+it("leaves malformed sessions.json untouched and logs a warning on read or write", async () => {
+  // Given a sessions.json file containing truncated, malformed JSON
+  const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
+  const storePath = join(folder, "sessions.json")
+  const malformed = '{"other-agent:/other":{"chat-1":"other-session"'
+  const log = vi.fn<Log>()
+  const store = new AgentSessionStore(storePath, FAKE_LAUNCH, "/tmp", log)
+  const realReadFile = fsOriginals.readFile
+  if (!realReadFile) throw new Error("expected original readFile")
+  try {
+    await writeFile(storePath, malformed, "utf8")
+    vi.mocked(writeFile).mockClear()
+    vi.mocked(rename).mockClear()
+
+    // When reading from the corrupt store
+    expect(await store.get("chat-1")).toBeUndefined()
+    expect(log).toHaveBeenCalledTimes(1)
+    expect(log).toHaveBeenCalledWith(
+      "WARN",
+      expect.stringContaining("could not read agent sessions:"),
+    )
+
+    // And when compareAndSet tries to save a new conversation
+    log.mockClear()
+    const conflict = await store.compareAndSet("new-chat", undefined, {
+      sessionId: "new-session",
+      instructionsPending: false,
+    })
+
+    // Then the store fails closed without staging or overwriting sessions.json
+    expect(conflict).toBeUndefined()
+    expect(log).toHaveBeenCalledTimes(1)
+    expect(log).toHaveBeenCalledWith(
+      "WARN",
+      expect.stringContaining("could not read agent sessions:"),
+    )
+    expect(writeFile).not.toHaveBeenCalled()
+    expect(rename).not.toHaveBeenCalled()
+    expect(await readdir(folder)).toEqual(["sessions.json"])
+    expect(await realReadFile(storePath, "utf8")).toBe(malformed)
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+it("preserves existing multi-bridge mappings when readFile fails with a non-ENOENT error", async () => {
+  // Given a populated sessions.json shared by multiple bridges
+  const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
+  const storePath = join(folder, "sessions.json")
+  const log = vi.fn<Log>()
+  const otherStore = new AgentSessionStore(
+    storePath,
+    {
+      id: "other-agent",
+      label: "Other Agent",
+      command: "other-agent",
+      args: [],
+      env: {},
+    },
+    "/other",
+    () => undefined,
+  )
+  const store = new AgentSessionStore(storePath, FAKE_LAUNCH, "/tmp", log)
+  const realReadFile = fsOriginals.readFile
+  if (!realReadFile) throw new Error("expected original readFile")
+  try {
+    const otherExisting = {
+      sessionId: "other-session",
+      instructionsPending: false,
+    }
+    const ownExisting = {
+      sessionId: "own-session",
+      instructionsPending: true,
+    }
+    await otherStore.compareAndSet("other-chat", undefined, otherExisting)
+    await store.compareAndSet("own-chat", undefined, ownExisting)
+    const beforeBytes = await realReadFile(storePath, "utf8")
+
+    // When readFile fails with non-ENOENT errors such as EACCES or EBUSY
+    for (const [code, message] of [
+      ["EACCES", "permission denied"],
+      ["EBUSY", "resource busy"],
+    ] as const) {
+      vi.mocked(writeFile).mockClear()
+      vi.mocked(rename).mockClear()
+      log.mockClear()
+
+      vi.mocked(readFile).mockRejectedValueOnce(
+        Object.assign(new Error(message), { code }),
+      )
+      expect(await store.get("own-chat")).toBeUndefined()
+      expect(log).toHaveBeenCalledTimes(1)
+      expect(log).toHaveBeenCalledWith(
+        "WARN",
+        expect.stringContaining(`could not read agent sessions: ${message}`),
+      )
+
+      log.mockClear()
+      vi.mocked(readFile).mockRejectedValueOnce(
+        Object.assign(new Error(message), { code }),
+      )
+      const conflict = await store.compareAndSet(`new-${code}`, undefined, {
+        sessionId: `session-${code}`,
+        instructionsPending: false,
+      })
+
+      // Then the write aborts without staging or modifying sessions.json
+      expect(conflict).toBeUndefined()
+      expect(log).toHaveBeenCalledTimes(1)
+      expect(log).toHaveBeenCalledWith(
+        "WARN",
+        expect.stringContaining(`could not read agent sessions: ${message}`),
+      )
+      expect(writeFile).not.toHaveBeenCalled()
+      expect(rename).not.toHaveBeenCalled()
+      expect(await readdir(folder)).toEqual(["sessions.json"])
+      expect(await realReadFile(storePath, "utf8")).toBe(beforeBytes)
+    }
+
+    // And once reads succeed again, prior mappings survive and new writes recover cleanly
+    expect(await otherStore.get("other-chat")).toEqual(otherExisting)
+    expect(await store.get("own-chat")).toEqual(ownExisting)
+    expect(await store.get("new-EACCES")).toBeUndefined()
+    expect(await store.get("new-EBUSY")).toBeUndefined()
+
+    const recovered = { sessionId: "recovered", instructionsPending: false }
+    await store.compareAndSet("recovered-chat", undefined, recovered)
+    expect(await otherStore.get("other-chat")).toEqual(otherExisting)
+    expect(await store.get("own-chat")).toEqual(ownExisting)
+    expect(await store.get("recovered-chat")).toEqual(recovered)
   } finally {
     await rm(folder, { recursive: true, force: true })
   }
