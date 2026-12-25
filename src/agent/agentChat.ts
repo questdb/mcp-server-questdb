@@ -710,8 +710,9 @@ export class AgentChat implements AgentChannel {
     } finally {
       this.restartCount--
     }
-    if (this.stopped || attempt !== this.warmAttempt) return
-    this.start()
+    if (attempt === this.warmAttempt) this.start()
+    // A message started the agent meanwhile, and can have ended since.
+    else this.replaceWarmSession()
   }
 
   // Sessions belong to one agent process. After it ends they are reopened from

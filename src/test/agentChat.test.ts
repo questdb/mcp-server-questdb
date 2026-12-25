@@ -3242,6 +3242,60 @@ describe("AgentChat restart", () => {
     expect(pidsIn(pidFile)).toHaveLength(2)
   })
 
+  it.each([
+    ["is stopped", "ready"],
+    ["fails", "error"],
+  ] as const)(
+    "does not keep starting when a message %s before the old process has ended",
+    async (message, expected) => {
+      // Given an agent that is not signed in, and whose process ends slowly
+      const folder = mkdtempSync(join(tmpdir(), "agent-chat-slow-end-"))
+      folders.push(folder)
+      const signInFile = join(folder, "creds")
+      const { chat, outbox } = await startChat({
+        launch: { env: { FAKE_AGENT_SIGN_IN_FILE: signInFile } },
+        onMcpServerOffered: (chat) => {
+          if (message === "is stopped")
+            chat.handleBrowserMessage({
+              v: MCP_BRIDGE_VERSION,
+              type: "agent_cancel",
+              conversationId: "c1",
+            })
+        },
+      })
+      const lastState = () =>
+        outbox.filter((msg) => msg.type === "agent_status").at(-1)?.state
+      await vi.waitFor(() => expect(lastState()).toBe("error"))
+      let endOldProcess = () => {}
+      const ended = new Promise<void>((resolve) => (endOldProcess = resolve))
+      const stop = vi
+        .spyOn(AcpAgentProcess.prototype, "stop")
+        .mockImplementation(function (this: AcpAgentProcess) {
+          stop.mockRestore()
+          return Promise.all([this.stop(), ended]).then(() => undefined)
+        })
+      onTestFinished(() => {
+        endOldProcess()
+        stop.mockRestore()
+      })
+
+      // When it is started again, and a message ends before the old process
+      if (message === "is stopped") writeFileSync(signInFile, "signed in")
+      chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_restart",
+      })
+      prompt(chat, "c1", "hello")
+      await waitFor(outbox, turnEnd("c1"))
+      endOldProcess()
+
+      // Then the console learns whether the agent works
+      await vi.waitFor(() => expect(lastState()).toBe(expected), {
+        timeout: 4_000,
+      })
+    },
+  )
+
   it("replaces an agent that is still starting with exactly one new process, and stops it", async () => {
     // Given an agent that takes a moment to start
     const folder = mkdtempSync(join(tmpdir(), "agent-chat-pids-"))
