@@ -473,6 +473,8 @@ export class AcpAgentProcess {
 
   private async spawnAndInitialize(): Promise<AcpAgentConnection> {
     if (this.disposed) throw agentStopped()
+    // The process before it can still be exiting.
+    void this.endRunning()
     const { launch, cwd, handlers, log } = this.config
     const generation = (this.generation = ++lastGeneration)
     log("INFO", `starting agent: ${launch.label}`)
@@ -508,13 +510,16 @@ export class AcpAgentProcess {
 
     this.running = { child, close: () => connection.close(agentStopped()) }
 
+    const reportExit = (): void => {
+      if (this.generation !== generation) return
+      this.generation = ++lastGeneration
+      this.live = null
+      handlers.onExit(generation)
+    }
     const forget = (reason: Error): void => {
       connection.close(reason)
       child.stdin?.destroy()
-      if (this.generation !== generation) return
-      this.live = null
-      this.running = null
-      handlers.onExit(generation)
+      reportExit()
     }
     child.once("error", (err) => {
       log("ERROR", `agent process error: ${err.message}`)
@@ -523,7 +528,8 @@ export class AcpAgentProcess {
     child.once("exit", (code, signal) => {
       log("WARN", `agent process exited (code=${code}, signal=${signal})`)
       // An exit stop() caused already signalled the group.
-      if (this.generation === generation) {
+      if (this.running?.child === child) {
+        this.running = null
         void this.trackStop(killOrphanedGroup(child.pid, this.stopGraceMs))
       }
       forget(agentStopped())
@@ -562,6 +568,14 @@ export class AcpAgentProcess {
     if (this.disposed || this.generation !== generation) {
       throw agentStopped()
     }
+    // Without its connection the agent is gone, also while its process has not
+    // exited. It can still say why it ends, so it gets a moment to exit.
+    connection.signal.addEventListener("abort", () => {
+      reportExit()
+      setTimeout(() => {
+        if (this.running?.child === child) void this.endRunning()
+      }, this.stopGraceMs).unref()
+    })
     log(
       "INFO",
       `agent ready: ${initialized.agentInfo?.title ?? launch.label} ${initialized.agentInfo?.version ?? ""}`,

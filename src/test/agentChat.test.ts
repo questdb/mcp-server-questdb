@@ -2731,18 +2731,20 @@ describe("AgentChat", () => {
         return { stopReason: "end_turn" }
       })
     // Each start of the agent connects again.
+    const connections: acp.ClientConnection[] = []
     const install = () => {
       const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
       transport.mockImplementation(function (this: acp.ClientApp) {
         transport.mockRestore()
         const connection = this.connect(app)
+        connections.push(connection)
         install()
         return connection
       })
       onTestFinished(() => transport.mockRestore())
     }
     install()
-    return { answeredOn, models, own }
+    return { answeredOn, connections, models, own }
   }
 
   const chooseModel = (chat: AgentChat, model: string) =>
@@ -2846,6 +2848,73 @@ describe("AgentChat", () => {
 
       // Then
       expect(answeredOn).toEqual(["deep", "deep", "deep"])
+    },
+  )
+
+  it.each([
+    ["is started again", false],
+    ["closes its connection", false],
+    ["closes its connection", true],
+  ])(
+    "does not count a message as received when the agent %s before it (own process: %s)",
+    async (ends, processPerConversation) => {
+      // Given a message that waits while the agent switches to a model that is
+      // no longer picked
+      let switching = false
+      const { answeredOn, connections } = installAgentWithLevels({
+        beforeSwitch: () => {
+          switching = true
+          return new Promise(() => {})
+        },
+      })
+      const closeConnection = () =>
+        connections.at(-1)!.close(new Error("The coding agent stopped."))
+      const { chat, outbox } = await startChat({
+        launch: { processPerConversation },
+      })
+      prompt(chat, "c1", "hello")
+      await waitFor(outbox, turnEnd("c1"))
+      chooseModel(chat, "pro")
+      await vi.waitFor(() => expect(switching).toBe(true))
+      chooseModel(chat, "deep")
+      outbox.length = 0
+      prompt(chat, "c1", "missed")
+      await new Promise((resolve) => setTimeout(resolve, 50))
+
+      // When the agent ends, though its process has not exited yet
+      if (ends === "is started again")
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_restart",
+        })
+      else closeConnection()
+
+      // Then the console learns that the agent did not get the message
+      const end = await waitFor(outbox, turnEnd("c1"))
+      expect(end.result).toEqual({
+        outcome: "failed",
+        error: "The coding agent stopped.",
+      })
+      expect(dispatchedTurns(outbox)).toEqual([])
+      if (ends === "is started again") await waitFor(outbox, isReady)
+      else if (!processPerConversation)
+        expect(
+          outbox.filter((msg) => msg.type === "agent_status").at(-1),
+        ).toMatchObject({
+          state: "error",
+          error: "The agent stopped. Start it again to continue.",
+        })
+
+      // And the next messages are answered, also in a new conversation and
+      // right after the connection of an idle agent closed
+      for (const conversationId of ["c1", "c1", "c2"]) {
+        outbox.length = 0
+        prompt(chat, conversationId, "next")
+        const next = await waitFor(outbox, turnEnd(conversationId))
+        expect(next.result.outcome).toBe("completed")
+        closeConnection()
+      }
+      expect(answeredOn).toHaveLength(4)
     },
   )
 
@@ -3909,6 +3978,8 @@ describe("AcpAgentProcess", () => {
   const launchScript = (script: (pidFile: string) => string) => {
     const folder = mkdtempSync(join(tmpdir(), "agent-launcher-"))
     const pidFile = join(folder, "pids")
+    const onExit = vi.fn()
+    const log = vi.fn<Log>()
     const agent = new AcpAgentProcess({
       launch: {
         id: "custom",
@@ -3924,9 +3995,9 @@ describe("AcpAgentProcess", () => {
           Promise.resolve({ outcome: { outcome: "cancelled" } }),
         elicit: () => Promise.resolve({ action: "cancel" }),
         onElicitationComplete: () => undefined,
-        onExit: () => undefined,
+        onExit,
       },
-      log: () => undefined,
+      log,
     })
     onTestFinished(async () => {
       await agent.stop()
@@ -3934,7 +4005,7 @@ describe("AcpAgentProcess", () => {
         process.kill(pid, "SIGKILL")
       rmSync(folder, { recursive: true, force: true })
     })
-    return { agent, pidFile }
+    return { agent, pidFile, onExit, log }
   }
 
   it.skipIf(process.platform === "win32").each([
@@ -4019,6 +4090,48 @@ describe("AcpAgentProcess", () => {
       await expect(agent.connection()).rejects.toThrow(
         "The coding agent stopped.",
       )
+    },
+  )
+
+  it.skipIf(process.platform === "win32").each([
+    ["exits by itself", "sleep 0.2; echo why >&2; exit 3", false, 1],
+    ["never exits", "sleep 300", false, 1],
+    ["is stopped", "sleep 300", true, 0],
+  ])(
+    "reports an agent whose output ended once, and ends its processes, when it %s",
+    async (_how, afterwards, isStopped, reports) => {
+      // Given a started agent with a helper, whose output ends when told
+      const { agent, pidFile, onExit, log } = launchScript(
+        (path) =>
+          `sleep 300 >/dev/null 2>&1 & echo $! > "${path}"; read -r line
+          echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1}}'
+          read -r line; exec 1>&-; ${afterwards}`,
+      )
+      const { agent: client, generation } = await agent.connection()
+
+      // When it ends
+      client.notify("session/cancel", { sessionId: "s" }).catch(() => undefined)
+      if (isStopped) await agent.stop()
+      else await vi.waitFor(() => expect(onExit).toHaveBeenCalled())
+
+      // Then it exits with the helper, and the log has what it said and how
+      // it ended
+      const exits = () =>
+        log.mock.calls
+          .map(([, message]) => String(message))
+          .filter((message) => message.includes("process exited"))
+      await vi.waitFor(
+        () => {
+          expect(exits()).toHaveLength(1)
+          expect(pidsIn(pidFile).some(isRunning)).toBe(false)
+        },
+        { timeout: 4_000 },
+      )
+      if (afterwards.endsWith("exit 3")) {
+        expect(exits()[0]).toContain("code=3")
+        expect(log).toHaveBeenCalledWith("DEBUG", "[agent] why")
+      }
+      expect(onExit.mock.calls).toEqual(Array(reports).fill([generation]))
     },
   )
 })

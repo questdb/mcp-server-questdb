@@ -1350,6 +1350,10 @@ export class AgentChat implements AgentChannel {
     // Stop ends a turn that is not sent yet at once (see cancelTurn).
     const ended = () =>
       this.stopped || this.activeTurns.get(conversationId) !== turn
+    const checkSession = (session: LiveSession) => {
+      if (this.sessions.get(conversationId) !== session) throw agentStopped()
+      this.checkTools(session, this.routeByConversation.get(conversationId))
+    }
     this.activeTurns.set(conversationId, turn)
     try {
       const opening = this.openingFor(conversationId)
@@ -1358,7 +1362,7 @@ export class AgentChat implements AgentChannel {
       const change = this.applySettings(session, desired)
       await unlessStopped(change, change.done, signal)
       if (ended()) return
-      this.checkTools(session, this.routeByConversation.get(conversationId))
+      checkSession(session)
       // A reopened session only stands in: it can use another model than a new
       // chat, which only a new session tells. The agent is not ready yet here.
       if (!this.newSessionReport && !this.warm) this.openWarmSession()
@@ -1406,8 +1410,7 @@ export class AgentChat implements AgentChannel {
       while (!this.sendDispatched(conversationId, turnId)) {
         await new Promise<void>((resolve) => this.waitingForPage.push(resolve))
         if (ended()) return
-        if (this.sessions.get(conversationId) !== session) throw agentStopped()
-        this.checkTools(session, this.routeByConversation.get(conversationId))
+        checkSession(session)
       }
       this.config.log("INFO", "sending prompt to agent")
       turn.session = session
