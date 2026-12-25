@@ -153,7 +153,9 @@ const callQuestdbTool = async (server, name = "get_tables", args = {}) => {
       params: { name, arguments: args },
     }),
   })
-  const body = await response.json()
+  // The answer is JSON, or the only event of a stream.
+  const text = await response.text()
+  const body = JSON.parse(/^data: (.*)$/m.exec(text)?.[1] ?? text)
   return body.result?.content?.[0]?.text ?? JSON.stringify(body)
 }
 

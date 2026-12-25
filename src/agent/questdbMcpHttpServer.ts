@@ -22,6 +22,9 @@ const MCP_PATH_PREFIX = "/mcp/"
 // The name the agent knows the QuestDB tools by (mcp__questdb_console__*).
 export const QUESTDB_MCP_SERVER_NAME = "questdb_console"
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024
+// OpenCode and Pi give up on a call after 60 s. Each progress notification
+// starts that wait again.
+const PROGRESS_INTERVAL_MS = 20_000
 
 export const AGENT_MODE_INSTRUCTIONS = [
   "QuestDB Web Console tools. The user talks to you from the chat panel",
@@ -127,6 +130,22 @@ const createQuestdbMcpServer = (
       return { content: [{ type: "text", text }], isError: true }
     }
     const startedAt = Date.now()
+    const progressToken = extra._meta?.progressToken
+    let progress = 0
+    const progressTimer =
+      progressToken === undefined
+        ? undefined
+        : setInterval(() => {
+            progress += 1
+            extra
+              .sendNotification({
+                method: "notifications/progress",
+                params: { progressToken, progress, message: "Still running" },
+              })
+              .catch((err: unknown) =>
+                log("DEBUG", "mcp progress not sent:", err),
+              )
+          }, PROGRESS_INTERVAL_MS)
     let result: ToolResultPayload
     try {
       result = await session.callBrowserTool(
@@ -139,6 +158,8 @@ const createQuestdbMcpServer = (
       const reason = err instanceof Error ? err.message : String(err)
       log("ERROR", `agent tool_result: ${name} internal_error ${reason}`)
       throw err
+    } finally {
+      clearInterval(progressTimer)
     }
     // A failed call is the agent's to handle, like a query with a typo: WARN
     // with the reason, not ERROR.
@@ -201,10 +222,22 @@ export const startQuestdbMcpHttpServer = (
       return respondWith(res, 413, "Request too large")
     }
 
+    // An event stream starts at once and carries keep-alives. Claude Code
+    // gives up on a JSON answer that has not started after 60 s.
+    const acceptsEventStream =
+      req.headers.accept?.includes("text/event-stream") ?? false
+    if (!acceptsEventStream) {
+      // The transport refuses a request that does not accept both types, also
+      // when it answers with JSON. Depending on its version, it reads the
+      // parsed or the raw headers.
+      const accept = "application/json, text/event-stream"
+      req.headers.accept = accept
+      req.rawHeaders.push("accept", accept)
+    }
     const server = createQuestdbMcpServer(config, route)
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
-      enableJsonResponse: true,
+      enableJsonResponse: !acceptsEventStream,
     })
     res.on("close", () => {
       void transport.close()

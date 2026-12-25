@@ -1,4 +1,6 @@
 import { request } from "node:http"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
 import { BridgeSession } from "../bridgeSession.js"
@@ -82,6 +84,12 @@ const listTools = (
     body,
   })
 
+// The JSON-RPC answer, sent as JSON or as the only event of a stream.
+const answerOf = async (response: Response): Promise<unknown> => {
+  const body = await response.text()
+  return JSON.parse(/^data: (.*)$/m.exec(body)?.[1] ?? body)
+}
+
 // fetch never sends a custom Host header, so a rebinding page is simulated
 // with a raw request.
 const statusWithHost = (url: string, host: string) =>
@@ -139,7 +147,7 @@ describe("questdb MCP HTTP server", () => {
     // Then
     expect(response.status).toBe(200)
     expect(onToolsListed).toHaveBeenCalledOnce()
-    const { result } = (await response.json()) as {
+    const { result } = (await answerOf(response)) as {
       result: {
         tools: { name: string; annotations: Record<string, boolean> }[]
       }
@@ -187,7 +195,7 @@ describe("questdb MCP HTTP server", () => {
 
     // Then discovery includes the chat-only tool the first Fix query needs.
     expect(response.status).toBe(200)
-    const { result } = (await response.json()) as {
+    const { result } = (await answerOf(response)) as {
       result: { tools: { name: string }[] }
     }
     expect(result.tools.map(({ name }) => name).sort()).toEqual(
@@ -328,7 +336,7 @@ describe("questdb MCP HTTP server", () => {
     const response = await callTool(server.urlFor(ROUTE), "get_tables")
 
     // Then the console learns which conversation called it
-    expect(await response.json()).toMatchObject({
+    expect(await answerOf(response)).toMatchObject({
       result: { content: [{ type: "text", text: "tables" }], isError: false },
     })
     expect(sent.find((msg) => msg.type === "tool_call")).toMatchObject({
@@ -393,7 +401,7 @@ describe("questdb MCP HTTP server", () => {
     const response = await callTool(server.urlFor(ROUTE), "get_cell_image")
 
     // Then the agent gets the picture, and the log only its size
-    expect(await response.json()).toMatchObject({
+    expect(await answerOf(response)).toMatchObject({
       result: { content, isError: false },
     })
     expect(sent.find((msg) => msg.type === "tool_call")).toMatchObject({
@@ -419,12 +427,12 @@ describe("questdb MCP HTTP server", () => {
     )
 
     // When the agent lists the tools and calls one
-    const listed = (await (await listTools(server.urlFor(ROUTE))).json()) as {
+    const listed = (await answerOf(await listTools(server.urlFor(ROUTE)))) as {
       result: { tools: { name: string }[] }
     }
-    const called = (await (
-      await callTool(server.urlFor(ROUTE), "get_tables")
-    ).json()) as { result: { content: { text: string }[]; isError: boolean } }
+    const called = (await answerOf(
+      await callTool(server.urlFor(ROUTE), "get_tables"),
+    )) as { result: { content: { text: string }[]; isError: boolean } }
 
     // Then the error names no tool the agent does not have
     const names = listed.result.tools.map((tool) => tool.name)
@@ -480,16 +488,16 @@ describe("questdb MCP HTTP server", () => {
 
     // When tools/list and tools/call run on an unclaimed warm route, an idle route, and an aborted turn
     const listedWarm = await listTools(server.urlFor(UNCLAIMED_ROUTE))
-    const warmCall = (await (
-      await callTool(server.urlFor(UNCLAIMED_ROUTE), "delete_tab")
-    ).json()) as { result: { content: { text: string }[]; isError: boolean } }
-    const idleCall = (await (
-      await callTool(server.urlFor(ROUTE), "delete_tab")
-    ).json()) as { result: { content: { text: string }[]; isError: boolean } }
+    const warmCall = (await answerOf(
+      await callTool(server.urlFor(UNCLAIMED_ROUTE), "delete_tab"),
+    )) as { result: { content: { text: string }[]; isError: boolean } }
+    const idleCall = (await answerOf(
+      await callTool(server.urlFor(ROUTE), "delete_tab"),
+    )) as { result: { content: { text: string }[]; isError: boolean } }
     turnSignal = AbortSignal.abort()
-    const abortedCall = (await (
-      await callTool(server.urlFor(ROUTE), "delete_tab")
-    ).json()) as { result: { content: { text: string }[]; isError: boolean } }
+    const abortedCall = (await answerOf(
+      await callTool(server.urlFor(ROUTE), "delete_tab"),
+    )) as { result: { content: { text: string }[]; isError: boolean } }
 
     // Then tools/list still succeeds on the warm route, and every tools/call fails closed
     expect(listedWarm.status).toBe(200)
@@ -580,7 +588,7 @@ describe("questdb MCP HTTP server", () => {
       const response = await callTool(server.urlFor(ROUTE), toolName)
 
       // Then the HTTP response preserves the full content including <since_last_check>
-      expect(await response.json()).toMatchObject({
+      expect(await answerOf(response)).toMatchObject({
         result: { content, isError: true },
       })
 
@@ -621,7 +629,7 @@ describe("questdb MCP HTTP server", () => {
 
     // Then the instructions tell the agent to save images inside workspace (cwd) or $TMPDIR
     expect(response.status).toBe(200)
-    const { result } = (await response.json()) as {
+    const { result } = (await answerOf(response)) as {
       result: { instructions: string }
     }
     expect(result.instructions).toBe(AGENT_MODE_INSTRUCTIONS)
@@ -635,10 +643,14 @@ describe("questdb MCP HTTP server", () => {
   })
 })
 
-const callTool = (url: string, name: string) =>
+const callTool = (
+  url: string,
+  name: string,
+  headers: Record<string, string> = {},
+) =>
   listTools(
     url,
-    {},
+    headers,
     JSON.stringify({
       jsonrpc: "2.0",
       id: 2,
@@ -646,3 +658,228 @@ const callTool = (url: string, name: string) =>
       params: { name, arguments: {} },
     }),
   )
+
+describe("a tool call that takes long", () => {
+  const ROUTES = ["route-a", "route-b"]
+
+  // A paired console that answers only when the test tells it to.
+  const startConsole = async () => {
+    const session = new BridgeSession({
+      token: "browser-token",
+      getPort: () => 1,
+      consoleOrigin: "http://127.0.0.1:9000",
+      getDeadlineMs: () => 300_000,
+    })
+    const sent: AnyMessage[] = []
+    const conn = {
+      send: (msg: AnyMessage) => {
+        sent.push(msg)
+        return true
+      },
+      close: () => undefined,
+      terminate: () => undefined,
+    }
+    session.attachBrowser(conn)
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "hello",
+      token: "browser-token",
+      userAgent: "test",
+      expectedBridgeVersion: MCP_BRIDGE_VERSION,
+      consoleOrigin: "http://127.0.0.1:9000",
+      tools: [
+        {
+          name: "run_query",
+          description: "x",
+          inputSchema: { type: "object" },
+        },
+      ],
+      permissions: { grantSchemaAccess: true, read: true, write: true },
+    })
+    const turn = new AbortController()
+    const server = await startServer(
+      session,
+      undefined,
+      () => turn.signal,
+      (route) =>
+        ROUTES.includes(route)
+          ? { conversationId: route, toolsListed: false }
+          : null,
+    )
+    servers.push({
+      stop: () => Promise.resolve(session.handleSocketClose(conn)),
+    })
+    const calls = () => sent.filter((msg) => msg.type === "tool_call")
+    return {
+      server,
+      calls,
+      cancelled: () =>
+        sent.flatMap((msg) => (msg.type === "cancel" ? [msg.requestId] : [])),
+      waitForCalls: (count: number) =>
+        vi.waitFor(() => expect(calls()).toHaveLength(count)),
+      answer: (index: number, text: string) =>
+        session.handleMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "tool_result",
+          requestId: calls()[index].requestId,
+          content: [{ type: "text", text }],
+        }),
+    }
+  }
+
+  const connectAgent = async (url: string) => {
+    const client = new Client({ name: "agent", version: "1" })
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(url), {
+        requestInit: { headers: { authorization: `Bearer ${TOKEN}` } },
+      }),
+    )
+    servers.push({ stop: () => client.close() })
+    return client
+  }
+
+  const runQuery = (
+    client: Client,
+    options: Parameters<Client["callTool"]>[2] = {},
+  ) =>
+    client
+      .callTool({ name: "run_query", arguments: {} }, undefined, options)
+      .then(
+        ({ content }) => (content as { text: string }[])[0].text,
+        (err: Error) => `error: ${err.message}`,
+      )
+
+  const post = (url: string, message: object, signal?: AbortSignal) =>
+    fetch(url, {
+      method: "POST",
+      signal,
+      headers: {
+        authorization: `Bearer ${TOKEN}`,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify(message),
+    })
+  const callMessage = (id: number | string) => ({
+    jsonrpc: "2.0",
+    id,
+    method: "tools/call",
+    params: { name: "run_query", arguments: {} },
+  })
+
+  it("starts its answer before the console has the result", async () => {
+    // Given
+    const { server, waitForCalls, answer } = await startConsole()
+
+    // When the console has not answered yet
+    const response = await callTool(server.urlFor("route-a"), "run_query")
+
+    // Then the agent already sees that the answer started
+    expect(response.headers.get("content-type")).toBe("text/event-stream")
+    await waitForCalls(1)
+    answer(0, "rows")
+    expect(await answerOf(response)).toMatchObject({
+      result: { content: [{ type: "text", text: "rows" }] },
+    })
+  })
+
+  it.each(["application/json", "*/*"])(
+    "answers with JSON when the client accepts %s",
+    async (accept) => {
+      // Given
+      const { server, waitForCalls, answer } = await startConsole()
+
+      // When
+      const pending = callTool(server.urlFor("route-a"), "run_query", {
+        accept,
+      })
+      await waitForCalls(1)
+      answer(0, "rows")
+
+      // Then
+      const response = await pending
+      expect(response.status).toBe(200)
+      expect(response.headers.get("content-type")).toBe("application/json")
+      expect(await response.json()).toMatchObject({
+        result: { content: [{ type: "text", text: "rows" }] },
+      })
+    },
+  )
+
+  it("tells the agent that the call still runs, and stops when it ends", async () => {
+    // Given an agent that waits longer while a call reports progress
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    try {
+      const { server, waitForCalls, answer } = await startConsole()
+      const client = await connectAgent(server.urlFor("route-a"))
+      const timersBefore = vi.getTimerCount()
+      const progress: number[] = []
+      const onprogress = (update: { progress: number }) =>
+        progress.push(update.progress)
+      const result = runQuery(client, { onprogress })
+      await waitForCalls(1)
+
+      // When
+      vi.advanceTimersByTime(20_000)
+      await vi.waitFor(() => expect(progress).toEqual([1]))
+      vi.advanceTimersByTime(20_000)
+      await vi.waitFor(() => expect(progress).toEqual([1, 2]))
+      answer(0, "rows")
+
+      // Then
+      expect(await result).toBe("rows")
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBe(timersBefore))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    ["its agent closes the connection", "connection"],
+    ["the server stops", "server"],
+  ])("is stopped when %s", async (_case, closed) => {
+    // Given
+    const { server, calls, cancelled, waitForCalls } = await startConsole()
+    const connection = new AbortController()
+    const response = await post(
+      server.urlFor("route-a"),
+      callMessage(1),
+      connection.signal,
+    )
+    const body = response.text().catch(() => "closed")
+    await waitForCalls(1)
+
+    // When
+    if (closed === "connection") connection.abort()
+    else await server.stop()
+
+    // Then
+    expect(await body).toBe("closed")
+    await vi.waitFor(() => expect(cancelled()).toEqual([calls()[0].requestId]))
+  })
+
+  it("goes on when its agent only reconnects its own event stream", async () => {
+    // Given
+    const { server, cancelled, waitForCalls, answer } = await startConsole()
+    const url = server.urlFor("route-a")
+    const response = await post(url, callMessage(1))
+    await waitForCalls(1)
+
+    // When
+    const stream = await fetch(url, {
+      headers: {
+        authorization: `Bearer ${TOKEN}`,
+        accept: "text/event-stream",
+        "last-event-id": "1",
+      },
+    })
+
+    // Then
+    expect(stream.status).toBe(405)
+    answer(0, "rows")
+    expect(await answerOf(response)).toMatchObject({
+      result: { content: [{ type: "text", text: "rows" }] },
+    })
+    expect(cancelled()).toEqual([])
+  })
+})
