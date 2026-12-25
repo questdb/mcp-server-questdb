@@ -7,7 +7,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js"
 import {
   CallToolRequestSchema,
+  CancelledNotificationSchema,
   ListToolsRequestSchema,
+  type RequestId,
 } from "@modelcontextprotocol/sdk/types.js"
 import type { BridgeSession } from "../bridgeSession.js"
 import { CHAT_TOOL_RETRY } from "../bundledTools.js"
@@ -92,9 +94,19 @@ type QuestdbMcpHttpServerConfig = {
   log: Log
 }
 
+// A tool call whose agent still waits for the answer. Each HTTP request has
+// its own MCP server, so the request that cancels a call finds it here.
+type RunningCall = {
+  path: string
+  requestId: RequestId
+  controller: AbortController
+}
+
 const createQuestdbMcpServer = (
   { session, onToolsListed, log }: QuestdbMcpHttpServerConfig,
   route: QuestdbMcpRoute,
+  path: string,
+  runningCalls: Set<RunningCall>,
 ) => {
   const server = new Server(
     { name: "questdb", version: MCP_BRIDGE_VERSION },
@@ -108,6 +120,14 @@ const createQuestdbMcpServer = (
     route.toolsListed = tools.length > 0
     if (route.toolsListed) onToolsListed?.()
     return { tools }
+  })
+  server.setNotificationHandler(CancelledNotificationSchema, ({ params }) => {
+    const calls = [...runningCalls].filter(
+      (call) => call.path === path && call.requestId === params.requestId,
+    )
+    // Two clients of one conversation can use the same ID. Then it does not
+    // say which call to stop.
+    if (calls.length === 1) calls[0].controller.abort()
   })
   server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const { name } = req.params
@@ -130,6 +150,9 @@ const createQuestdbMcpServer = (
       return { content: [{ type: "text", text }], isError: true }
     }
     const startedAt = Date.now()
+    const controller = new AbortController()
+    const call = { path, requestId: extra.requestId, controller }
+    runningCalls.add(call)
     const progressToken = extra._meta?.progressToken
     let progress = 0
     const progressTimer =
@@ -151,7 +174,7 @@ const createQuestdbMcpServer = (
       result = await session.callBrowserTool(
         name,
         args,
-        extra.signal,
+        AbortSignal.any([extra.signal, controller.signal]),
         conversationId,
       )
     } catch (err) {
@@ -160,6 +183,7 @@ const createQuestdbMcpServer = (
       throw err
     } finally {
       clearInterval(progressTimer)
+      runningCalls.delete(call)
     }
     // A failed call is the agent's to handle, like a query with a typo: WARN
     // with the reason, not ERROR.
@@ -201,6 +225,7 @@ export const startQuestdbMcpHttpServer = (
   stop: () => Promise<void>
 }> => {
   let allowedHosts: string[] = []
+  const runningCalls = new Set<RunningCall>()
 
   const handle = async (req: IncomingMessage, res: ServerResponse) => {
     // A DNS-rebinding page reaches 127.0.0.1 under its own host name.
@@ -234,7 +259,7 @@ export const startQuestdbMcpHttpServer = (
       req.headers.accept = accept
       req.rawHeaders.push("accept", accept)
     }
-    const server = createQuestdbMcpServer(config, route)
+    const server = createQuestdbMcpServer(config, route, path, runningCalls)
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: !acceptsEventStream,

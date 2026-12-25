@@ -766,6 +766,11 @@ describe("a tool call that takes long", () => {
     method: "tools/call",
     params: { name: "run_query", arguments: {} },
   })
+  const cancelMessage = (requestId: number | string) => ({
+    jsonrpc: "2.0",
+    method: "notifications/cancelled",
+    params: { requestId },
+  })
 
   it("starts its answer before the console has the result", async () => {
     // Given
@@ -835,6 +840,36 @@ describe("a tool call that takes long", () => {
   })
 
   it.each([
+    ["is stopped by its agent", {}],
+    ["runs into the time limit of its agent", { timeout: 200 }],
+  ])("stops only the call that %s", async (_case, options) => {
+    // Given two conversations whose agents number their requests alike
+    const { server, calls, cancelled, waitForCalls, answer } =
+      await startConsole()
+    const agentA = await connectAgent(server.urlFor("route-a"))
+    const agentB = await connectAgent(server.urlFor("route-b"))
+    const caller = new AbortController()
+    const results = [runQuery(agentA, { signal: caller.signal, ...options })]
+    await waitForCalls(1)
+    results.push(runQuery(agentB))
+    await waitForCalls(2)
+    results.push(runQuery(agentA))
+    await waitForCalls(3)
+
+    // When
+    if (!("timeout" in options)) caller.abort("stopped")
+
+    // Then the console stops that statement, and the others get their results
+    expect(await results[0]).toMatch(/^error: /)
+    await vi.waitFor(() => expect(cancelled()).toHaveLength(1))
+    answer(1, "rows of b")
+    answer(2, "more rows of a")
+    expect(await results[1]).toBe("rows of b")
+    expect(await results[2]).toBe("more rows of a")
+    expect(cancelled()).toEqual([calls()[0].requestId])
+  })
+
+  it.each([
     ["its agent closes the connection", "connection"],
     ["the server stops", "server"],
   ])("is stopped when %s", async (_case, closed) => {
@@ -881,5 +916,32 @@ describe("a tool call that takes long", () => {
       result: { content: [{ type: "text", text: "rows" }] },
     })
     expect(cancelled()).toEqual([])
+  })
+
+  it("goes on when a cancellation does not say which call it means", async () => {
+    // Given two clients of one conversation that use the same request ID
+    const { server, calls, cancelled, waitForCalls, answer } =
+      await startConsole()
+    const url = server.urlFor("route-a")
+    const responses = [await post(url, callMessage(0))]
+    await waitForCalls(1)
+    responses.push(await post(url, callMessage(0)))
+    await waitForCalls(2)
+
+    // When the ID names both calls, no call, or a call by another type of ID
+    for (const requestId of [0, 7, "0"])
+      expect((await post(url, cancelMessage(requestId))).status).toBe(202)
+
+    // Then both go on, and once one has ended, the ID names the other
+    answer(0, "rows")
+    expect(await answerOf(responses[0])).toMatchObject({
+      result: { content: [{ type: "text", text: "rows" }] },
+    })
+    expect(cancelled()).toEqual([])
+    await post(url, cancelMessage(0))
+    await vi.waitFor(() => expect(cancelled()).toEqual([calls()[1].requestId]))
+    expect(await answerOf(responses[1])).toMatchObject({
+      result: { isError: true },
+    })
   })
 })
