@@ -25,9 +25,9 @@ npx @questdb/mcp-server-questdb connect https://questdb.example.com
 ```
 
 `connect` needs a QuestDB whose Web Console supports agent chat, newer than
-Web Console 2.0.7. If the console is older, `connect` warns after you accept
-the connection that the Web Console does not support agent chat; update
-QuestDB to use it.
+Web Console 2.0.7. If the agent does not work in the AI Assistant a few
+seconds after the console connects, `connect` tells you what to do: accept the
+connection dialog or, if there is none, update QuestDB.
 
 It asks which agent to run, with the agents you already use first and your
 last choice preselected. `--agent codex` skips the question; a script must

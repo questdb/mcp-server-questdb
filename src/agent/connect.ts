@@ -61,17 +61,18 @@ export const mcpAuthorizationFor = (
   return "Bearer ${QUESTDB_CONSOLE_AGENT_TOKEN}"
 }
 
-// How long a console that paired has to send its first agent chat frame. A
-// console with agent chat sends its model and effort (agent_settings) as soon
-// as it pairs; an older one ignores the agent in hello_ack and sends none.
+// How long a console that paired stays silent before connect says what to do.
+// A console with agent chat sends its model and effort (agent_settings) once
+// the user accepts the agent, which can be after it pairs; an older one ignores
+// the agent in hello_ack and sends none.
 export const CONSOLE_AGENT_CHAT_WAIT_MS = 5_000
 
-// Passes `channel` on, and reports whether each console that pairs supports
-// agent chat, only when that differs from the last report. A console that
+// Passes `channel` on, and reports whether each console that pairs has sent an
+// agent chat frame, only when that differs from the last report. A console that
 // reconnects after it did is not asked again.
 export const watchConsoleAgentChat = (
   channel: AgentChannel,
-  report: (supported: boolean) => void,
+  report: (answered: boolean) => void,
 ): AgentChannel & { stop: () => void } => {
   let reported: boolean | null = null
   let timer: ReturnType<typeof setTimeout> | null = null
@@ -80,11 +81,11 @@ export const watchConsoleAgentChat = (
     if (timer) clearTimeout(timer)
     timer = null
   }
-  const update = (supported: boolean) => {
+  const update = (answered: boolean) => {
     stopWaiting()
-    if (stopped || reported === supported) return
-    reported = supported
-    report(supported)
+    if (stopped || reported === answered) return
+    reported = answered
+    report(answered)
   }
   return {
     info: channel.info,
@@ -260,13 +261,14 @@ export const runConnect = async (
     })
     chat = startedChat
     activeChat = startedChat
-    const channel = watchConsoleAgentChat(startedChat, (supported) =>
+    const channel = watchConsoleAgentChat(startedChat, (answered) =>
       printLines(
-        supported
+        answered
           ? [`Connected: ${label} works in the Web Console's AI Assistant.`]
           : [
-              `This Web Console does not support agent chat, so ${label} cannot work in its AI Assistant.`,
-              "Update QuestDB to a version whose Web Console supports agent chat, then open the link again.",
+              `${label} does not work in the AI Assistant yet.`,
+              "If the Web Console shows a connection dialog, accept it.",
+              "If it shows no dialog, it does not support agent chat. Update QuestDB, then open the link again.",
             ],
       ),
     )
