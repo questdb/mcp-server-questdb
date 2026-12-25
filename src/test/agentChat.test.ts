@@ -1718,7 +1718,7 @@ describe("AgentChat", () => {
     const endC2 = await waitFor(outbox, turnEnd("c2"))
     expect(endC2.result).toMatchObject({
       outcome: "completed",
-      modelName: "Deep",
+      modelName: "Fast",
     })
     const configAfterC2 = configOf(outbox, "c2")
     expect(configAfterC2?.model?.choices.map(({ value }) => value)).toEqual([
@@ -2409,7 +2409,8 @@ describe("AgentChat", () => {
   })
 
   // An agent whose effort levels depend on the model: Deep, its default, has
-  // two and Lite one. Its sessions have a model each, or all share one. They
+  // two, Lite one and Pro three. Its sessions have a model each, or all share
+  // one. They
   // start on High, and a switch lowers them to Low.
   const installAgentWithLevels = ({
     sharesModel = false,
@@ -2425,7 +2426,9 @@ describe("AgentChat", () => {
     const levels: Record<string, string[]> = {
       deep: ["low", "high"],
       lite: ["low"],
+      pro: ["low", "high", "max"],
     }
+    const own = { defaultModel: "deep", failsToStart: false }
     const models: string[] = []
     const modelOf = (sessionId: string) =>
       sharesModel ? 0 : Number(sessionId.slice(2))
@@ -2449,6 +2452,7 @@ describe("AgentChat", () => {
       .agent()
       .onRequest("initialize", async () => {
         await startup
+        if (own.failsToStart) throw new Error("Invalid configuration")
         return {
           protocolVersion: acp.PROTOCOL_VERSION,
           agentCapabilities: { sessionCapabilities: { resume: {} } },
@@ -2456,7 +2460,7 @@ describe("AgentChat", () => {
       })
       .onRequest("session/new", () => {
         const sessionId = `s-${opened++}`
-        const model = (models[modelOf(sessionId)] ??= "deep")
+        const model = (models[modelOf(sessionId)] ??= own.defaultModel)
         return { sessionId, configOptions: configOptions(model) }
       })
       .onRequest("session/resume", ({ params }) =>
@@ -2486,7 +2490,7 @@ describe("AgentChat", () => {
       onTestFinished(() => transport.mockRestore())
     }
     install()
-    return { answeredOn, models }
+    return { answeredOn, models, own }
   }
 
   const chooseModel = (chat: AgentChat, model: string) =>
@@ -2619,6 +2623,94 @@ describe("AgentChat", () => {
       expect(outbox.filter(isReady).at(-1)?.config).toMatchObject({
         model: { current: "deep" },
         effort: { current: "high" },
+      })
+    },
+  )
+
+  const answered = async (
+    { chat, outbox }: Pick<Harness, "chat" | "outbox">,
+    conversationId: string,
+  ) => {
+    outbox.length = 0
+    prompt(chat, conversationId, "hello")
+    await waitFor(outbox, turnEnd(conversationId))
+  }
+
+  it.each<{
+    after: string
+    failsToStart?: boolean
+    steps: (
+      harness: Harness,
+      agent: ReturnType<typeof installAgentWithLevels>,
+    ) => Promise<void>
+    expected: { model: string; levels: string[] }
+  }>([
+    {
+      after: "an older conversation is used once the agent's default changed",
+      steps: async (harness, { own }) => {
+        await answered(harness, "c1")
+        own.defaultModel = "lite"
+        await answered(harness, "c2")
+        await answered(harness, "c1")
+      },
+      expected: { model: "lite", levels: ["low"] },
+    },
+    {
+      after: "a browser without a picked model follows one that picked Lite",
+      steps: async (harness) => {
+        chooseModel(harness.chat, "lite")
+        await answered(harness, "c1")
+        harness.chat.onBrowserDetached()
+        harness.chat.onBrowserAttached(false)
+        setEffort(harness.chat)
+      },
+      expected: { model: "deep", levels: ["low", "high"] },
+    },
+    {
+      after: "one model is picked after another",
+      steps: async (harness) => {
+        await answered(harness, "c1")
+        for (const model of ["lite", "pro"]) {
+          chooseModel(harness.chat, model)
+          await vi.waitFor(() =>
+            expect(configOf(harness.outbox, "c1")?.model?.current).toBe(model),
+          )
+        }
+      },
+      expected: { model: "pro", levels: ["low", "high", "max"] },
+    },
+    {
+      after: "a saved conversation is used once a failed start is fixed",
+      failsToStart: true,
+      steps: async (harness, { models, own }) => {
+        await vi.waitFor(() =>
+          expect(harness.outbox.at(-1)).toMatchObject({ state: "error" }),
+        )
+        own.failsToStart = false
+        models[9] = "lite"
+        await harness.store.compareAndSet("c1", undefined, {
+          sessionId: "s-9",
+          instructionsPending: false,
+        })
+        await answered(harness, "c1")
+      },
+      expected: { model: "lite", levels: ["low"] },
+    },
+  ])(
+    "reports what a new conversation starts with after $after",
+    async ({ failsToStart = false, steps, expected }) => {
+      const agent = installAgentWithLevels()
+      agent.own.failsToStart = failsToStart
+      const harness = await startChat({
+        launch: { processPerConversation: failsToStart },
+      })
+      await steps(harness, agent)
+      await vi.waitFor(() => {
+        const config = harness.outbox.filter(isReady).at(-1)?.config
+        expect({
+          model: config?.model?.current,
+          levels: config?.effort?.choices.map(({ value }) => value),
+        }).toEqual(expected)
       })
     },
   )
