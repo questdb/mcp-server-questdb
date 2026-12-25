@@ -2139,7 +2139,7 @@ describe("BridgeSession — agent channel", () => {
 
       // Then each state is printed once
       expect(print.mock.calls.map(([lines]) => lines.join(" "))).toEqual(
-        printed.map((line) => expect.stringMatching(line)),
+        printed.map((line) => expect.stringMatching(line) as string),
       )
     },
   )
