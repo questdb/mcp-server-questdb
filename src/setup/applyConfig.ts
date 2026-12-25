@@ -6,21 +6,38 @@ import { SERVER_NAME } from "./agents.js"
 import {
   execCodex,
   getCodexServer,
+  isCodexNotFound,
   putCodexServer,
+  sameCodexEntry,
+  stringEnv,
   type ExecFn,
 } from "./codexCli.js"
 import {
-  readRawFile,
+  getJsonServerEntry,
+  readRawFileOrNull,
   upsertJsonServer,
   writeRawFile,
 } from "./configWriter.js"
 
-export type ApplyResult = {
-  agent: string
-  path: string
-  status: "configured" | "reconfigured" | "failed"
-  error?: string
-}
+type EntryChange =
+  // Nothing was there, and nothing was added.
+  | { kind: "absent" }
+  | { kind: "added" }
+  | { kind: "current" }
+  // `before` is the old entry as JSON.
+  | { kind: "updated"; before: string; entry: Record<string, unknown> }
+  // Codex's own CLI dropped the user's settings named in `lost`.
+  | {
+      kind: "overwritten"
+      before: string
+      entry: Record<string, unknown>
+      lost: string[]
+    }
+
+export type EntryResult = { path: string } & (
+  | EntryChange
+  | { kind: "failed"; error: string; codexNotFound: boolean }
+)
 
 const pathExists = async (p: string): Promise<boolean> => {
   try {
@@ -51,52 +68,91 @@ export const detectInstalledAgents = async (
 }
 
 // First candidate that already exists, else the first (canonical) one.
-export const resolveConfigPath = async (candidates: string[]): Promise<string> => {
+export const resolveConfigPath = async (
+  candidates: string[],
+): Promise<string> => {
   for (const candidate of candidates) {
     if (await pathExists(candidate)) return candidate
   }
   return candidates[0]
 }
 
-export const applyAgentConfig = async (
+const writeJsonEntry = async (
   agent: AgentConfig,
-  env: BridgeEnv,
+  path: string,
+  chosenEnv: BridgeEnv | null,
+): Promise<EntryChange> => {
+  const raw = await readRawFileOrNull(path)
+  const existing =
+    raw === null ? null : getJsonServerEntry(raw, agent.configKey, SERVER_NAME)
+  if (!existing && !chosenEnv) return { kind: "absent" }
+  // Read only the key this agent honors (agents.ts envKey) — a stray inert
+  // `env`/`environment` must not shadow or activate the live one.
+  const env = chosenEnv ?? stringEnv(existing?.[agent.envKey]) ?? {}
+  const entry = agent.buildEntry(env, existing ?? undefined)
+  const content = upsertJsonServer(
+    raw ?? "",
+    agent.configKey,
+    SERVER_NAME,
+    entry,
+  )
+  if (content === raw) return { kind: "current" }
+  await writeRawFile(path, content)
+  return existing
+    ? { kind: "updated", before: JSON.stringify(existing), entry }
+    : { kind: "added" }
+}
+
+// Read and write go through the codex CLI (`mcp get --json` / `mcp add`),
+// which owns config.toml and validates it before writing. `mcp add` replaces
+// the whole entry, so one that already starts the same way is left alone.
+const writeCodexEntry = async (
+  agent: AgentConfig,
+  path: string,
+  chosenEnv: BridgeEnv | null,
+  exec: ExecFn,
+): Promise<EntryChange> => {
+  // Codex requires an explicitly configured CODEX_HOME to exist.
+  if (chosenEnv && process.env.CODEX_HOME)
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  const existing = await getCodexServer(SERVER_NAME, exec)
+  if (!existing && !chosenEnv) return { kind: "absent" }
+  const entry = agent.buildEntry(chosenEnv ?? existing?.env ?? {})
+  if (existing && sameCodexEntry(existing, entry)) return { kind: "current" }
+  await putCodexServer(SERVER_NAME, entry, exec)
+  return existing
+    ? {
+        kind: "overwritten",
+        before: existing.text,
+        entry,
+        lost: existing.settings,
+      }
+    : { kind: "added" }
+}
+
+// How the `questdb` server starts is wholly ours: the entry gets the launch of
+// this CLI's version, no matter what launched it before (range pins, corrupted
+// specs, node_modules paths). Its other fields are the user's. Everything else
+// in the config file, including bridge references outside the `questdb` entry,
+// is not ours to touch. Without `chosenEnv` the entry keeps its own env, where
+// users hand-add debug vars, and a missing entry is not added.
+export const writeAgentEntry = async (
+  agent: AgentConfig,
+  chosenEnv: BridgeEnv | null,
   codexExec: ExecFn = execCodex,
-): Promise<ApplyResult> => {
-  const entry = agent.buildEntry(env)
+): Promise<EntryResult> => {
   const path = await resolveConfigPath(agent.configPaths)
   try {
-    if (agent.format === "codex-cli") {
-      // Codex requires an explicitly configured CODEX_HOME to exist.
-      if (process.env.CODEX_HOME)
-        await mkdir(dirname(path), { recursive: true, mode: 0o700 })
-      const existing = await getCodexServer(SERVER_NAME, codexExec)
-      await putCodexServer(SERVER_NAME, entry, codexExec)
-      return {
-        agent: agent.displayName,
-        path,
-        status: existing !== null ? "reconfigured" : "configured",
-      }
-    }
-    const raw = await readRawFile(path)
-    const { content, alreadyExists } = upsertJsonServer(
-      raw,
-      agent.configKey,
-      SERVER_NAME,
-      entry,
-    )
-    await writeRawFile(path, content)
-    return {
-      agent: agent.displayName,
-      path,
-      status: alreadyExists ? "reconfigured" : "configured",
-    }
+    const change = await (agent.format === "codex-cli"
+      ? writeCodexEntry(agent, path, chosenEnv, codexExec)
+      : writeJsonEntry(agent, path, chosenEnv))
+    return { path, ...change }
   } catch (err) {
     return {
-      agent: agent.displayName,
       path,
-      status: "failed",
+      kind: "failed",
       error: err instanceof Error ? err.message : String(err),
+      codexNotFound: isCodexNotFound(err),
     }
   }
 }

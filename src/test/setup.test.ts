@@ -6,8 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { parseCli } from "../cli.js"
 import { ALL_AGENT_IDS } from "../agent/agentPresets.js"
 import { buildAgents, BRIDGE_PACKAGE_SPEC } from "../setup/agents.js"
-import { applyAgentConfig, resolveConfigPath } from "../setup/applyConfig.js"
-import { agentFlagOf } from "../setup/runSetup.js"
+import { resolveConfigPath, writeAgentEntry } from "../setup/applyConfig.js"
+import { agentFlagOf, setupLabelOf } from "../setup/runSetup.js"
 import type { ExecFn, ExecResult } from "../setup/codexCli.js"
 import {
   buildBridgeEnv,
@@ -316,17 +316,11 @@ describe("upsertJsonServer", () => {
   it("creates the section on an empty file", () => {
     // Given an empty file
     // When upserting our server
-    const { content, alreadyExists } = upsertJsonServer(
-      "",
-      "mcpServers",
-      "questdb",
-      {
-        command: "npx",
-      },
-    )
+    const content = upsertJsonServer("", "mcpServers", "questdb", {
+      command: "npx",
+    })
 
     // Then a fresh section is written
-    expect(alreadyExists).toBe(false)
     expect(JSON.parse(content)).toEqual({
       mcpServers: { questdb: { command: "npx" } },
     })
@@ -338,17 +332,11 @@ describe("upsertJsonServer", () => {
       '{ "$schema": "x", "mcpServers": { "other": { "command": "other" } } }'
 
     // When upserting our server
-    const { content, alreadyExists } = upsertJsonServer(
-      existing,
-      "mcpServers",
-      "questdb",
-      {
-        command: "npx",
-      },
-    )
+    const content = upsertJsonServer(existing, "mcpServers", "questdb", {
+      command: "npx",
+    })
 
     // Then the sibling and the key survive alongside ours
-    expect(alreadyExists).toBe(false)
     expect(JSON.parse(content)).toEqual({
       $schema: "x",
       mcpServers: { other: { command: "other" }, questdb: { command: "npx" } },
@@ -368,7 +356,7 @@ describe("upsertJsonServer", () => {
     ].join("\n")
 
     // When upserting our server
-    const { content } = upsertJsonServer(existing, "mcpServers", "questdb", {
+    const content = upsertJsonServer(existing, "mcpServers", "questdb", {
       command: "npx",
     })
 
@@ -378,22 +366,16 @@ describe("upsertJsonServer", () => {
     expect(content).toContain('"other"')
   })
 
-  it("is idempotent and reports alreadyExists on a re-upsert", () => {
+  it("is idempotent on a re-upsert", () => {
     // Given a config that already has our server
     const entry = { command: "npx", args: ["-y", "@questdb/mcp-bridge"] }
     const first = upsertJsonServer("", "mcpServers", "questdb", entry)
 
     // When upserting the same entry again
-    const second = upsertJsonServer(
-      first.content,
-      "mcpServers",
-      "questdb",
-      entry,
-    )
+    const second = upsertJsonServer(first, "mcpServers", "questdb", entry)
 
-    // Then it reports a reconfigure and the config is unchanged
-    expect(second.alreadyExists).toBe(true)
-    expect(JSON.parse(second.content)).toEqual(JSON.parse(first.content))
+    // Then the config is unchanged
+    expect(second).toBe(first)
   })
 
   it("refuses to touch a structurally invalid file", () => {
@@ -418,13 +400,13 @@ describe("upsertJsonServer", () => {
     expect(() => {
       content = upsertJsonServer(jsonc, "mcpServers", "questdb", {
         command: "npx",
-      }).content
+      })
     }).not.toThrow()
     expect(content).toContain('"questdb"')
   })
 })
 
-describe("applyAgentConfig — codex CLI delegation", () => {
+describe("writeAgentEntry — codex CLI delegation", () => {
   const fakeCodex = (
     results: ExecResult[],
   ): { exec: ExecFn; calls: string[][] } => {
@@ -449,14 +431,20 @@ describe("applyAgentConfig — codex CLI delegation", () => {
     stdout: "Added global MCP server 'questdb'.\n",
     stderr: "",
   }
-  const existing: ExecResult = {
+  const existing = (
+    spec: string,
+    settings: Record<string, unknown>,
+  ): ExecResult => ({
     code: 0,
     stdout: JSON.stringify({
       name: "questdb",
-      transport: { type: "stdio", command: "npx", args: ["-y", "old"] },
+      enabled: true,
+      transport: { type: "stdio", command: "npx", args: ["-y", spec] },
+      enabled_tools: null,
+      ...settings,
     }),
     stderr: "",
-  }
+  })
 
   it("creates a fresh custom CODEX_HOME before invoking Codex", async () => {
     const dir = join(makeTempDir(), "codex")
@@ -467,24 +455,24 @@ describe("applyAgentConfig — codex CLI delegation", () => {
         ? { code: 1, stdout: "", stderr: "No MCP server named questdb" }
         : { code: 0, stdout: "", stderr: "" }
     }
-    expect((await applyAgentConfig(buildAgents().codex, {}, exec)).status).toBe(
-      "configured",
+    expect((await writeAgentEntry(buildAgents().codex, {}, exec)).kind).toBe(
+      "added",
     )
   })
 
-  it("PUTs via `codex mcp add` and reports configured on a fresh setup", async () => {
+  it("PUTs via `codex mcp add` on a fresh setup", async () => {
     // Given codex has no questdb server yet
     const { exec, calls } = fakeCodex([absent, added])
 
     // When applying with an env override
-    const res = await applyAgentConfig(
+    const res = await writeAgentEntry(
       buildAgents().codex,
       { CONSOLE_ORIGIN: "http://x" },
       exec,
     )
 
     // Then the entry is added through the codex CLI with the env re-passed
-    expect(res.status).toBe("configured")
+    expect(setupLabelOf(res)).toBe("configured")
     expect(calls[1]).toEqual([
       "mcp",
       "add",
@@ -498,15 +486,38 @@ describe("applyAgentConfig — codex CLI delegation", () => {
     ])
   })
 
-  it("reports reconfigured when a questdb entry already existed", async () => {
-    // Given codex already has a questdb server
-    const { exec } = fakeCodex([existing, added])
+  it.each([
+    [{}, "configured (overwritten)"],
+    [
+      { enabled: false, enabled_tools: ["run_query"], tool_timeout_sec: 120 },
+      "configured (overwritten; removed enabled, enabled_tools, tool_timeout_sec)",
+    ],
+  ])(
+    "says what Codex's own CLI drops from an entry with %j",
+    async (settings, label) => {
+      // Given codex has an entry that starts another version
+      const { exec } = fakeCodex([existing("old", settings), added])
+
+      // When applying
+      const res = await writeAgentEntry(buildAgents().codex, {}, exec)
+
+      // Then the overwrite and the settings it cost are reported
+      expect(setupLabelOf(res)).toBe(label)
+    },
+  )
+
+  it("leaves a Codex entry alone that already starts the same way", async () => {
+    // Given an entry of this version that the user limited
+    const { exec, calls } = fakeCodex([
+      existing(BRIDGE_PACKAGE_SPEC, { enabled_tools: ["run_query"] }),
+    ])
 
     // When applying
-    const res = await applyAgentConfig(buildAgents().codex, {}, exec)
+    const res = await writeAgentEntry(buildAgents().codex, {}, exec)
 
-    // Then the overwrite is reported as a reconfigure
-    expect(res.status).toBe("reconfigured")
+    // Then `codex mcp add`, which would drop the limit, does not run
+    expect(setupLabelOf(res)).toBe("configured")
+    expect(calls).toEqual([["mcp", "get", "questdb", "--json"]])
   })
 
   it("reports failed when the codex CLI errors", async () => {
@@ -516,11 +527,34 @@ describe("applyAgentConfig — codex CLI delegation", () => {
     ])
 
     // When applying
-    const res = await applyAgentConfig(buildAgents().codex, {}, exec)
+    const res = await writeAgentEntry(buildAgents().codex, {}, exec)
 
     // Then nothing is reported as written
-    expect(res.status).toBe("failed")
-    expect(res.error).toContain("codex mcp get")
+    expect(res.kind).toBe("failed")
+    if (res.kind === "failed") expect(res.error).toContain("codex mcp get")
+  })
+})
+
+describe("writeAgentEntry — JSON files", () => {
+  it("adds an entry, updates its launch and leaves one that is right", async () => {
+    // Given Cursor without a config, then with an old entry the user limited
+    const path = join(makeTempDir(), "mcp.json")
+    const cursor = { ...buildAgents().cursor, configPaths: [path] }
+    const env = { MCP_BRIDGE_PORT: "9123" }
+    const old = { command: "npx", args: ["-y", "old"], enabledTools: ["a"] }
+
+    // When setup runs on each, then once more
+    const fresh = await writeAgentEntry(cursor, env)
+    writeFileSync(path, JSON.stringify({ mcpServers: { questdb: old } }))
+    const again = await writeAgentEntry(cursor, env)
+    const same = await writeAgentEntry(cursor, env)
+
+    // Then only a changed entry is called updated
+    expect([fresh, again, same].map(setupLabelOf)).toEqual([
+      "configured",
+      "configured (updated)",
+      "configured",
+    ])
   })
 })
 

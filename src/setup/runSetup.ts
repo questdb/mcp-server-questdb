@@ -16,7 +16,11 @@ import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { brand, gray, green, red, renderBanner } from "./banner.js"
 import { armFastEscape, BACK, confirmBack, text } from "./prompts.js"
 import { buildAgents, type AgentConfig, type AgentId } from "./agents.js"
-import { applyAgentConfig, detectInstalledAgents } from "./applyConfig.js"
+import {
+  detectInstalledAgents,
+  writeAgentEntry,
+  type EntryResult,
+} from "./applyConfig.js"
 import {
   buildBridgeEnv,
   DEFAULT_PORT_LABEL,
@@ -117,6 +121,14 @@ const printReview = (
 export const agentFlagOf = (selectedIds: AgentId[]): string =>
   selectedIds.length === 1 ? ` --agent ${agentFlag(selectedIds[0])}` : ""
 
+// What setup did with an agent's entry, after the agent's name.
+export const setupLabelOf = (result: EntryResult): string => {
+  if (result.kind === "updated") return "configured (updated)"
+  if (result.kind !== "overwritten") return "configured"
+  const lost = result.lost.length ? `; removed ${result.lost.join(", ")}` : ""
+  return `configured (overwritten${lost})`
+}
+
 export const runSetup = async (): Promise<number> => {
   if (!process.stdin.isTTY) {
     process.stderr.write(
@@ -209,19 +221,16 @@ export const runSetup = async (): Promise<number> => {
       out("\n")
       let anyFail = false
       for (const id of selectedIds) {
-        const res = await applyAgentConfig(agents[id], env)
-        if (res.status === "failed") {
+        const { displayName } = agents[id]
+        const res = await writeAgentEntry(agents[id], env)
+        if (res.kind === "failed") {
           anyFail = true
           out(
-            `  ${red("✖")} ${res.agent}: ${res.error}\n    ${gray(res.path)}\n\n`,
+            `  ${red("✖")} ${displayName}: ${res.error}\n    ${gray(res.path)}\n\n`,
           )
         } else {
-          const label =
-            res.status === "reconfigured"
-              ? "configured (overwritten)"
-              : "configured"
           out(
-            `  ${green("✔")} ${res.agent} ${label}\n    ${gray(res.path)}\n\n`,
+            `  ${green("✔")} ${displayName} ${setupLabelOf(res)}\n    ${gray(res.path)}\n\n`,
           )
         }
       }

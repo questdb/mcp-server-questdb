@@ -227,6 +227,7 @@ describe("sameCodexEntry", () => {
     command: "npx",
     args: ["-y", "@questdb/mcp-bridge@0.2.0"],
     env: { CONSOLE_ORIGIN: "http://x" },
+    settings: [],
     text: "",
   }
 

@@ -1,24 +1,9 @@
 import { BRIDGE_PACKAGE, LEGACY_BRIDGE_PACKAGE } from "../bridgePackage.js"
 import { setupCommand, shellNote } from "../distribution.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
-import { buildAgents, SERVER_NAME, type AgentConfig } from "./agents.js"
-import { resolveConfigPath } from "./applyConfig.js"
-import {
-  execCodex,
-  getCodexServer,
-  isCodexNotFound,
-  putCodexServer,
-  sameCodexEntry,
-  stringEnv,
-  type CodexServer,
-  type ExecFn,
-} from "./codexCli.js"
-import {
-  getJsonServerEntry,
-  readRawFileOrNull,
-  upsertJsonServer,
-  writeRawFile,
-} from "./configWriter.js"
+import { buildAgents, type AgentConfig } from "./agents.js"
+import { writeAgentEntry } from "./applyConfig.js"
+import type { ExecFn } from "./codexCli.js"
 
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
@@ -108,121 +93,37 @@ type AgentOutcome =
   | { agent: string; kind: "absent" }
   | { agent: string; kind: "failed"; path: string; error: string }
 
-// Codex path: same PUT semantics, but read and write go through the codex CLI
-// (`mcp get --json` / `mcp add`), which owns config.toml and validates it
-// before writing. A missing codex binary means the agent isn't installed —
-// "absent", like a missing config file for the JSON agents. Every other CLI
-// failure — broken config, codex too old for `--json` — surfaces as "failed",
-// never a blind write.
-const upgradeCodexAgent = async (
-  agent: AgentConfig,
-  exec: ExecFn,
-): Promise<AgentOutcome> => {
-  const path = await resolveConfigPath(agent.configPaths)
-  let existing: CodexServer | null
-  try {
-    existing = await getCodexServer(SERVER_NAME, exec)
-  } catch (err) {
-    if (isCodexNotFound(err))
-      return { agent: agent.displayName, kind: "absent" }
-    return {
-      agent: agent.displayName,
-      kind: "failed",
-      path,
-      error: err instanceof Error ? err.message : String(err),
-    }
-  }
-  if (existing === null) return { agent: agent.displayName, kind: "absent" }
-
-  const entry = agent.buildEntry(existing.env ?? {})
-  if (sameCodexEntry(existing, entry))
-    return { agent: agent.displayName, kind: "current", path }
-  try {
-    await putCodexServer(SERVER_NAME, entry, exec)
-  } catch (err) {
-    return {
-      agent: agent.displayName,
-      kind: "failed",
-      path,
-      error: err instanceof Error ? err.message : String(err),
-    }
-  }
-  return {
-    agent: agent.displayName,
-    kind: "updated",
-    from: describeOldPin(existing.text),
-    path,
-    ...bundlePathChange(existing.text, entry),
-  }
-}
-
-// PUT semantics: how the `questdb` server starts is wholly ours. When an entry
-// exists, it gets the exact launch setup would write today — pinned to this
-// CLI's version — no matter what launched it before (range pins, corrupted
-// specs, node_modules paths). The env block carries over: setup selected it,
-// and users hand-add debug vars there. Whether other fields stay is up to the
-// agent's buildEntry. Everything else in the config file, including bridge
-// references outside the `questdb` entry, is not ours to touch.
+// Pins an entry that is there to this CLI's version. A missing codex binary
+// means the agent isn't installed — "absent", like a missing config file for
+// the JSON agents. Every other failure — a config that can't be read, codex too
+// old for `--json` — may hide an entry that still pins the bridge, so it
+// surfaces as "failed".
 export const upgradeAgent = async (
-  agent: AgentConfig,
-  codexExec: ExecFn = execCodex,
+  config: AgentConfig,
+  codexExec?: ExecFn,
 ): Promise<AgentOutcome> => {
-  if (agent.format === "codex-cli") return upgradeCodexAgent(agent, codexExec)
-
-  const path = await resolveConfigPath(agent.configPaths)
-  let raw: string | null
-  try {
-    raw = await readRawFileOrNull(path)
-  } catch (err) {
-    // The file exists but couldn't be read (permissions, a directory in the
-    // path). It may still pin the bridge, so surface a failure rather than
-    // silently skipping it and exiting 0.
-    return {
-      agent: agent.displayName,
-      kind: "failed",
-      path,
-      error: err instanceof Error ? err.message : String(err),
-    }
-  }
-  if (raw === null) return { agent: agent.displayName, kind: "absent" }
-
-  let existing: Record<string, unknown> | null
-  try {
-    existing = getJsonServerEntry(raw, agent.configKey, SERVER_NAME)
-  } catch (err) {
-    return {
-      agent: agent.displayName,
-      kind: "failed",
-      path,
-      error: err instanceof Error ? err.message : String(err),
-    }
-  }
-  if (existing === null) return { agent: agent.displayName, kind: "absent" }
-
-  // Read only the key this agent honors (agents.ts envKey) — a stray inert
-  // `env`/`environment` must not shadow or activate the live one.
-  const env = stringEnv(existing[agent.envKey]) ?? {}
-  const entry = agent.buildEntry(env, existing)
-  const { content } = upsertJsonServer(raw, agent.configKey, SERVER_NAME, entry)
-  if (content === raw)
-    return { agent: agent.displayName, kind: "current", path }
-  try {
-    await writeRawFile(path, content)
-  } catch (err) {
-    return {
-      agent: agent.displayName,
-      kind: "failed",
-      path,
-      error: err instanceof Error ? err.message : String(err),
-    }
-  }
-  const existingText = JSON.stringify(existing)
-  return {
-    agent: agent.displayName,
-    kind: "updated",
-    from: describeOldPin(existingText),
-    path,
-    ...bundlePathChange(existingText, entry),
+  const result = await writeAgentEntry(config, null, codexExec)
+  const { path } = result
+  const agent = config.displayName
+  switch (result.kind) {
+    case "absent":
+    case "added":
+      return { agent, kind: "absent" }
+    case "current":
+      return { agent, kind: "current", path }
+    case "failed":
+      return result.codexNotFound
+        ? { agent, kind: "absent" }
+        : { agent, kind: "failed", path, error: result.error }
+    case "updated":
+    case "overwritten":
+      return {
+        agent,
+        kind: "updated",
+        from: describeOldPin(result.before),
+        path,
+        ...bundlePathChange(result.before, result.entry),
+      }
   }
 }
 

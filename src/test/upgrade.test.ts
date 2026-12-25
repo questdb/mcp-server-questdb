@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from "vitest"
 import { parseCli } from "../cli.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { buildAgents, type AgentConfig } from "../setup/agents.js"
+import { writeAgentEntry } from "../setup/applyConfig.js"
 import {
   codexNotFoundError,
   type ExecFn,
@@ -63,7 +64,7 @@ describe("describeOldPin", () => {
 })
 
 describe("upgradeAgent — PUT semantics", () => {
-  it("replaces a hand-written entry wholesale, carrying only env", async () => {
+  it("replaces how a hand-written entry starts, carrying only env", async () => {
     const path = tmpPath(
       "config.json",
       JSON.stringify({
@@ -232,33 +233,77 @@ describe("upgradeAgent — PUT semantics", () => {
     ],
     ["pi", { type: "http", ...remote }, { exposure: "direct", timeout: 9 }],
     ["pi", { ...remote, oauth: {}, auth: { provider: "a" } }, { cwd: "/a" }],
+    ["claude", oldLaunch, { timeout: 600_000 }],
+    ["claude", { type: "http", ...remote, headersHelper: "a" }, { timeout: 9 }],
+    ["cursor", oldLaunch, { enabledTools: ["a"], envFile: "/a/.env" }],
+    [
+      "cursor",
+      { ...remote, auth: { CLIENT_ID: "a" }, tls: {}, placement: "client" },
+      { enabledTools: ["a"] },
+    ],
+    ["gemini", oldLaunch, { includeTools: ["a"], trust: true, timeout: 9 }],
+    [
+      "gemini",
+      { httpUrl: "http://x/mcp", headers: {}, authProviderType: "a" },
+      { excludeTools: ["a"], description: "a" },
+    ],
   ] as const)(
     "changes only how the %s entry starts the server (from %j)",
     async (id, launch, userFields) => {
       // Given an entry the user limited by hand
-      const path = tmpPath(
-        "mcp.json",
-        JSON.stringify({
-          mcpServers: { questdb: { ...userFields, ...launch } },
-        }),
-      )
+      const config = JSON.stringify({
+        mcpServers: { questdb: { ...userFields, ...launch } },
+      })
+      const upgraded = at(agents[id], tmpPath("mcp.json", config))
+      const setUp = at(agents[id], tmpPath("mcp.json", config))
 
-      // When upgrading it
-      const agent = at(agents[id], path)
-      expect((await upgradeAgent(agent)).kind).toBe("updated")
+      // When upgrading it, or running setup again
+      expect((await upgradeAgent(upgraded)).kind).toBe("updated")
+      await writeAgentEntry(setUp, newLaunch.env)
 
       // Then it launches this version and the user's fields stay
-      const parsed = JSON.parse(readFileSync(path, "utf-8")) as {
-        mcpServers: { questdb: Record<string, unknown> }
-      }
+      const entryOf = (agent: AgentConfig) =>
+        (
+          JSON.parse(readFileSync(agent.configPaths[0], "utf-8")) as {
+            mcpServers: { questdb: Record<string, unknown> }
+          }
+        ).mcpServers.questdb
       const { env, ...bareLaunch } = newLaunch
-      expect(parsed.mcpServers.questdb).toEqual({
+      expect(entryOf(upgraded)).toEqual({
         ...userFields,
-        ...("command" in launch ? { ...bareLaunch, env } : bareLaunch),
+        ...("command" in launch ? newLaunch : bareLaunch),
       })
-      expect((await upgradeAgent(agent)).kind).toBe("current")
+      expect(entryOf(setUp)).toEqual({ ...userFields, ...bareLaunch, env })
+      expect((await upgradeAgent(upgraded)).kind).toBe("current")
     },
   )
+
+  it("keeps the timeout and folder of an OpenCode entry", async () => {
+    // Given a remote entry with fields the user added
+    const userFields = { timeout: 60_000, cwd: "/a" }
+    const config = JSON.stringify({
+      mcp: { questdb: { type: "remote", ...remote, oauth: {}, ...userFields } },
+    })
+    const upgraded = tmpPath("opencode.json", config)
+    const setUp = tmpPath("opencode.json", config)
+
+    // When upgrading it, or running setup again
+    await upgradeAgent(at(agents.opencode, upgraded))
+    await writeAgentEntry(at(agents.opencode, setUp), {})
+
+    // Then it launches this version and those fields stay
+    for (const path of [upgraded, setUp])
+      expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({
+        mcp: {
+          questdb: {
+            ...userFields,
+            type: "local",
+            command: ["npx", "-y", SPEC],
+            enabled: true,
+          },
+        },
+      })
+  })
 
   // Codex is delegated to its own CLI: `codex mcp get --json` to read,
   // `codex mcp add` to PUT. These tests fake the exec; the real binary is

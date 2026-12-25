@@ -28,7 +28,8 @@ export type AgentConfig = {
   configPaths: string[]
   configKey: string
   envKey: "env" | "environment"
-  // `existing` is the entry that `upgrade` replaces.
+  // `existing` is the entry that is there. Codex's is not passed: its own CLI
+  // replaces it.
   buildEntry: (
     env: BridgeEnv,
     existing?: Record<string, unknown>,
@@ -69,17 +70,20 @@ export const buildAgents = (
     ...(hasEnv(env) ? { env } : {}),
   })
   // Only how the server starts is ours. The other fields, like tool limits,
-  // are the user's. `transportKeys` are the fields the agent documents for
-  // choosing the transport or reaching a remote server: none can stay next to
-  // a command.
+  // are the user's. `launchKeys` are the fields the agent documents for
+  // choosing the transport or reaching a remote server, which can't stay next
+  // to a command, and other agents' names for ours.
+  const userFieldsOf = (
+    existing: Record<string, unknown> = {},
+    launchKeys: string[],
+  ) =>
+    Object.fromEntries(
+      Object.entries(existing).filter(([key]) => !launchKeys.includes(key)),
+    )
   const keepUserFields =
     (transportKeys: string[]): AgentConfig["buildEntry"] =>
-    (env, existing = {}) => ({
-      ...Object.fromEntries(
-        Object.entries(existing).filter(
-          ([key]) => !transportKeys.includes(key),
-        ),
-      ),
+    (env, existing) => ({
+      ...userFieldsOf(existing, [...transportKeys, "environment"]),
       env: undefined,
       ...jsonStdioEntry(env),
     })
@@ -100,7 +104,13 @@ export const buildAgents = (
       configPaths: [claudeGlobalConfigPath()],
       configKey: "mcpServers",
       envKey: "env",
-      buildEntry: jsonStdioEntry,
+      buildEntry: keepUserFields([
+        "type",
+        "url",
+        "headers",
+        "headersHelper",
+        "oauth",
+      ]),
       detectPaths: [claudeGlobalConfigPath(), claudeConfigDir()],
     },
     codex: {
@@ -124,7 +134,14 @@ export const buildAgents = (
       configPaths: [join(homedir(), ".cursor", "mcp.json")],
       configKey: "mcpServers",
       envKey: "env",
-      buildEntry: jsonStdioEntry,
+      buildEntry: keepUserFields([
+        "type",
+        "url",
+        "headers",
+        "auth",
+        "tls",
+        "placement",
+      ]),
       detectPaths: [join(homedir(), ".cursor")],
     },
     antigravity: {
@@ -158,10 +175,11 @@ export const buildAgents = (
       ],
       configKey: "mcp",
       envKey: "environment",
-      buildEntry: (env) => ({
+      buildEntry: (env, existing) => ({
+        ...userFieldsOf(existing, ["url", "headers", "oauth", "args", "env"]),
         type: "local",
         command: [spec.command, ...spec.args],
-        ...(hasEnv(env) ? { environment: env } : {}),
+        environment: hasEnv(env) ? env : undefined,
         enabled: true,
       }),
       detectPaths: [join(homedir(), ".config", "opencode")],
@@ -199,7 +217,17 @@ export const buildAgents = (
       configPaths: [join(homedir(), ".gemini", "settings.json")],
       configKey: "mcpServers",
       envKey: "env",
-      buildEntry: jsonStdioEntry,
+      buildEntry: keepUserFields([
+        "type",
+        "url",
+        "httpUrl",
+        "headers",
+        "tcp",
+        "oauth",
+        "authProviderType",
+        "targetAudience",
+        "targetServiceAccount",
+      ]),
       detectPaths: [join(homedir(), ".gemini", "settings.json")],
     },
   }

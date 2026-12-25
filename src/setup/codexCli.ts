@@ -119,8 +119,18 @@ export type CodexServer = {
   command: string | null
   args: string[]
   env?: Record<string, string>
+  // The names of the user's settings that `codex mcp add` drops.
+  settings: string[]
   text: string
 }
+
+const DROPPED_SETTINGS = [
+  "enabled_tools",
+  "disabled_tools",
+  "startup_timeout_sec",
+  "tool_timeout_sec",
+  "cwd",
+]
 
 // The configured `name` server as codex sees it, or null when absent.
 // Absence is recognized by codex's error message; if a future codex rewords
@@ -152,12 +162,17 @@ export const getCodexServer = async (
       ? parsed.transport
       : parsed
   const t = (transport ?? {}) as Record<string, unknown>
+  const server = { ...(parsed as Record<string, unknown> | null), ...t }
   return {
     command: typeof t.command === "string" ? t.command : null,
     args: Array.isArray(t.args)
       ? t.args.filter((a): a is string => typeof a === "string")
       : [],
     env: stringEnv(t.env),
+    settings: [
+      ...(server.enabled === false ? ["enabled"] : []),
+      ...DROPPED_SETTINGS.filter((name) => server[name] != null),
+    ],
     text: JSON.stringify(transport ?? parsed),
   }
 }

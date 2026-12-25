@@ -137,6 +137,13 @@ console, run the matching version: `npx @questdb/mcp-server-questdb@<version> se
 For versions earlier than 0.3.0, use the former package name instead:
 `npx @questdb/mcp-bridge@<version> setup`.
 
+You can run `setup` again to change these settings. `setup` and `upgrade`
+change only how an existing `questdb` entry starts the MCP server, and keep the
+other fields you added, like tool limits. Codex is the exception: its own
+`codex mcp add` replaces the whole entry when the version or a setting changes,
+which drops tool limits and timeouts. `setup` names the ones it removed, so you
+can add them to `config.toml` again.
+
 ### Manual setup
 
 Or add it to your MCP client's config by hand (e.g. `~/.claude/.mcp.json`):
@@ -182,7 +189,7 @@ involved), so moving or deleting that exact path will prevent the MCP server
 from starting. To switch versions, put the matching bundle beside the current
 one and run `node /permanent/absolute/path/mcp-server-questdb-<new-version>.mjs upgrade`;
 it re-points your agent configs at the new file while keeping env
-settings and the `tools` of GitHub Copilot. If a configured file was already
+settings and, except in Codex, the other fields you added. If a configured file was already
 moved, run `upgrade` from its new absolute path. `setup` and `upgrade` always write the install style of the
 binary you run: a bundle writes file-path configs; npx writes npx configs.
 
