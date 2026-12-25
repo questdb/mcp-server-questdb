@@ -182,8 +182,6 @@ type LiveSession = {
   instructionsPending: boolean
   // Whether it got what the chat told this agent before (see SessionMapping).
   hasHistory?: boolean
-  // The chat had no session before this one, so there is nothing it misses.
-  isFirstOfChat?: boolean
   // As the agent opened it. The effort can depend on the models a session had
   // before, so only the first change shows what a new session would use.
   asOpened?: boolean
@@ -1072,7 +1070,6 @@ export class AgentChat implements AgentChannel {
     )
     current().forNewChat = undefined
     if (session.asOpened) this.noteOpened(session)
-    session.isFirstOfChat = isNew
 
     const conflict = await store.compareAndSet(conversationId, saved, session)
     current()
@@ -1401,9 +1398,14 @@ export class AgentChat implements AgentChannel {
         error: null,
         acceptsImages: session.readsImages,
       })
+      // A command, like /review, is read only at the start of a message: it
+      // goes without history or instructions, which wait for the next one.
+      const isCommand =
+        msg.prompt[0]?.type === "text" && msg.prompt[0].text.startsWith("/")
       // The console skipped history that this session did not get. Request it
       // before running anything. A resumed session keeps its delivery state.
       if (
+        !isCommand &&
         msg.continuesSession &&
         session.instructionsPending &&
         !session.hasHistory
@@ -1425,10 +1427,6 @@ export class AgentChat implements AgentChannel {
             ? [{ type: "image", mimeType: block.mimeType, data: block.data }]
             : [],
       )
-      // A command, like /review, is read only at the start of a message;
-      // the instructions wait for the next one.
-      const isCommand =
-        msg.prompt[0]?.type === "text" && msg.prompt[0].text.startsWith("/")
       const sendingInstructions = session.instructionsPending && !isCommand
       if (sendingInstructions) {
         prompt.unshift({
@@ -1447,10 +1445,13 @@ export class AgentChat implements AgentChannel {
       this.config.log("INFO", "sending prompt to agent")
       turn.session = session
       turn.prompting = true
-      // A command goes without the history, which is only missing in a session
-      // that replaced another one.
-      const givesHistory = !isCommand || session.isFirstOfChat
-      if (session.instructionsPending && !session.hasHistory && givesHistory) {
+      // Without continuesSession, no history was left out. Only the console
+      // knows that: a chat without a saved session can still be an old one.
+      if (
+        session.instructionsPending &&
+        !session.hasHistory &&
+        !msg.continuesSession
+      ) {
         const { sessionId } = session
         session.hasHistory = true
         void this.config.store.compareAndSet(
