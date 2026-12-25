@@ -5882,7 +5882,7 @@ describe("AgentChat with a process per conversation", () => {
     const end1 = await waitFor(outbox, turnEnd("c1"))
     releaseWarm()
 
-    // Then status transitions to error instead of remaining wedged at starting
+    // Then status transitions to error
     expect(end1.result).toEqual({
       outcome: "failed",
       error: "Initialization timed out",

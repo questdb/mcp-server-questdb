@@ -1713,7 +1713,7 @@ describe("packageBinPath", () => {
       // When resolving Claude again
       const repaired = await resolveClaude(notify)
 
-      // Then adapterEntry triggers a clean reinstall instead of throwing TypeError
+      // Then adapterEntry triggers a clean reinstall
       expect(notify).toHaveBeenCalledWith(
         "Reinstalling the Claude Code ACP adapter because its executable is missing.",
       )
@@ -1740,7 +1740,7 @@ describe("packageBinPath", () => {
       // When resolving Claude again
       const repaired = await resolveClaude(notify)
 
-      // Then adapterEntry triggers a clean reinstall instead of throwing declares no executable
+      // Then adapterEntry triggers a clean reinstall
       expect(notify).toHaveBeenCalledWith(
         "Reinstalling the Claude Code ACP adapter because its executable is missing.",
       )

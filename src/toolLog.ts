@@ -4,7 +4,7 @@ import type { ToolResultPayload } from "./types.js"
 // line. The full content is logged at DEBUG.
 const MAX_REASON_CHARS = 500
 
-export type ToolResultSummaryOptions = {
+type ToolResultSummaryOptions = {
   omitReason?: boolean
 }
 

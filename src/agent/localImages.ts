@@ -43,7 +43,7 @@ const READ_CHUNK_BYTES = 64 * 1024
 const OPEN_FLAGS =
   constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
 
-export type LocalImageLimits = {
+type LocalImageLimits = {
   maxImages?: number
   maxBytes?: number
 }

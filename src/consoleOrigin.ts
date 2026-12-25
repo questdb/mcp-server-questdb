@@ -11,7 +11,7 @@ export class InvalidConsoleOriginError extends Error {
 const AUTHORITY_CREDENTIALS_RE =
   /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?(?:\/\/)?[^/?#\\]+@/
 
-export type UrlCredentialInspection = {
+type UrlCredentialInspection = {
   parsed: URL | null
   // Authority credentials detected either via WHATWG URL parsing or an
   // authority-userinfo prefix (including schemeless or unparseable forms).
