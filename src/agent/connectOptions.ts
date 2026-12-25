@@ -103,7 +103,7 @@ export const connectUsage = (launch: string): string =>
     -h, --help               Print this help and exit
 
   Advanced:
-    --agent-command "<cmd>"  Run another ACP agent instead of --agent
+    --agent-command "<cmd>"  ${describe("Run another ACP agent instead of --agent. A relative path starts at the workspace.")}
     --agent-name <name>      Name shown for that agent. Default: ${DEFAULT_AGENT_NAME}
     --port <n>               Fixed port for the console's connection.
                              Default: $MCP_BRIDGE_PORT, or a free one

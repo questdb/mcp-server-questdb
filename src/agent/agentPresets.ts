@@ -325,13 +325,17 @@ export const resolveAgentLaunch = async (
 ): Promise<AgentLaunch> => {
   if (choice.kind === "custom") {
     const { command } = choice.launch
-    const paths = /[\\/]/.test(command)
-      ? [resolveUserPath(command, context.workspace)]
+    const path = /[\\/]/.test(command)
+      ? resolveUserPath(command, context.workspace)
+      : undefined
+    const paths = path
+      ? [path]
       : pathFolders(process.env.PATH).map((dir) => join(dir, command))
     const found = paths.flatMap(executablePaths).find(executable)
+    const where = path && path !== command ? ` at ${path}` : ""
     if (!found)
       throw new AgentNotRunnable(
-        `Could not find the custom agent command '${command}'. Check the executable path and run connect again.`,
+        `Could not find the custom agent command '${command}'${where}. Check the executable path and run connect again.`,
       )
     return {
       ...choice.launch,

@@ -487,6 +487,37 @@ describe("parseConnectOptions", () => {
   })
 
   it.each([
+    ["./my-agent --acp", `'./my-agent' at ${resolve("/work/my-agent")}.`],
+    [
+      "tools/my-agent",
+      `'tools/my-agent' at ${resolve("/work/tools/my-agent")}.`,
+    ],
+    ["~/my-agent", `'~/my-agent' at ${join(homedir(), "my-agent")}.`],
+    [resolve("/none/my-agent"), `'${resolve("/none/my-agent")}'.`],
+    ["no-such-agent", "'no-such-agent'."],
+  ])("says where it looked for a missing %s", async (value, where) => {
+    // Given a custom command that is not there
+    const { agent, workspace } = connectOptionsOf([
+      "--workspace=/work",
+      "--agent-command",
+      value,
+    ])
+
+    // When connect looks for it
+    const launch = resolveAgentLaunch(agent!, {
+      workspace,
+      log: vi.fn(),
+      notify: vi.fn(),
+    })
+
+    // Then a path that starts at the workspace or the home folder is given
+    // in full
+    await expect(launch).rejects.toThrow(
+      `Could not find the custom agent command ${where} `,
+    )
+  })
+
+  it.each([
     ["~", homedir()],
     ["~/proj", join(homedir(), "proj")],
     ["~other/proj", resolve("/work", "~other/proj")],
@@ -756,6 +787,7 @@ describe("connectUsage", () => {
       "Asks when left out.",
       "--workspace <dir>",
       "--agent-command",
+      "A relative path starts at the workspace.",
       "--agent-name <name>",
       "--port <n>",
       "--no-open",

@@ -91,15 +91,15 @@ for custom agents launched with `--agent-command`. It keeps up to four
 processes, retiring idle ones first. A retired conversation resumes its
 session on the next message.
 
-| Argument                  | Description                                                                                    |
-| ------------------------- | ---------------------------------------------------------------------------------------------- |
-| `[console-url]`           | The Web Console's address. Default: `$CONSOLE_ORIGIN`, or `http://127.0.0.1:9000`.             |
-| `--agent <name>`          | The agent to run, from the table above. Asks when left out.                                    |
-| `--workspace <dir>`       | The folder the agent works in. Default: `~/.questdb/mcp-server/workspace`.                     |
-| `--agent-command "<cmd>"` | Advanced: run another ACP agent instead, named with `--agent-name <name>`.                     |
-| `--port <n>`              | Advanced: fixed port for the console's connection. Default: `$MCP_BRIDGE_PORT`, or a free one. |
-| `--no-open`               | Advanced: print the console link without opening it.                                           |
-| `-h`, `--help`            | Print these arguments and exit.                                                                |
+| Argument                  | Description                                                                                                         |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `[console-url]`           | The Web Console's address. Default: `$CONSOLE_ORIGIN`, or `http://127.0.0.1:9000`.                                  |
+| `--agent <name>`          | The agent to run, from the table above. Asks when left out.                                                         |
+| `--workspace <dir>`       | The folder the agent works in. Default: `~/.questdb/mcp-server/workspace`.                                          |
+| `--agent-command "<cmd>"` | Advanced: run another ACP agent instead, named with `--agent-name <name>`. A relative path starts at the workspace. |
+| `--port <n>`              | Advanced: fixed port for the console's connection. Default: `$MCP_BRIDGE_PORT`, or a free one.                      |
+| `--no-open`               | Advanced: print the console link without opening it.                                                                |
+| `-h`, `--help`            | Print these arguments and exit.                                                                                     |
 
 The QuestDB tools reach the agent as an MCP server named `questdb_console`
 on a loopback port, with a separate route per conversation. If you use an HTTP
