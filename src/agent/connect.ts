@@ -94,10 +94,8 @@ export const watchConsoleAgentChat = (
     `${label} is ready in the Web Console's AI Assistant, but has not loaded the QuestDB tools yet.`,
     "Some agents load them with your first message. This terminal tells you once it has them.",
   ]
-  // Whether it was told that the agent is ready, or works, since it last
-  // stopped working. A start while the tools keep failing is no news.
-  let toldReady = false
   let printed = ""
+  let printedError = false
   let timer: ReturnType<typeof setTimeout> | null = null
   let stopped = false
   const stopWaiting = () => {
@@ -122,22 +120,23 @@ export const watchConsoleAgentChat = (
       case "listed":
         return works
       case "unknown":
-        return toldReady ? null : isReady
+        // Started again after it worked: it loads them soon, as before.
+        return printed === works.join() ? null : isReady
       case "missing":
         return [
           `${label} answered without the QuestDB tools, so it cannot work with QuestDB.`,
           MISSING_TOOLS_HINT,
         ]
       case "failed":
-        return null
+        // The next message started it again, which is no news.
+        return printedError ? null : isReady
     }
   }
   const update = () => {
     const lines = linesNow()
     if (stopped || !lines || lines.join() === printed) return
-    if (lines === works || lines === isReady) toldReady = true
-    else if (printed === works.join()) toldReady = false
     printed = lines.join()
+    printedError = answered === true && status?.state === "error"
     print(lines)
   }
   const setAnswered = (value: boolean) => {

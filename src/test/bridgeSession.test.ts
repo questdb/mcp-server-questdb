@@ -2113,6 +2113,21 @@ describe("BridgeSession — agent channel", () => {
       ],
     },
     {
+      agent: "agent that stops before it loaded its QuestDB tools",
+      answers: true,
+      statuses: [
+        ["ready", "unknown"],
+        ["error", "unknown", "The agent stopped."],
+        ["starting", "unknown"],
+        ["ready", "unknown"],
+      ],
+      printed: [
+        /is ready .* has not loaded the QuestDB tools yet/,
+        /does not work.*The agent stopped\./,
+        /is ready .* has not loaded the QuestDB tools yet/,
+      ],
+    },
+    {
       agent: "agent whose QuestDB tools fail with every message",
       answers: true,
       statuses: [

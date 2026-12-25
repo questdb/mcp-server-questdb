@@ -1954,20 +1954,33 @@ describe("AgentChat", () => {
     expect(noticesOf(outbox, "c1")).toEqual([])
     expect(chat.toolsState).toBe("unknown")
 
-    // When it answers messages, also after it was started again
-    prompt(chat, "c2", "hello")
+    // When its first answer ends while the console is away, and it answers
+    // more messages for a new page, also after it was started again
+    chat.onBrowserDetached()
+    prompt(chat, "away", "hello")
+    await vi.waitFor(() => expect(chat.toolsState).toBe("missing"))
+    chat.onBrowserAttached(false)
+    prompt(chat, "c2", "list `orders`")
     await waitFor(outbox, turnEnd("c2"))
     chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    expect(chat.toolsState).toBe("unknown")
     prompt(chat, "c3", "hello")
     await waitFor(outbox, turnEnd("c3"))
 
-    // Then the first answer says it, and the agent stays usable
-    expect(noticesOf(outbox, "c2")).toEqual([
-      expect.objectContaining({
-        severity: "warning",
-        title: "Fake Agent has not loaded the QuestDB tools",
-      }),
-    ])
+    // Then the first answer the console gets says it, after the whole reply,
+    // and the agent stays usable
+    const update = expect.objectContaining({
+      kind: "notice",
+      severity: "warning",
+      title: "Fake Agent has not loaded the QuestDB tools",
+    }) as unknown
+    expect(replyText(outbox, "c2")).toBe("echo:list `orders`")
+    expect(
+      outbox
+        .filter((msg) => "turnId" in msg && msg.conversationId === "c2")
+        .slice(-2),
+    ).toMatchObject([{ update }, { type: "agent_turn_end" }])
+    expect(noticesOf(outbox, "c2")).toHaveLength(1)
     expect(noticesOf(outbox, "c3")).toEqual([])
     expect(outbox.some((msg) => msg.type === "agent_status" && msg.error)).toBe(
       false,

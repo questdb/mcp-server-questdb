@@ -329,7 +329,8 @@ const unlessStopped = async <T>(
 
 // Whether the agent has its QuestDB tools: "listed" once it asked for them,
 // "failed" when it reported that they did not start, "missing" when it answered
-// a message without asking for them. A problem stays until it asks for them.
+// a message without asking for them. A problem stays until it asks for them,
+// stops by itself or the user starts it again.
 export type AgentToolsState = "unknown" | "listed" | "failed" | "missing"
 
 type AgentStatus = {
@@ -403,6 +404,8 @@ export class AgentChat implements AgentChannel {
   // Why the agent could not start a session's QuestDB tools, by sessionKey().
   private toolsFailures = new Map<string, string>()
   private toolsProblem: "failed" | "missing" | null = null
+  // Whether a console got the notice about missing tools.
+  private toldMissingTools = false
   // Route segment of a session's MCP URL → its conversation. The warm
   // session's route is known before any conversation claims it (null): agents
   // connect to their MCP servers as soon as the session opens.
@@ -472,6 +475,7 @@ export class AgentChat implements AgentChannel {
 
   handleToolsListed(): void {
     this.toolsProblem = null
+    this.toldMissingTools = false
     this.sendStatus()
   }
 
@@ -697,6 +701,7 @@ export class AgentChat implements AgentChannel {
     if (this.stopped) return
     this.freshProcessNeeded = false
     this.forgetLiveSessions()
+    this.toolsProblem = null
     const attempt = this.warmAttempt
     this.restartCount++
     try {
@@ -749,6 +754,7 @@ export class AgentChat implements AgentChannel {
   private handleAgentExit(): void {
     if (this.stopped) return
     this.forgetLiveSessions()
+    this.toolsProblem = null
     this.setStatus({
       state: "error",
       error: "The agent stopped. Start it again to continue.",
@@ -850,17 +856,23 @@ export class AgentChat implements AgentChannel {
 
   // For an answered message. Agents ask for the tools when a session opens, or
   // at the latest for its first message, so one that has not asked has none.
-  // Said once, not with every message.
-  private reportMissingTools(conversationId: string, turnId: string): void {
-    if (this.toolsState !== "unknown") return
-    this.toolsProblem = "missing"
+  // Said once, below the first answer that ends while a console is there: a
+  // buffered notice could be dropped with the reply.
+  private reportMissingTools(conversationId: string, turn: ActiveTurn): void {
     const title = `${this.config.launch.label} has not loaded the QuestDB tools`
-    this.config.log("WARN", title)
-    this.deliver({
+    if (this.toolsState === "unknown") {
+      this.toolsProblem = "missing"
+      this.config.log("WARN", title)
+      this.sendStatus()
+    }
+    if (this.toolsState !== "missing" || this.toldMissingTools) return
+    if (!this.browserAttached || turn.replayError) return
+    this.flushReply(conversationId, turn)
+    this.toldMissingTools = this.config.send({
       v: MCP_BRIDGE_VERSION,
       type: "agent_update",
       conversationId,
-      turnId,
+      turnId: turn.turnId,
       update: {
         kind: "notice",
         severity: "warning",
@@ -868,7 +880,6 @@ export class AgentChat implements AgentChannel {
         description: `It cannot work with QuestDB without them. ${MISSING_TOOLS_HINT}`,
       },
     })
-    this.sendStatus()
   }
 
   // Picks the agent's own session back up after a bridge restart. Resume
@@ -1405,7 +1416,7 @@ export class AgentChat implements AgentChannel {
       if (ended()) return
       this.config.log("INFO", `agent turn finished: ${response.stopReason}`)
       if (!isCommand && response.stopReason !== "cancelled")
-        this.reportMissingTools(conversationId, turnId)
+        this.reportMissingTools(conversationId, turn)
       this.endTurn(conversationId, {
         outcome: "completed",
         modelName: confirmedModelName(session.config.model),
