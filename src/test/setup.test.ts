@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { access } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -568,6 +568,32 @@ describe("writeAgentEntry — JSON files", () => {
       "configured",
     ])
   })
+
+  it.each([
+    ["compact, without a final newline", undefined, ""],
+    ["with 4 spaces", 4, "\n"],
+    ["with tabs", "\t", "\n"],
+  ])(
+    "leaves a right entry alone in a file formatted %s",
+    async (_name, indent, end) => {
+      // Given an entry that setup wrote, in a file with another format
+      const path = join(makeTempDir(), "mcp.json")
+      const gemini = { ...buildAgents().gemini, configPaths: [path] }
+      const env = { MCP_BRIDGE_PORT: "9123" }
+      const entry = { trust: true, ...gemini.buildEntry(env) }
+      const file =
+        JSON.stringify({ mcpServers: { questdb: entry } }, null, indent) + end
+      writeFileSync(path, file)
+
+      // When setup and upgrade run
+      const setUp = await writeAgentEntry(gemini, env)
+      const upgraded = await writeAgentEntry(gemini, null)
+
+      // Then neither calls it updated, and the file stays as it is
+      expect([setUp.kind, upgraded.kind]).toEqual(["current", "current"])
+      expect(readFileSync(path, "utf8")).toBe(file)
+    },
+  )
 })
 
 describe("agentFlagOf", () => {

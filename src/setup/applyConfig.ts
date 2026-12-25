@@ -1,5 +1,6 @@
 import { access, mkdir } from "node:fs/promises"
 import { dirname } from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import { findAgentCli } from "../agent/agentPresets.js"
 import type { AgentConfig, AgentId, BridgeEnv } from "./agents.js"
 import { SERVER_NAME } from "./agents.js"
@@ -90,14 +91,13 @@ const writeJsonEntry = async (
   // `env`/`environment` must not shadow or activate the live one.
   const env = chosenEnv ?? stringEnv(existing?.[agent.envKey]) ?? {}
   const entry = agent.buildEntry(env, existing ?? undefined)
-  const content = upsertJsonServer(
-    raw ?? "",
-    agent.configKey,
-    SERVER_NAME,
-    entry,
+  // As the file would hold it, without the fields that are undefined.
+  const written: unknown = JSON.parse(JSON.stringify(entry))
+  if (isDeepStrictEqual(existing, written)) return { kind: "current" }
+  await writeRawFile(
+    path,
+    upsertJsonServer(raw ?? "", agent.configKey, SERVER_NAME, entry),
   )
-  if (content === raw) return { kind: "current" }
-  await writeRawFile(path, content)
   return existing
     ? { kind: "updated", before: JSON.stringify(existing), entry }
     : { kind: "added" }
