@@ -129,7 +129,7 @@ export const watchConsoleAgentChat = (
     if (lastMessage === "failed" || tools === "failed")
       return printedStatus ? null : isReady
     if (lastMessage === "answered" && tools === "listed") return works
-    if (lastMessage === "answered" && tools === "missing")
+    if (tools === "missing")
       return [
         `${label} answered without the QuestDB tools, so it cannot work with QuestDB.`,
         MISSING_TOOLS_HINT,

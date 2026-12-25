@@ -2145,16 +2145,20 @@ describe("BridgeSession — agent channel", () => {
       printed: [/is ready in the Web Console/, /does not work.*No tools\./],
     },
     {
-      agent: "agent that answers without the QuestDB tools",
+      agent: "agent that answers without the QuestDB tools, then stops",
       answers: true,
       statuses: [
         ["ready", "unknown", null],
         ["ready", "missing", "answered"],
         ["ready", "missing", "answered"],
+        // Its sessions are forgotten before its state changes
+        ["ready", "missing", null],
+        ["error", "unknown", null, "The agent stopped."],
       ],
       printed: [
         /is ready in the Web Console/,
         /answered without the QuestDB tools.*questdb_console/,
+        /does not work.*The agent stopped\./,
       ],
     },
   ])(
