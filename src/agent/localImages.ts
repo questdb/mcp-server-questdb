@@ -37,8 +37,8 @@ const IMAGE_TYPES: Record<string, string> = {
 // Base64 grows a file by a third.
 const MAX_IMAGE_BYTES = Math.floor((MAX_INLINE_IMAGE_CHARS * 3) / 4)
 // Per-turn limits keep repeated local images from bloating memory or frames.
-export const MAX_TURN_INLINE_IMAGES = 16
-export const MAX_TURN_INLINE_IMAGE_BYTES = 16 * 1024 * 1024
+const MAX_TURN_INLINE_IMAGES = 16
+const MAX_TURN_INLINE_IMAGE_BYTES = 16 * 1024 * 1024
 const READ_CHUNK_BYTES = 64 * 1024
 const OPEN_FLAGS =
   constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)

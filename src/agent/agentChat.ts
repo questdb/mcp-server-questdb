@@ -57,7 +57,7 @@ import { toAgentUpdate, toTokenUsage } from "./agentUpdates.js"
 // updates are buffered and delivered when the console reconnects.
 export const DETACHED_GRACE_MS = 30_000
 const MAX_BUFFERED_MESSAGES = 5_000
-export const MAX_BUFFERED_BYTES = 32 * 1024 * 1024
+const MAX_BUFFERED_BYTES = 32 * 1024 * 1024
 const EXPIRED_REPLY =
   "The reply expired while the Console was disconnected. Please retry."
 const INCOMPLETE_REPLY =
