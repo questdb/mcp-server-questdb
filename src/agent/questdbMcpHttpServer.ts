@@ -160,10 +160,12 @@ const createQuestdbMcpServer = (
         ? undefined
         : setInterval(() => {
             progress += 1
+            // Pi shows the message as the output of the call, also after the
+            // call was stopped. Without a message it shows "Progress 1".
             extra
               .sendNotification({
                 method: "notifications/progress",
-                params: { progressToken, progress, message: "Still running" },
+                params: { progressToken, progress, message: "" },
               })
               .catch((err: unknown) =>
                 log("DEBUG", "mcp progress not sent:", err),

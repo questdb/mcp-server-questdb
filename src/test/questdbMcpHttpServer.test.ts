@@ -818,21 +818,26 @@ describe("a tool call that takes long", () => {
       const { server, waitForCalls, answer } = await startConsole()
       const client = await connectAgent(server.urlFor("route-a"))
       const timersBefore = vi.getTimerCount()
-      const progress: number[] = []
-      const onprogress = (update: { progress: number }) =>
-        progress.push(update.progress)
+      const progress: object[] = []
+      const onprogress = (update: object) => progress.push(update)
       const result = runQuery(client, { onprogress })
       await waitForCalls(1)
 
       // When
       vi.advanceTimersByTime(20_000)
-      await vi.waitFor(() => expect(progress).toEqual([1]))
+      await vi.waitFor(() => expect(progress).toHaveLength(1))
       vi.advanceTimersByTime(20_000)
-      await vi.waitFor(() => expect(progress).toEqual([1, 2]))
+      await vi.waitFor(() => expect(progress).toHaveLength(2))
       answer(0, "rows")
 
       // Then
       expect(await result).toBe("rows")
+      // Pi shows the message as the output of the call, and shows a text of its
+      // own when there is no message.
+      expect(progress).toEqual([
+        { progress: 1, message: "" },
+        { progress: 2, message: "" },
+      ])
       await vi.waitFor(() => expect(vi.getTimerCount()).toBe(timersBefore))
     } finally {
       vi.useRealTimers()
