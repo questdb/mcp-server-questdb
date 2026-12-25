@@ -125,8 +125,9 @@ export const agentFlagOf = (selectedIds: AgentId[]): string =>
 export const setupLabelOf = (result: EntryResult): string => {
   if (result.kind === "updated") return "configured (updated)"
   if (result.kind !== "overwritten") return "configured"
-  const lost = result.lost.length ? `; removed ${result.lost.join(", ")}` : ""
-  return `configured (overwritten${lost})`
+  // Codex does not list all of an entry's settings.
+  const lost = result.lost.length ? `${result.lost.join(", ")} and ` : ""
+  return `configured (overwritten; removed ${lost}any other settings you added, like tool approval modes)`
 }
 
 export const runSetup = async (): Promise<number> => {

@@ -431,6 +431,11 @@ describe("writeAgentEntry — codex CLI delegation", () => {
     stdout: "Added global MCP server 'questdb'.\n",
     stderr: "",
   }
+  const stdio = (spec: string) => ({
+    type: "stdio",
+    command: "npx",
+    args: ["-y", spec],
+  })
   const existing = (
     spec: string,
     settings: Record<string, unknown>,
@@ -439,7 +444,7 @@ describe("writeAgentEntry — codex CLI delegation", () => {
     stdout: JSON.stringify({
       name: "questdb",
       enabled: true,
-      transport: { type: "stdio", command: "npx", args: ["-y", spec] },
+      transport: stdio(spec),
       enabled_tools: null,
       ...settings,
     }),
@@ -487,10 +492,17 @@ describe("writeAgentEntry — codex CLI delegation", () => {
   })
 
   it.each([
-    [{}, "configured (overwritten)"],
+    [
+      { transport: { ...stdio("old"), env_vars: [] } },
+      "configured (overwritten; removed any other settings you added, like tool approval modes)",
+    ],
     [
       { enabled: false, enabled_tools: ["run_query"], tool_timeout_sec: 120 },
-      "configured (overwritten; removed enabled, enabled_tools, tool_timeout_sec)",
+      "configured (overwritten; removed enabled, enabled_tools, tool_timeout_sec and any other settings you added, like tool approval modes)",
+    ],
+    [
+      { transport: { ...stdio("old"), cwd: "/a", env_vars: ["TOKEN"] } },
+      "configured (overwritten; removed cwd, env_vars and any other settings you added, like tool approval modes)",
     ],
   ])(
     "says what Codex's own CLI drops from an entry with %j",

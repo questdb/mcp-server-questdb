@@ -141,8 +141,9 @@ You can run `setup` again to change these settings. `setup` and `upgrade`
 change only how an existing `questdb` entry starts the MCP server, and keep the
 other fields you added, like tool limits. Codex is the exception: its own
 `codex mcp add` replaces the whole entry when the version or a setting changes,
-which drops tool limits and timeouts. `setup` names the ones it removed, so you
-can add them to `config.toml` again.
+which removes tool limits, timeouts and any other settings you added. `setup`
+names those that Codex lists. It cannot name others, like tool approval modes,
+so note them before you run it and add them to `config.toml` again.
 
 ### Manual setup
 
