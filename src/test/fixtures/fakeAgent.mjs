@@ -6,6 +6,8 @@
 //   "link"    — asks the user to open a sign-in page, and replies with the
 //               choice
 //   "notice"  — sends a warning notice in the middle of its reply
+//   "hang"    — starts to reply, then never ends, also when it is cancelled,
+//               until any chat sends "let go"
 //   "limit"   — stops at its output limit, mid-answer
 //   "edits"   — follows a plan: runs a command that prints, edits a file and
 //               creates one, reporting how full its context gets
@@ -121,6 +123,7 @@ let effort = "high"
 let sessionCount = 0
 const sessions = new Map()
 const cancelled = new Set()
+let letGo = () => {}
 
 const text = (sessionId, chunk, messageId) => ({
   sessionId,
@@ -379,6 +382,12 @@ const app = acp
       }
       return { stopReason: cancelled.has(sessionId) ? "cancelled" : "end_turn" }
     }
+    if (prompt.includes("hang")) {
+      await client.notify("session/update", text(sessionId, "working"))
+      await new Promise((resolve) => (letGo = resolve))
+      return { stopReason: "cancelled" }
+    }
+    if (prompt === "let go") letGo()
     if (prompt.includes("slow")) {
       for (let i = 0; i < 200 && !cancelled.has(sessionId); i++) {
         await client.notify("session/update", text(sessionId, "."))

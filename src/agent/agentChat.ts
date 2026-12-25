@@ -62,6 +62,9 @@ import { toAgentUpdate, toTokenUsage } from "./agentUpdates.js"
 // How long a running turn survives a browser disconnect (sleep, reload). Its
 // updates are buffered and delivered when the console reconnects.
 export const DETACHED_GRACE_MS = 30_000
+// How long the agent has to end a stopped message. The Claude adapter can take
+// 30 seconds for it.
+export const STOP_LIMIT_MS = 35_000
 // Agents hold a session request while their own MCP servers and startup hooks
 // start. Gemini CLI gives a server 10 minutes and Claude Code a hook as long,
 // so this only ends a request that would never be answered.
@@ -220,6 +223,10 @@ type ActiveTurn = {
   session: LiveSession | null
   prompting?: boolean
   cancellation: AbortController
+  // Ends the turn when the agent does not (see endOverdueTurn).
+  stopTimer?: ReturnType<typeof setTimeout>
+  // Waits for the process of an overdue chat to end.
+  isHeld?: boolean
   // Gemini starts a new message when it retries an interrupted stream.
   geminiAttempt?: number
   replayError?: "expired" | "overflow"
@@ -416,6 +423,9 @@ export class AgentChat implements AgentChannel {
   // new URL for a session it still has open, as Codex does.
   private routeByConversation = new Map<string, string>()
   private activeTurns = new Map<string, ActiveTurn>()
+  // Chats whose stopped message the agent did not end in time, so it can still
+  // run. Their next message waits until it ended or its process did.
+  private overdue = new Set<string>()
   // At most one per conversation. One that is no longer here is abandoned.
   private openings = new Map<string, SessionOpening>()
   // An agent CLI often reads its credentials once, when it starts. After a
@@ -424,8 +434,8 @@ export class AgentChat implements AgentChannel {
   private freshProcessNeeded = false
   private pendingQuestions = new Map<string, PendingQuestion>()
   private browserAttached = false
-  // Wakes the messages that wait for a console page.
-  private waitingForPage: (() => void)[] = []
+  // Wakes the messages that wait for a console page or an overdue chat.
+  private waiting: (() => void)[] = []
   private outbox: BufferedMessage[] = []
   private outboxBytes = 0
   private readonly maxBufferedBytes: number
@@ -537,7 +547,7 @@ export class AgentChat implements AgentChannel {
     for (const pending of this.pendingQuestions.values()) {
       this.config.send(pending.message)
     }
-    this.wakeWaitingForPage()
+    this.wakeWaiting()
   }
 
   // A console frame that failed validation still gets an answer, so the
@@ -717,6 +727,8 @@ export class AgentChat implements AgentChannel {
     if (attempt === this.warmAttempt) this.start()
     // A message started the agent meanwhile, and can have ended since.
     else this.replaceWarmSession()
+    this.overdue.clear()
+    this.wakeWaiting()
   }
 
   // Sessions belong to one agent process. After it ends they are reopened from
@@ -734,7 +746,7 @@ export class AgentChat implements AgentChannel {
     this.routes.clear()
     this.routeByConversation.clear()
     this.sendStatus()
-    this.wakeWaitingForPage()
+    this.wakeWaiting()
   }
 
   private openSessions(): LiveSession[] {
@@ -757,11 +769,12 @@ export class AgentChat implements AgentChannel {
     this.sessions.delete(conversationId)
     this.conversationBySession.delete(sessionKey(session))
     this.sendStatus()
-    this.wakeWaitingForPage()
+    this.wakeWaiting()
   }
 
   private handleAgentExit(): void {
     if (this.stopped) return
+    this.overdue.clear()
     this.forgetLiveSessions()
     this.toolsProblem = null
     this.setStatus({
@@ -995,7 +1008,7 @@ export class AgentChat implements AgentChannel {
     const { forNewChat } = this.openings.get(conversationId) ?? {}
     if (!forNewChat) return
     this.openings.delete(conversationId)
-    if (forNewChat.ownsProcess) this.processes.release(conversationId)
+    if (forNewChat.ownsProcess) void this.processes.release(conversationId)
   }
 
   // `current` returns this opening, and throws once it is abandoned: when the
@@ -1364,6 +1377,14 @@ export class AgentChat implements AgentChannel {
     }
     this.activeTurns.set(conversationId, turn)
     try {
+      // Once an overdue chat has a next message, every new message waits, or
+      // the process would never be free to end.
+      while ([...this.overdue].some((id) => this.activeTurns.has(id))) {
+        turn.isHeld = true
+        await new Promise<void>((resolve) => this.waiting.push(resolve))
+        if (ended()) return
+      }
+      turn.isHeld = false
       const opening = this.openingFor(conversationId)
       const session = await unlessStopped(opening, opening.session, signal)
       if (ended() || !session) return
@@ -1419,7 +1440,7 @@ export class AgentChat implements AgentChannel {
       // page is told nothing about earlier turns. So the agent gets the message
       // only once a page was told.
       while (!this.sendDispatched(conversationId, turnId)) {
-        await new Promise<void>((resolve) => this.waitingForPage.push(resolve))
+        await new Promise<void>((resolve) => this.waiting.push(resolve))
         if (ended()) return
         checkSession(session)
       }
@@ -1447,6 +1468,7 @@ export class AgentChat implements AgentChannel {
       } finally {
         turn.prompting = false
       }
+      if (this.overdue.delete(conversationId)) this.wakeWaiting()
       if (ended()) return
       if (sendingInstructions) {
         session.instructionsPending = false
@@ -1504,8 +1526,8 @@ export class AgentChat implements AgentChannel {
     )
   }
 
-  private wakeWaitingForPage(): void {
-    for (const wake of this.waitingForPage.splice(0)) wake()
+  private wakeWaiting(): void {
+    for (const wake of this.waiting.splice(0)) wake()
   }
 
   // An expired turn is stopped by the bridge, not the user: it ends as
@@ -1533,6 +1555,11 @@ export class AgentChat implements AgentChannel {
     if (turn.session) {
       const { agent, sessionId } = turn.session
       void agent.notify("session/cancel", { sessionId }).catch(() => undefined)
+      turn.stopTimer = setTimeout(
+        () => this.endOverdueTurn(conversationId),
+        STOP_LIMIT_MS,
+      )
+      turn.stopTimer.unref()
       return
     }
     // The message has not reached the agent, and starting it or opening its
@@ -1546,9 +1573,43 @@ export class AgentChat implements AgentChannel {
     this.abandonNewChat(conversationId)
   }
 
+  private endOverdueTurn(conversationId: string): void {
+    this.config.log(
+      "WARN",
+      `agent did not end a stopped message within ${STOP_LIMIT_MS / 1000}s, so its process has to end`,
+    )
+    this.overdue.add(conversationId)
+    if (this.processes.perConversation) {
+      void this.processes.release(conversationId).then(() => {
+        this.overdue.delete(conversationId)
+        this.wakeWaiting()
+      })
+    } else {
+      this.forgetSessionOf(conversationId)
+    }
+    this.endTurn(conversationId, {
+      outcome: "completed",
+      stopReason: "cancelled",
+      usage: null,
+    })
+  }
+
+  // Starts a shared process again to end its overdue messages, once no other
+  // chat's message runs on it.
+  private restartWhenOverdue(): void {
+    if (
+      this.overdue.size > 0 &&
+      this.restartCount === 0 &&
+      !this.processes.perConversation &&
+      [...this.activeTurns.values()].every((turn) => turn.isHeld)
+    )
+      void this.restart()
+  }
+
   private endTurn(conversationId: string, result: AgentTurnResult): void {
     const turn = this.activeTurns.get(conversationId)
     if (turn) this.flushReply(conversationId, turn)
+    clearTimeout(turn?.stopTimer)
     this.activeTurns.delete(conversationId)
     this.cancelQuestionsOf(conversationId)
     // All processes may have been busy when the last one was added.
@@ -1575,7 +1636,8 @@ export class AgentChat implements AgentChannel {
     // An agent's background work can still wait for a tool call of this turn,
     // which the console dropped with it.
     turn.cancellation.abort(TURN_ENDED)
-    this.wakeWaitingForPage()
+    this.wakeWaiting()
+    this.restartWhenOverdue()
     const session = this.sessions.get(conversationId)
     if (!this.stopped && session) this.updateSettingsOf(session)
   }
