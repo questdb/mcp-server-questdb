@@ -371,7 +371,7 @@ export const runConnect = async (
     `  Workspace: ${options.workspace}`,
     `  Console:   ${options.consoleUrl}`,
     `  Version:   ${BRIDGE_PACKAGE} v${MCP_BRIDGE_VERSION}`,
-    `  Log file:  ${logFile ?? "(stderr only)"}`,
+    `  Log file:  ${logFile ?? "off"}`,
     "",
     options.openBrowser
       ? "A Web Console tab should open. If it does not, open this link:"
