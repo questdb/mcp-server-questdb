@@ -1,6 +1,7 @@
 import { writeSync } from "node:fs"
 import { mkdir } from "node:fs/promises"
 import { BridgeSession, type AgentChannel } from "../bridgeSession.js"
+import type { AgentStatusMessage } from "../agentProtocol.js"
 import { bindWithRetry } from "../bindWithRetry.js"
 import { BRIDGE_PACKAGE } from "../bridgePackage.js"
 import type { Logger } from "../logger.js"
@@ -67,44 +68,75 @@ export const mcpAuthorizationFor = (
 // the agent in hello_ack and sends none.
 export const CONSOLE_AGENT_CHAT_WAIT_MS = 5_000
 
-// Passes `channel` on, and reports whether each console that pairs has sent an
-// agent chat frame, only when that differs from the last report. A console that
-// reconnects after it did is not asked again.
+// Passes `channel` on, and prints whether the agent works in the console that
+// paired: what to do when the console does not answer, else what the agent's own
+// status says. Prints only what differs from the last time. A console that
+// reconnects after it answered is not asked again.
 export const watchConsoleAgentChat = (
   channel: AgentChannel,
-  report: (answered: boolean) => void,
-): AgentChannel & { stop: () => void } => {
-  let reported: boolean | null = null
+  print: (lines: string[]) => void,
+): AgentChannel & {
+  onAgentStatus: (status: AgentStatusMessage) => void
+  stop: () => void
+} => {
+  const { label } = channel.info
+  // Whether the paired console sent an agent chat frame; null while it may.
+  let answered: boolean | null = null
+  let status: AgentStatusMessage | null = null
+  let printed = ""
   let timer: ReturnType<typeof setTimeout> | null = null
   let stopped = false
   const stopWaiting = () => {
     if (timer) clearTimeout(timer)
     timer = null
   }
-  const update = (answered: boolean) => {
+  const linesNow = (): string[] | null => {
+    if (answered === null) return null
+    if (!answered)
+      return [
+        `${label} does not work in the AI Assistant yet.`,
+        "If the Web Console shows a connection dialog, accept it.",
+        "If it shows no dialog, it does not support agent chat. Update QuestDB, then open the link again.",
+      ]
+    if (status?.state === "ready")
+      return [`Connected: ${label} works in the Web Console's AI Assistant.`]
+    if (status?.state === "error")
+      return [
+        `${label} does not work in the AI Assistant. ${status.error ?? ""}`,
+        "You can start it again from the AI Assistant.",
+      ]
+    return null
+  }
+  const update = () => {
+    const lines = linesNow()
+    if (stopped || !lines || lines.join() === printed) return
+    printed = lines.join()
+    print(lines)
+  }
+  const setAnswered = (value: boolean) => {
     stopWaiting()
-    if (stopped || reported === answered) return
-    reported = answered
-    report(answered)
+    answered = value
+    update()
   }
   return {
     info: channel.info,
     turnSignalFor: (conversationId) => channel.turnSignalFor(conversationId),
     handleBrowserMessage: (msg) => {
       if (stopped) return
-      update(true)
+      setAnswered(true)
       channel.handleBrowserMessage(msg)
     },
     handleRejectedMessage: (rejection) => {
       if (stopped) return
-      update(true)
+      setAnswered(true)
       channel.handleRejectedMessage(rejection)
     },
     onBrowserAttached: (sameConsole) => {
       if (stopped) return
       stopWaiting()
-      if (!(sameConsole && reported === true)) {
-        timer = setTimeout(() => update(false), CONSOLE_AGENT_CHAT_WAIT_MS)
+      if (!(sameConsole && answered)) {
+        answered = null
+        timer = setTimeout(() => setAnswered(false), CONSOLE_AGENT_CHAT_WAIT_MS)
         timer.unref()
       }
       channel.onBrowserAttached(sameConsole)
@@ -113,6 +145,10 @@ export const watchConsoleAgentChat = (
       stopWaiting()
       if (stopped) return
       channel.onBrowserDetached()
+    },
+    onAgentStatus: (next) => {
+      status = next
+      update()
     },
     stop: () => {
       stopped = true
@@ -256,22 +292,16 @@ export const runConnect = async (
         headers: [{ name: "Authorization", value: authorization }],
       }),
       store,
-      send: (msg) => (shuttingDown ? false : session.sendToBrowser(msg)),
+      send: (msg) => {
+        if (shuttingDown) return false
+        if (msg.type === "agent_status") watchedChannel?.onAgentStatus(msg)
+        return session.sendToBrowser(msg)
+      },
       log,
     })
     chat = startedChat
     activeChat = startedChat
-    const channel = watchConsoleAgentChat(startedChat, (answered) =>
-      printLines(
-        answered
-          ? [`Connected: ${label} works in the Web Console's AI Assistant.`]
-          : [
-              `${label} does not work in the AI Assistant yet.`,
-              "If the Web Console shows a connection dialog, accept it.",
-              "If it shows no dialog, it does not support agent chat. Update QuestDB, then open the link again.",
-            ],
-      ),
-    )
+    const channel = watchConsoleAgentChat(startedChat, printLines)
     watchedChannel = channel
     session.attachAgentChannel(channel)
 

@@ -7,6 +7,7 @@ import {
 } from "../bridgeSession.js"
 import type {
   AgentPromptMessage,
+  AgentState,
   AgentStatusMessage,
 } from "../agentProtocol.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
@@ -1221,16 +1222,26 @@ describe("BridgeSession — deep link", () => {
   it("uses the configured origin and rejects a conflicting request", () => {
     const { session } = makeSession()
     expect(session.beginPairingAttempt()).toBeUndefined()
-    expect(session.beginPairingAttempt("https://other.example")?.reason).toBe("console_origin_conflict")
-    expect(new URL(session.buildDeepLink()).origin).toBe("http://127.0.0.1:9000")
+    expect(session.beginPairingAttempt("https://other.example")?.reason).toBe(
+      "console_origin_conflict",
+    )
+    expect(new URL(session.buildDeepLink()).origin).toBe(
+      "http://127.0.0.1:9000",
+    )
   })
 
   it("reuses the first valid user URL for the link and listener", () => {
     const { session } = makeSession({ consoleOrigin: undefined })
-    expect(session.beginPairingAttempt("file:///bad")?.reason).toBe("invalid_console_origin")
+    expect(session.beginPairingAttempt("file:///bad")?.reason).toBe(
+      "invalid_console_origin",
+    )
     expect(session.getAllowedOrigins()).toEqual([])
-    expect(session.beginPairingAttempt("https://db.example/console/?tab=1#editor")).toBeUndefined()
-    expect(session.beginPairingAttempt("https://other.example")?.reason).toBe("console_origin_conflict")
+    expect(
+      session.beginPairingAttempt("https://db.example/console/?tab=1#editor"),
+    ).toBeUndefined()
+    expect(session.beginPairingAttempt("https://other.example")?.reason).toBe(
+      "console_origin_conflict",
+    )
     expect(session.beginPairingAttempt()).toBeUndefined()
     expect(session.getAllowedOrigins()).toEqual(["https://db.example"])
     const url = new URL(session.buildDeepLink())
@@ -1427,7 +1438,9 @@ describe("BridgeSession — tool argument validation", () => {
         } else {
           const result = await pending
           expect(result.isError).toBe(true)
-          expect(result.content[0]?.text).toContain("does not support left-axis settings")
+          expect(result.content[0]?.text).toContain(
+            "does not support left-axis settings",
+          )
         }
         session.handleSocketClose(browser.conn)
       }
@@ -2055,47 +2068,79 @@ describe("BridgeSession — agent channel", () => {
     ])
   })
 
-  it.each([
-    { console: "without agent chat", frames: [], supported: [false] },
+  it.each<{
+    agent: string
+    answers: boolean
+    statuses: [AgentState, string?][]
+    printed: RegExp[]
+  }>([
     {
-      console: "with agent chat",
-      frames: [
-        {
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_settings",
-          model: null,
-          effort: null,
-        } as const,
-      ],
-      supported: [true],
+      agent: "ready agent in a console without agent chat",
+      answers: false,
+      statuses: [["ready"]],
+      printed: [/does not work in the AI Assistant yet.*Update QuestDB/],
+    },
+    {
+      agent: "ready agent",
+      answers: true,
+      statuses: [["ready"]],
+      printed: [/^Connected: /],
+    },
+    {
+      agent: "agent that is still starting",
+      answers: true,
+      statuses: [["starting"]],
+      printed: [],
+    },
+    {
+      agent: "signed-out agent that recovers",
+      answers: true,
+      statuses: [["error", "Sign in first."], ["starting"], ["ready"]],
+      printed: [/does not work.*Sign in first\./, /^Connected: /],
     },
   ])(
-    "tells connect whether a console $console supports agent chat, once",
-    ({ frames, supported }) => {
+    "tells the terminal once about each state of a $agent",
+    ({ answers, statuses, printed }) => {
       // Given a session whose agent channel connect watches
       vi.useFakeTimers()
       const { session } = makeSession()
-      const report = vi.fn()
-      session.attachAgentChannel(
-        watchConsoleAgentChat(makeAgentChannel(), report),
-      )
+      const print = vi.fn<(lines: string[]) => void>()
+      const watched = watchConsoleAgentChat(makeAgentChannel(), print)
+      session.attachAgentChannel(watched)
       const browser = makeFakeBrowser()
       session.attachBrowser(browser.conn)
+      const settle = (seen: typeof statuses) => {
+        if (answers)
+          session.handleMessage({
+            v: MCP_BRIDGE_VERSION,
+            type: "agent_settings",
+            model: null,
+            effort: null,
+          })
+        for (const [state, error = null] of seen)
+          watched.onAgentStatus({
+            v: MCP_BRIDGE_VERSION,
+            type: "agent_status",
+            state,
+            error,
+            config: null,
+          })
+        vi.advanceTimersByTime(CONSOLE_AGENT_CHAT_WAIT_MS)
+      }
 
-      // When the console pairs, sends what it sends after hello_ack, then
-      // reconnects with the session it was issued
+      // When the console pairs, then reconnects with the session it was issued
       sendHello(session)
-      for (const frame of frames) session.handleMessage(frame)
-      vi.advanceTimersByTime(CONSOLE_AGENT_CHAT_WAIT_MS)
+      settle(statuses)
       const issued = getSessionId(session)
       session.handleSocketClose(browser.conn)
       session.attachBrowser(makeFakeBrowser().conn, issued)
       sendHello(session)
-      for (const frame of frames) session.handleMessage(frame)
-      vi.advanceTimersByTime(CONSOLE_AGENT_CHAT_WAIT_MS)
+      settle(statuses.slice(-1))
 
-      // Then connect learns it once
-      expect(report.mock.calls).toEqual([supported])
+      // Then each state is printed once
+      expect(print.mock.calls.map(([lines]) => lines.join(" "))).toEqual(
+        printed.map((line) => expect.stringMatching(line)),
+      )
     },
   )
 

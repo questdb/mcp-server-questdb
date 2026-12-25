@@ -46,7 +46,7 @@ name the agent.
    only a `claude.cmd`, set `CLAUDE_CODE_EXECUTABLE` to the absolute path of `claude.exe`.
 2. It starts the agent and prints a link. Open it and accept the
    connection; the AI Assistant opens with the agent selected, and the
-   terminal confirms that the agent works there.
+   terminal confirms that the agent works there, or says why it does not.
 3. Pick the agent's model and effort in the AI Assistant, next to the message box.
 
 The agent runs in `~/.questdb/mcp-server/workspace` unless you pass
