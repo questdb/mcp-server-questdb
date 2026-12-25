@@ -15,7 +15,7 @@ import {
   CONSOLE_AGENT_CHAT_WAIT_MS,
   watchConsoleAgentChat,
 } from "../agent/connect.js"
-import type { AgentToolsState } from "../agent/agentChat.js"
+import type { AgentToolsState, LastMessage } from "../agent/agentChat.js"
 import { WebSocket } from "ws"
 import { createBrowserConn } from "../wsServer.js"
 import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
@@ -2072,43 +2072,48 @@ describe("BridgeSession — agent channel", () => {
   it.each<{
     agent: string
     answers: boolean
-    statuses: [AgentState, AgentToolsState, string?][]
+    statuses: [AgentState, AgentToolsState, LastMessage, string?][]
     printed: RegExp[]
   }>([
     {
       agent: "ready agent in a console without agent chat",
       answers: false,
-      statuses: [["ready", "listed"]],
+      statuses: [["ready", "listed", null]],
       printed: [/does not work in the AI Assistant yet.*Update QuestDB/],
     },
     {
-      agent: "ready agent",
+      agent: "ready agent that answers a message",
       answers: true,
-      statuses: [["ready", "listed"]],
-      printed: [/^Connected: /],
+      statuses: [
+        ["ready", "listed", null],
+        ["ready", "listed", "answered"],
+      ],
+      printed: [/is ready in the Web Console/, /^Connected: /],
     },
     {
       agent: "agent that is still starting",
       answers: true,
-      statuses: [["starting", "unknown"]],
+      statuses: [["starting", "unknown", null]],
       printed: [],
     },
     {
-      agent: "signed-out agent that recovers",
+      agent: "signed-out agent that refuses each message until it recovers",
       answers: true,
       statuses: [
-        ["ready", "listed"],
-        ["error", "listed", "Sign in first."],
-        ["starting", "unknown"],
-        ["ready", "unknown"],
-        ["ready", "listed"],
-        ["starting", "unknown"],
-        ["ready", "unknown"],
+        ["ready", "listed", null],
+        ["error", "listed", "failed", "Sign in first."],
+        ["starting", "unknown", "failed"],
+        ["ready", "unknown", "failed"],
+        ["ready", "listed", "failed"],
+        ["error", "listed", "failed", "Sign in first."],
+        ["ready", "listed", "failed"],
+        ["ready", "listed", "answered"],
+        ["starting", "unknown", null],
+        ["ready", "unknown", null],
       ],
       printed: [
-        /^Connected: /,
+        /is ready in the Web Console/,
         /does not work.*Sign in first\./,
-        /is ready .* has not loaded the QuestDB tools yet/,
         /^Connected: /,
       ],
     },
@@ -2116,42 +2121,39 @@ describe("BridgeSession — agent channel", () => {
       agent: "agent that stops before it loaded its QuestDB tools",
       answers: true,
       statuses: [
-        ["ready", "unknown"],
-        ["error", "unknown", "The agent stopped."],
-        ["starting", "unknown"],
-        ["ready", "unknown"],
+        ["ready", "unknown", null],
+        ["error", "unknown", null, "The agent stopped."],
+        ["starting", "unknown", null],
+        ["ready", "unknown", null],
       ],
       printed: [
-        /is ready .* has not loaded the QuestDB tools yet/,
+        /is ready in the Web Console/,
         /does not work.*The agent stopped\./,
-        /is ready .* has not loaded the QuestDB tools yet/,
+        /is ready in the Web Console/,
       ],
     },
     {
       agent: "agent whose QuestDB tools fail with every message",
       answers: true,
       statuses: [
-        ["ready", "unknown"],
-        ["error", "failed", "No tools."],
-        ["starting", "failed"],
-        ["ready", "failed"],
-        ["error", "failed", "No tools."],
+        ["ready", "unknown", null],
+        ["error", "failed", null, "No tools."],
+        ["starting", "failed", null],
+        ["ready", "failed", null],
+        ["error", "failed", null, "No tools."],
       ],
-      printed: [
-        /is ready .* has not loaded the QuestDB tools yet/,
-        /does not work.*No tools\./,
-      ],
+      printed: [/is ready in the Web Console/, /does not work.*No tools\./],
     },
     {
       agent: "agent that answers without the QuestDB tools",
       answers: true,
       statuses: [
-        ["ready", "unknown"],
-        ["ready", "missing"],
-        ["ready", "missing"],
+        ["ready", "unknown", null],
+        ["ready", "missing", "answered"],
+        ["ready", "missing", "answered"],
       ],
       printed: [
-        /is ready .* has not loaded the QuestDB tools yet/,
+        /is ready in the Web Console/,
         /answered without the QuestDB tools.*questdb_console/,
       ],
     },
@@ -2174,7 +2176,7 @@ describe("BridgeSession — agent channel", () => {
             model: null,
             effort: null,
           })
-        for (const [state, tools, error = null] of seen)
+        for (const [state, tools, lastMessage, error = null] of seen)
           watched.onAgentStatus(
             {
               v: MCP_BRIDGE_VERSION,
@@ -2184,6 +2186,7 @@ describe("BridgeSession — agent channel", () => {
               config: null,
             },
             tools,
+            lastMessage,
           )
         vi.advanceTimersByTime(CONSOLE_AGENT_CHAT_WAIT_MS)
       }

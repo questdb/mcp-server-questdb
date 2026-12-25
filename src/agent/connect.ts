@@ -16,6 +16,7 @@ import {
   AgentChat,
   MISSING_TOOLS_HINT,
   type AgentToolsState,
+  type LastMessage,
 } from "./agentChat.js"
 import {
   AgentNotRunnable,
@@ -74,14 +75,20 @@ export const CONSOLE_AGENT_CHAT_WAIT_MS = 5_000
 
 // Passes `channel` on, and prints whether the agent works in the console that
 // paired: what to do when the console does not answer, else what the agent's own
-// status says. It works once it has loaded the QuestDB tools, which can take
-// until its first message. Prints only what differs from the last time. A
-// console that reconnects after it answered is not asked again.
+// status says. It works once it has answered a message with the QuestDB tools
+// loaded: an agent can open a session and load them while it is signed out.
+// Prints only what differs from the last time, and after a failure nothing new
+// until a message is answered. A console that reconnects after it answered is
+// not asked again.
 export const watchConsoleAgentChat = (
   channel: AgentChannel,
   print: (lines: string[]) => void,
 ): AgentChannel & {
-  onAgentStatus: (status: AgentStatusMessage, tools: AgentToolsState) => void
+  onAgentStatus: (
+    status: AgentStatusMessage,
+    tools: AgentToolsState,
+    lastMessage: LastMessage,
+  ) => void
   stop: () => void
 } => {
   const { label } = channel.info
@@ -89,13 +96,15 @@ export const watchConsoleAgentChat = (
   let answered: boolean | null = null
   let status: AgentStatusMessage | null = null
   let tools: AgentToolsState = "unknown"
+  let lastMessage: LastMessage = null
   const works = [`Connected: ${label} works in the Web Console's AI Assistant.`]
   const isReady = [
-    `${label} is ready in the Web Console's AI Assistant, but has not loaded the QuestDB tools yet.`,
-    "Some agents load them with your first message. This terminal tells you once it has them.",
+    `${label} is ready in the Web Console's AI Assistant.`,
+    "This terminal tells you that it works once it has answered a message.",
   ]
   let printed = ""
-  let printedError = false
+  // Whether the last lines were about the agent, not about the console.
+  let printedStatus = false
   let timer: ReturnType<typeof setTimeout> | null = null
   let stopped = false
   const stopWaiting = () => {
@@ -116,27 +125,23 @@ export const watchConsoleAgentChat = (
         "You can start it again from the AI Assistant.",
       ]
     if (status?.state !== "ready") return null
-    switch (tools) {
-      case "listed":
-        return works
-      case "unknown":
-        // Started again after it worked: it loads them soon, as before.
-        return printed === works.join() ? null : isReady
-      case "missing":
-        return [
-          `${label} answered without the QuestDB tools, so it cannot work with QuestDB.`,
-          MISSING_TOOLS_HINT,
-        ]
-      case "failed":
-        // The next message started it again, which is no news.
-        return printedError ? null : isReady
-    }
+    // The next message starts it again, which is no news until it is answered.
+    if (lastMessage === "failed" || tools === "failed")
+      return printedStatus ? null : isReady
+    if (lastMessage === "answered" && tools === "listed") return works
+    if (lastMessage === "answered" && tools === "missing")
+      return [
+        `${label} answered without the QuestDB tools, so it cannot work with QuestDB.`,
+        MISSING_TOOLS_HINT,
+      ]
+    // Started again after it worked, which is no news either.
+    return printed === works.join() ? null : isReady
   }
   const update = () => {
     const lines = linesNow()
     if (stopped || !lines || lines.join() === printed) return
     printed = lines.join()
-    printedError = answered === true && status?.state === "error"
+    printedStatus = answered === true
     print(lines)
   }
   const setAnswered = (value: boolean) => {
@@ -172,9 +177,10 @@ export const watchConsoleAgentChat = (
       if (stopped) return
       channel.onBrowserDetached()
     },
-    onAgentStatus: (next, nextTools) => {
+    onAgentStatus: (next, nextTools, nextLastMessage) => {
       status = next
       tools = nextTools
+      lastMessage = nextLastMessage
       update()
     },
     stop: () => {
@@ -323,7 +329,11 @@ export const runConnect = async (
       send: (msg) => {
         if (shuttingDown) return false
         if (msg.type === "agent_status")
-          watchedChannel?.onAgentStatus(msg, startedChat.toolsState)
+          watchedChannel?.onAgentStatus(
+            msg,
+            startedChat.toolsState,
+            startedChat.lastMessage,
+          )
         return session.sendToBrowser(msg)
       },
       log,

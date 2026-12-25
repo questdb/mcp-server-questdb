@@ -2323,6 +2323,7 @@ describe("AgentChat", () => {
     setEffort(chat)
     prompt(chat, "c1", "first")
     const refused = await waitFor(outbox, turnEnd("c1"))
+    const afterRefusal = chat.lastMessage
 
     // When the user signs in, then sends the message again
     writeFileSync(signInFile, "signed in")
@@ -2331,12 +2332,14 @@ describe("AgentChat", () => {
 
     // Then
     expect(refused.result).toMatchObject({ outcome: "failed" })
+    expect(afterRefusal).toBe("failed")
     await waitFor(
       outbox,
       (msg): msg is AgentTurnEndMessage =>
         outbox.indexOf(msg) >= before && turnEnd("c1")(msg),
     )
     expect(replyText(outbox.slice(before), "c1")).toBe("echo:again")
+    expect(chat.lastMessage).toBe("answered")
   })
 
   it("offers the models an agent lists outside its config options, and switches between them", async () => {

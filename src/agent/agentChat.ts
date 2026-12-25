@@ -333,6 +333,11 @@ const unlessStopped = async <T>(
 // stops by itself or the user starts it again.
 export type AgentToolsState = "unknown" | "listed" | "failed" | "missing"
 
+// How the last message ended. The answer to a command does not count: an agent
+// can give one while it is signed out. An answer is forgotten when the agent is
+// started again, a failure only once a message is answered.
+export type LastMessage = "answered" | "failed" | null
+
 type AgentStatus = {
   state: AgentState
   error: string | null
@@ -404,6 +409,7 @@ export class AgentChat implements AgentChannel {
   // Why the agent could not start a session's QuestDB tools, by sessionKey().
   private toolsFailures = new Map<string, string>()
   private toolsProblem: "failed" | "missing" | null = null
+  lastMessage: LastMessage = null
   // Whether a console got the notice about missing tools.
   private toldMissingTools = false
   // Route segment of a session's MCP URL → its conversation. The warm
@@ -720,6 +726,7 @@ export class AgentChat implements AgentChannel {
       this.conversationBySession.delete(sessionKey(session))
     }
     this.sessions.clear()
+    if (this.lastMessage === "answered") this.lastMessage = null
     this.openings.clear()
     this.toolsFailures.clear()
     this.warmAttempt++
@@ -858,13 +865,16 @@ export class AgentChat implements AgentChannel {
   // at the latest for its first message, so one that has not asked has none.
   // Said once, below the first answer that ends while a console is there: a
   // buffered notice could be dropped with the reply.
-  private reportMissingTools(conversationId: string, turn: ActiveTurn): void {
+  private noteAnswered(conversationId: string, turn: ActiveTurn): void {
     const title = `${this.config.launch.label} has not loaded the QuestDB tools`
-    if (this.toolsState === "unknown") {
+    const isFirstAnswer = this.lastMessage !== "answered"
+    this.lastMessage = "answered"
+    const isMissing = this.toolsState === "unknown"
+    if (isMissing) {
       this.toolsProblem = "missing"
       this.config.log("WARN", title)
-      this.sendStatus()
     }
+    if (isFirstAnswer || isMissing) this.sendStatus()
     if (this.toolsState !== "missing" || this.toldMissingTools) return
     if (!this.browserAttached || turn.replayError) return
     this.flushReply(conversationId, turn)
@@ -1419,7 +1429,7 @@ export class AgentChat implements AgentChannel {
       if (ended()) return
       this.config.log("INFO", `agent turn finished: ${response.stopReason}`)
       if (!isCommand && response.stopReason !== "cancelled")
-        this.reportMissingTools(conversationId, turn)
+        this.noteAnswered(conversationId, turn)
       this.endTurn(conversationId, {
         outcome: "completed",
         modelName: confirmedModelName(session.config.model),
@@ -1430,6 +1440,7 @@ export class AgentChat implements AgentChannel {
       if (this.stopped) return
       const error = describeAgentError(err, this.config.launch)
       const wasEnded = ended()
+      if (!wasEnded) this.lastMessage = "failed"
       const unusable = needsFreshProcess(err)
       if (unusable) this.freshProcessNeeded = true
       if (
