@@ -150,18 +150,19 @@ const LOOPBACK_HOSTS = ["127.0.0.1", "localhost"]
 
 // The QuestDB tools are on this computer, where an HTTP proxy cannot reach
 // them. Clients read either spelling, so a value set in one is kept in both.
-// A `*` exempts every host already, and some clients take it only on its own.
+// The spellings differ for a lone `*`: Codex reads NO_PROXY first and applies
+// `*` to host names only, not to 127.0.0.1. Pi reads no_proxy first and takes
+// `*` only on its own.
 const withDirectLoopback = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   const exempt = (value = ""): string => {
-    const hosts = value.split(/[\s,]+/)
-    if (hosts.includes("*")) return value
-    const missing = LOOPBACK_HOSTS.filter((host) => !hosts.includes(host))
-    return [...(value ? [value] : []), ...missing].join(",")
+    const hosts = value.split(/[\s,]+/).filter(Boolean)
+    return [...new Set([...hosts, ...LOOPBACK_HOSTS])].join(",")
   }
+  const lower = env.no_proxy || env.NO_PROXY
   return {
     ...env,
     NO_PROXY: exempt(env.NO_PROXY || env.no_proxy),
-    no_proxy: exempt(env.no_proxy || env.NO_PROXY),
+    no_proxy: lower?.trim() === "*" ? "*" : exempt(lower),
   }
 }
 

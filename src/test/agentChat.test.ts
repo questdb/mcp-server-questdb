@@ -3542,8 +3542,15 @@ describe("AcpAgentProcess", () => {
       "corp.example,127.0.0.1,localhost",
       "corp.example,127.0.0.1,localhost",
     ],
-    ["localhost", "a, b", "localhost,127.0.0.1", "a, b,127.0.0.1,localhost"],
-    ["*", undefined, "*", "*"],
+    ["localhost", "a, b", "localhost,127.0.0.1", "a,b,127.0.0.1,localhost"],
+    [
+      "corp.example 127.0.0.1",
+      "corp.example,*",
+      "corp.example,127.0.0.1,localhost",
+      "corp.example,*,127.0.0.1,localhost",
+    ],
+    // Codex needs the hosts next to `*`, Pi takes `*` only on its own
+    ["*", undefined, "*,127.0.0.1,localhost", "*"],
   ])(
     "lets the agent reach this computer without a proxy when NO_PROXY is %s and no_proxy is %s",
     async (upper, lower, expectedUpper, expectedLower) => {
