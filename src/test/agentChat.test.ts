@@ -4095,7 +4095,10 @@ describe("AgentChat failures the console waits on", () => {
     ["session/new", "answers in time", "new-1"],
     ["session/load", "answers in time", "saved-1"],
     ["session/set_config_option", "answers in time", "new-1"],
-    ["initialize", "does not answer", "new-1"],
+    ["initialize", "fails", "new-1"],
+    ["session/new", "fails", "new-2"],
+    ["session/new", "answers late", "new-1"],
+    ["session/load", "answers late", "saved-1"],
     ["session/new", "does not answer", "new-2"],
     ["session/load", "does not answer", "new-2"],
     ["session/set_config_option", "does not answer", "new-2"],
@@ -4113,6 +4116,7 @@ describe("AgentChat failures the console waits on", () => {
         held = true
         reached()
         await released
+        if (answers === "fails") throw new Error("Not ready yet")
       }
       const configOptions = (
         currentValue: string,
@@ -4149,6 +4153,8 @@ describe("AgentChat failures the console waits on", () => {
         })
         .onRequest("session/new", async () => {
           const sessionId = `new-${++opened}`
+          // The first answer is late, but still the first one
+          if (held && answers === "answers late") await new Promise(() => {})
           await hold("session/new")
           return { sessionId, configOptions: configOptions("high") }
         })
@@ -4187,10 +4193,7 @@ describe("AgentChat failures the console waits on", () => {
         onTestFinished(() => connect.mockRestore())
       }
       install()
-      // Only a process of the conversation's own is started again
-      const { chat, outbox, store } = await startChat({
-        launch: { processPerConversation: heldMethod === "initialize" },
-      })
+      const { chat, outbox, store } = await startChat()
       if (heldMethod === "session/load")
         await store.compareAndSet("c1", undefined, {
           sessionId: "saved-1",
@@ -4207,8 +4210,8 @@ describe("AgentChat failures the console waits on", () => {
         type: "agent_cancel",
         conversationId: "c1",
       })
-      if (answers === "answers in time") setTimeout(release, 50)
-      else {
+      if (answers !== "does not answer") setTimeout(release, 50)
+      if (answers === "answers late" || answers === "does not answer") {
         vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 30_000 })
         onTestFinished(() => void vi.useRealTimers())
       }

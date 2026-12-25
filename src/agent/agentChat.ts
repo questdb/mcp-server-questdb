@@ -147,6 +147,9 @@ type SharedWork = {
   request?: HeldRequest
   // Whether a message that waited for it was stopped.
   stopped?: boolean
+  // Whether it was asked for again after the running request was sent. An
+  // error of that request then only fails those who asked before.
+  askedAgain?: boolean
 }
 
 // Moves a session to the settings it was last asked to take. A later pick only
@@ -272,6 +275,7 @@ const answerTo = async <T>(
     giveUp = () => resolve(null)
   })
   const request = (work.request = { since: Date.now(), giveUp })
+  work.askedAgain = false
   const timer = limited ? giveUpWhenOld(request) : undefined
   try {
     return await Promise.race([answer, givenUp])
@@ -280,6 +284,8 @@ const answerTo = async <T>(
     work.request = undefined
   }
 }
+
+const unanswered = () => new Promise<never>(() => {})
 
 // What a message waits for before it is sent, or null once it is stopped. An
 // agent that never answers what a stopped message left behind cannot block
@@ -742,8 +748,6 @@ export class AgentChat implements AgentChannel {
     connection: AcpAgentConnection,
     route: string,
   ): Promise<LiveSession> {
-    const entry = this.routes.get(route)
-    if (entry) entry.toolsListed = false
     const response = await this.answered(
       connection.agent.request("session/new", {
         cwd: this.info.cwd,
@@ -820,7 +824,6 @@ export class AgentChat implements AgentChannel {
       generation: connection.generation,
       sessionId,
     })
-    this.routes.get(route)!.toolsListed = false
     this.reopening.add(reopeningKey)
     this.reopeningConfig.delete(reopeningKey)
     try {
@@ -874,11 +877,14 @@ export class AgentChat implements AgentChannel {
       restarting = this.processes.stopAll({ dispose: false })
     }
     const running = this.openings.get(conversationId)
-    if (running) return running
+    if (running) {
+      running.askedAgain = true
+      return running
+    }
 
     const isCurrent = () => this.openings.get(conversationId) === opening
     const opening: SessionOpening = {
-      session: this.openSession(conversationId, restarting, () => {
+      session: this.openForLastMessage(conversationId, restarting, () => {
         if (!isCurrent()) throw agentStopped()
         return opening
       }),
@@ -897,40 +903,45 @@ export class AgentChat implements AgentChannel {
     return opening
   }
 
-  // `current` returns this opening, and throws once it is abandoned: when the
-  // agent was stopped, nothing it answered may be saved or shown any more.
-  private async openSession(
+  // A message that joined an opening does not fail with an error of a request
+  // sent before it, like a start that hung: it gets a try of its own.
+  private async openForLastMessage(
     conversationId: string,
     restarting: Promise<void> | undefined,
     current: () => SessionOpening,
   ): Promise<LiveSession> {
+    await restarting
+    for (;;) {
+      current().askedAgain = false
+      try {
+        return await this.openSession(conversationId, current)
+      } catch (err) {
+        if (!this.openings.get(conversationId)?.askedAgain) throw err
+      }
+    }
+  }
+
+  // `current` returns this opening, and throws once it is abandoned: when the
+  // agent was stopped, nothing it answered may be saved or shown any more.
+  private async openSession(
+    conversationId: string,
+    current: () => SessionOpening,
+  ): Promise<LiveSession> {
     const { store } = this.config
     const { perConversation } = this.processes
-    await restarting
-    current()
     if (this.status.state === "error" && !perConversation) this.start()
     const agentProcess = this.processes.forConversation(conversationId)
     const saved = await store.get(conversationId)
     current()
-    const restartProcess = async () => {
-      if (this.warm?.process === agentProcess) this.discardWarm(this.warm)
+    if (saved && perConversation && this.warm?.process === agentProcess) {
+      // The process got the tools of the session it started with.
+      this.discardWarm(this.warm)
       this.replaceWarmSession()
       await agentProcess.stop()
       current()
     }
-    // The process got the tools of the session it started with.
-    if (saved && perConversation && this.warm?.process === agentProcess)
-      await restartProcess()
-    let connection: AcpAgentConnection | null = null
-    while (!connection) {
-      const connecting = agentProcess.connection()
-      // All conversations wait for a shared process, so none gives it up.
-      connection = perConversation
-        ? await answerTo(current(), connecting)
-        : await connecting
-      current()
-      if (!connection) await restartProcess()
-    }
+    const connection = await agentProcess.connection()
+    current()
 
     const live = this.sessions.get(conversationId)
     if (
@@ -944,32 +955,14 @@ export class AgentChat implements AgentChannel {
     }
     if (live) this.forgetSessionOf(conversationId)
 
-    const { warm } = this
-    let session: LiveSession | null = null
-    if (saved) {
-      session = await answerTo(
-        current(),
-        this.reopenSession(connection, conversationId, saved),
-      )
-    } else if (
-      warm?.process === agentProcess &&
-      this.routes.get(warm.route)?.conversationId === null
-    ) {
-      // Claims it: the agent holds the route from now on.
-      this.bindRoute(warm.route, conversationId)
-      const opened = await answerTo(current(), warm.session)
-      // Its process can have ended while no conversation used it.
-      if (opened?.generation === connection.generation) session = opened
-      this.discardWarm(warm)
-    }
-    while (!session) {
-      session = await answerTo(
-        current(),
-        this.newSession(connection, this.routeFor(conversationId)),
-      )
-      if (session) this.newSessionConfig = session.config
-    }
-    current()
+    let session = await this.requestSession(
+      connection,
+      conversationId,
+      saved,
+      !saved && this.warm?.process === agentProcess ? this.warm : null,
+      current,
+    )
+    if (session.asOpened) this.newSessionConfig = session.config
 
     const conflict = await store.compareAndSet(conversationId, saved, session)
     current()
@@ -980,22 +973,65 @@ export class AgentChat implements AgentChannel {
       } else {
         // Another bridge won while we were opening. Never prompt the loser
         // or replace the winner if it can't be reopened here.
-        session =
-          (saver &&
-            (await answerTo(
-              current(),
-              this.reopenSession(connection, conversationId, saver),
-            ))) ??
-          null
+        const winner =
+          saver &&
+          (await answerTo(
+            current(),
+            this.reopenSession(connection, conversationId, saver),
+          ))
         current()
-        if (!session)
+        if (!winner)
           throw new Error("The saved agent session changed. Please retry.")
+        session = winner
       }
     }
 
     this.sessions.set(conversationId, session)
     this.conversationBySession.set(sessionKey(session), conversationId)
     return session
+  }
+
+  // Reopens the saved session, takes the one started before the first message,
+  // or opens a new one. When that is not possible or given up as too old, it
+  // opens a new one, and whichever answers first is used: the first request
+  // can just be slow.
+  private async requestSession(
+    connection: AcpAgentConnection,
+    conversationId: string,
+    saved: SessionMapping | undefined,
+    warm: PendingWarmSession | null,
+    current: () => SessionOpening,
+  ): Promise<LiveSession> {
+    // Another conversation has claimed it.
+    if (warm && this.routes.get(warm.route)?.conversationId !== null)
+      warm = null
+    // The agent holds the route from now on.
+    if (warm) this.bindRoute(warm.route, conversationId)
+    const route = this.routeFor(conversationId)
+    if (!warm) this.routes.get(route)!.toolsListed = false
+    let answer: Promise<LiveSession | null> = saved
+      ? this.reopenSession(connection, conversationId, saved)
+      : warm
+        ? warm.session
+        : this.newSession(connection, route)
+    try {
+      for (;;) {
+        const session = await answerTo(current(), answer)
+        current()
+        // The process of a warm session can have ended before it was claimed.
+        if (session?.generation === connection.generation) return session
+        const earlier = session ? unanswered() : answer
+        answer = Promise.race([
+          earlier.then(
+            (late) => late ?? unanswered(),
+            () => unanswered(),
+          ),
+          this.newSession(connection, route),
+        ])
+      }
+    } finally {
+      this.discardWarm(warm)
+    }
   }
 
   // The effort levels depend on the model, so every open session takes a
