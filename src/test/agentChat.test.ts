@@ -4310,25 +4310,28 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
     expect(pids().map(isRunning)).toEqual([false, true])
   })
 
-  it("keeps the process when the agent ends the message after the limit", async () => {
-    // Given a stopped message past the limit, beside one of another chat, and
-    // a next message that waits
-    const { chat, outbox, pids, finish } = await startHanging({}, ["busy"])
-    stop(chat)
-    await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
+  it.each(["let go", "let go with an error"])(
+    "keeps the process when the agent ends the message after the limit: %s",
+    async (ending) => {
+      // Given a stopped message past the limit, beside one of another chat, and
+      // a next message that waits
+      const { chat, outbox, pids, finish } = await startHanging({}, ["busy"])
+      stop(chat)
+      await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
 
-    // When the agent ends it after all
-    prompt(chat, "other", "let go")
-    prompt(chat, "c1", "hello")
+      // When the agent ends it after all
+      prompt(chat, "other", ending)
+      prompt(chat, "c1", "hello")
 
-    // Then the next message is answered, and the other chat is not disturbed
-    await isAnswered(outbox, "c1-hello")
-    expect(endOf(outbox, "c1-hang")).toHaveLength(1)
-    expect(endOf(outbox, "busy-question")).toEqual([])
-    finish("busy")
-    await isAnswered(outbox, "busy-question")
-    expect(pids().map(isRunning)).toEqual([true])
-  })
+      // Then the next message is answered, and the other chat is not disturbed
+      await isAnswered(outbox, "c1-hello")
+      expect(endOf(outbox, "c1-hang")).toHaveLength(1)
+      expect(endOf(outbox, "busy-question")).toEqual([])
+      finish("busy")
+      await isAnswered(outbox, "busy-question")
+      expect(pids().map(isRunning)).toEqual([true])
+    },
+  )
 
   it("ends a waiting message at once when it is stopped, and lets the others go", async () => {
     // Given messages of two chats that wait for a third

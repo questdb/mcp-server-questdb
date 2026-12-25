@@ -7,7 +7,7 @@
 //               choice
 //   "notice"  — sends a warning notice in the middle of its reply
 //   "hang"    — starts to reply, then never ends, also when it is cancelled,
-//               until any chat sends "let go"
+//               until any chat sends "let go", or "let go with an error"
 //   "limit"   — stops at its output limit, mid-answer
 //   "edits"   — follows a plan: runs a command that prints, edits a file and
 //               creates one, reporting how full its context gets
@@ -123,7 +123,7 @@ let effort = "high"
 let sessionCount = 0
 const sessions = new Map()
 const cancelled = new Set()
-let letGo = () => {}
+let letGo = { resolve: () => {}, reject: () => {} }
 
 const text = (sessionId, chunk, messageId) => ({
   sessionId,
@@ -384,10 +384,12 @@ const app = acp
     }
     if (prompt.includes("hang")) {
       await client.notify("session/update", text(sessionId, "working"))
-      await new Promise((resolve) => (letGo = resolve))
+      await new Promise((resolve, reject) => (letGo = { resolve, reject }))
       return { stopReason: "cancelled" }
     }
-    if (prompt === "let go") letGo()
+    if (prompt === "let go") letGo.resolve()
+    if (prompt === "let go with an error")
+      letGo.reject(acp.RequestError.internalError())
     if (prompt.includes("slow")) {
       for (let i = 0; i < 200 && !cancelled.has(sessionId); i++) {
         await client.notify("session/update", text(sessionId, "."))

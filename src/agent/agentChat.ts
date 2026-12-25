@@ -1468,8 +1468,10 @@ export class AgentChat implements AgentChannel {
         })
       } finally {
         turn.prompting = false
+        // A process that is being ended says when it is gone.
+        if (this.restartCount === 0 && !this.processes.perConversation)
+          this.noLongerOverdue(conversationId)
       }
-      if (this.overdue.delete(conversationId)) this.wakeWaiting()
       if (ended()) return
       if (sendingInstructions) {
         session.instructionsPending = false
@@ -1581,10 +1583,9 @@ export class AgentChat implements AgentChannel {
     )
     this.overdue.add(conversationId)
     if (this.processes.perConversation) {
-      void this.processes.release(conversationId).then(() => {
-        this.overdue.delete(conversationId)
-        this.wakeWaiting()
-      })
+      void this.processes
+        .release(conversationId)
+        .then(() => this.noLongerOverdue(conversationId))
     } else {
       this.forgetSessionOf(conversationId)
     }
@@ -1593,6 +1594,10 @@ export class AgentChat implements AgentChannel {
       stopReason: "cancelled",
       usage: null,
     })
+  }
+
+  private noLongerOverdue(conversationId: string): void {
+    if (this.overdue.delete(conversationId)) this.wakeWaiting()
   }
 
   // Starts a shared process again to end its overdue messages, once no other
