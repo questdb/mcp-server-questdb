@@ -204,6 +204,12 @@ const noticesOf = (outbox: AgentOutboundMessage[], conversationId: string) =>
       : [],
   )
 
+const isReady = (msg: AgentOutboundMessage): msg is AgentStatusMessage =>
+  msg.type === "agent_status" && msg.state === "ready"
+
+const configOf = (outbox: AgentOutboundMessage[], conversationId: string) =>
+  outbox.filter(isReady).at(-1)?.conversationConfigs?.[conversationId]
+
 const replyText = (outbox: AgentOutboundMessage[], conversationId: string) =>
   outbox
     .flatMap((msg) =>
@@ -262,15 +268,10 @@ describe("AgentChat", () => {
       modelName: "Fast",
     })
     expect(replyText(outbox, "c1")).toBe("echo:hello")
-    const lastStatus = outbox
-      .filter((msg) => msg.type === "agent_status")
-      .at(-1)
-    expect(
-      lastStatus?.type === "agent_status" && lastStatus.config?.effort?.current,
-    ).toBe("low")
+    expect(configOf(outbox, "c1")?.effort?.current).toBe("low")
   })
 
-  it("publishes model and effort changes for the displayed session before the next prompt", async () => {
+  it("reports the model and effort of each conversation's own session", async () => {
     // Given an earlier conversation with its own model and effort
     const { chat, outbox } = await startChat()
     prompt(chat, "earlier", "hello")
@@ -280,12 +281,12 @@ describe("AgentChat", () => {
     prompt(chat, "current", "refresh options")
     const end = await waitFor(outbox, turnEnd("current"))
 
-    // Then the picker already has the new choices and the current selection
+    // Then each conversation has its own choices and current selection
     expect(end.result).toMatchObject({
       outcome: "completed",
       modelName: "Deep",
     })
-    const config = outbox.filter(isReady).at(-1)?.config
+    const config = configOf(outbox, "current")
     expect(config?.model?.current).toBe("deep")
     expect(config?.model?.choices.map(({ value }) => value)).toEqual([
       "fast",
@@ -299,13 +300,26 @@ describe("AgentChat", () => {
       "max",
     ])
 
-    // The background session's choices are kept until it is used again
-    outbox.length = 0
-    prompt(chat, "earlier", "again")
-    await waitFor(outbox, turnEnd("earlier"))
-    const earlier = outbox.filter(isReady).at(-1)?.config
+    const earlier = configOf(outbox, "earlier")
     expect(earlier?.model?.current).toBe("fast")
     expect(earlier?.model?.choices).toEqual(config?.model?.choices)
+
+    // And a new conversation starts with what the agent gives a new session
+    const status = outbox.filter(isReady).at(-1)
+    expect(status?.config?.model?.current).toBe("fast")
+    expect(status?.config?.effort?.current).toBe("high")
+
+    // When ten more conversations are used, then only theirs are reported
+    const next = Array.from({ length: 10 }, (_, index) => `next-${index}`)
+    for (const id of next) {
+      prompt(chat, id, "hello")
+      await waitFor(outbox, turnEnd(id))
+    }
+    expect(
+      Object.keys(
+        outbox.filter(isReady).at(-1)?.conversationConfigs ?? {},
+      ).sort(),
+    ).toEqual(next)
   })
 
   it.each([
@@ -1525,7 +1539,7 @@ describe("AgentChat", () => {
     prompt(chat, "c1", "hello")
     const end = await waitFor(outbox, turnEnd("c1"))
 
-    // Then history replay stays suppressed, settings are applied, status.config stays intact, and modelName is populated
+    // Then history replay stays suppressed, settings are applied and reported, and modelName is populated
     expect(
       setConfigCalls.filter(({ sessionId }) => sessionId === "saved-load-1"),
     ).toEqual([
@@ -1539,7 +1553,7 @@ describe("AgentChat", () => {
       stopReason: "end_turn",
       usage: null,
     })
-    const latestConfig = outbox.filter(isReady).at(-1)?.config
+    const latestConfig = configOf(outbox, "c1")
     expect(latestConfig?.model?.current).toBe("deep")
     expect(latestConfig?.model?.choices.map(({ value }) => value)).toEqual([
       "fast",
@@ -1632,7 +1646,7 @@ describe("AgentChat", () => {
     const { chat, outbox, store } = await startChat()
     await waitFor(outbox, isReady)
 
-    // When an earlier conversation sets status.config to deep/low, then a saved conversation resumes with {}
+    // When an earlier conversation uses deep/low, then a saved conversation resumes with {}
     chat.handleBrowserMessage({
       v: MCP_BRIDGE_VERSION,
       type: "agent_settings",
@@ -1649,7 +1663,7 @@ describe("AgentChat", () => {
     prompt(chat, "c1", "first")
     const end = await waitFor(outbox, turnEnd("c1"))
 
-    // Then applySettings still configures the reopened session, status.config is preserved, and modelName is populated
+    // Then applySettings still configures the reopened session, its config is reported, and modelName is populated
     expect(
       setConfigCalls.filter(({ sessionId }) => sessionId === "saved-resume-1"),
     ).toEqual([
@@ -1662,7 +1676,7 @@ describe("AgentChat", () => {
       stopReason: "end_turn",
       usage: null,
     })
-    const configAfterC1 = outbox.filter(isReady).at(-1)?.config
+    const configAfterC1 = configOf(outbox, "c1")
     expect(configAfterC1?.model?.current).toBe("deep")
     expect(configAfterC1?.model?.choices.map(({ value }) => value)).toEqual([
       "fast",
@@ -1706,7 +1720,7 @@ describe("AgentChat", () => {
       outcome: "completed",
       modelName: "Deep",
     })
-    const configAfterC2 = outbox.filter(isReady).at(-1)?.config
+    const configAfterC2 = configOf(outbox, "c2")
     expect(configAfterC2?.model?.choices.map(({ value }) => value)).toEqual([
       "fast",
       "deep",
@@ -2386,6 +2400,145 @@ describe("AgentChat", () => {
     expect(prompted.at(-1)).toEqual({ model: "deep", effort: "high" })
   })
 
+  // An agent whose effort levels depend on the model: Deep, its default, has
+  // two and Lite one. Its sessions have a model each, or all share one.
+  const installAgentWithLevels = ({
+    sharesModel = false,
+    startup = Promise.resolve(),
+  }: { sharesModel?: boolean; startup?: Promise<void> } = {}) => {
+    const levels: Record<string, string[]> = {
+      deep: ["low", "high"],
+      lite: ["low"],
+    }
+    const models: string[] = []
+    const modelOf = (sessionId: string) =>
+      sharesModel ? 0 : Number(sessionId.slice(2))
+    const select = (id: string, currentValue: string, values: string[]) => ({
+      id,
+      name: id,
+      type: "select" as const,
+      currentValue,
+      options: values.map((value) => ({ value, name: value })),
+    })
+    const configOptions = (model: string): acp.SessionConfigOption[] => [
+      select("model", model, Object.keys(levels)),
+      select("effort", "low", levels[model]),
+    ]
+    let opened = 0
+    const answeredOn: string[] = []
+    const app = acp
+      .agent()
+      .onRequest("initialize", async () => {
+        await startup
+        return { protocolVersion: acp.PROTOCOL_VERSION }
+      })
+      .onRequest("session/new", () => {
+        const sessionId = `s-${opened++}`
+        const model = (models[modelOf(sessionId)] ??= "deep")
+        return { sessionId, configOptions: configOptions(model) }
+      })
+      .onRequest("session/set_config_option", ({ params }) => {
+        const model = (models[modelOf(params.sessionId)] = String(params.value))
+        return { configOptions: configOptions(model) }
+      })
+      .onRequest("session/prompt", ({ params }) => {
+        answeredOn.push(models[modelOf(params.sessionId)])
+        return { stopReason: "end_turn" }
+      })
+    // Each start of the agent connects again.
+    const install = () => {
+      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+      transport.mockImplementation(function (this: acp.ClientApp) {
+        transport.mockRestore()
+        const connection = this.connect(app)
+        install()
+        return connection
+      })
+      onTestFinished(() => transport.mockRestore())
+    }
+    install()
+    return { answeredOn, models }
+  }
+
+  const chooseModel = (chat: AgentChat, model: string) =>
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_settings",
+      model,
+      effort: null,
+    })
+
+  it.each(["the agent was started again", "the first message was stopped"])(
+    "reports the chosen model's effort levels before the next message after %s",
+    async (route) => {
+      // Given an agent whose first session no conversation uses
+      let finishStartup = () => {}
+      installAgentWithLevels({
+        startup: new Promise((resolve) => (finishStartup = resolve)),
+      })
+      const { chat, outbox } = await startChat()
+      if (route === "the first message was stopped") {
+        prompt(chat, "c1", "hello")
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_cancel",
+          conversationId: "c1",
+        })
+        await waitFor(outbox, turnEnd("c1"))
+      }
+      finishStartup()
+      await waitFor(outbox, isReady)
+
+      // When the user picks another model
+      chooseModel(chat, "lite")
+      if (route === "the agent was started again") {
+        outbox.length = 0
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_restart",
+        })
+        await waitFor(outbox, isReady)
+      }
+
+      // Then that session has it, and the console knows its levels
+      await vi.waitFor(() => {
+        const config = outbox.filter(isReady).at(-1)?.config
+        expect(config?.model?.current).toBe("lite")
+        expect(config?.effort?.choices.map(({ value }) => value)).toEqual([
+          "low",
+        ])
+      })
+    },
+  )
+
+  it("answers on the chosen model when the agent has one model for all sessions", async () => {
+    // Given two conversations, and Lite picked after both used Deep
+    const { answeredOn, models } = installAgentWithLevels({ sharesModel: true })
+    const { chat, outbox } = await startChat()
+    for (const id of ["c1", "c2"]) {
+      prompt(chat, id, "hello")
+      await waitFor(outbox, turnEnd(id))
+    }
+    chooseModel(chat, "lite")
+    await vi.waitFor(() => expect(models).toEqual(["lite"]))
+
+    // When a new conversation's first message is stopped, Deep is picked again
+    // and the first conversation goes on
+    prompt(chat, "c3", "hello")
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel",
+      conversationId: "c3",
+    })
+    chooseModel(chat, "deep")
+    outbox.length = 0
+    prompt(chat, "c1", "again")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then
+    expect(answeredOn).toEqual(["deep", "deep", "deep"])
+  })
+
   it("keeps each conversation's QuestDB tools on its own route when the agent shares MCP servers between sessions", async () => {
     // Given an agent like OpenCode, and conversations c1 and c2 that each
     // registered their route, c2 last
@@ -2525,9 +2678,6 @@ const pidsIn = (path: string): number[] =>
   existsSync(path)
     ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(Number)
     : []
-
-const isReady = (msg: AgentOutboundMessage): msg is AgentStatusMessage =>
-  msg.type === "agent_status" && msg.state === "ready"
 
 describe("AgentChat restart", () => {
   it("uses the signed-in process for the first prompt after a successful restart", async () => {
@@ -2854,10 +3004,7 @@ describe("AgentChat restart", () => {
     await Promise.resolve()
 
     // Then the warm session does not overwrite the active conversation's config
-    const latestStatus = outbox
-      .filter((msg): msg is AgentStatusMessage => msg.type === "agent_status")
-      .at(-1)
-    expect(latestStatus?.config?.model?.current).toBe("saved-model")
+    expect(configOf(outbox, "saved-chat")?.model?.current).toBe("saved-model")
   })
 
   it.each(["agent_restart", "stop"] as const)(
@@ -4294,8 +4441,11 @@ describe("AgentChat with a process per conversation", () => {
       "INFO",
       "stopped the idle agent process of conversation c1",
     )
-    // The retired conversation's bound route is evicted with its process
+    // The retired conversation's bound route is evicted with its process, and
+    // the console no longer gets its configuration
     expect(chat.routeOf(c1FirstRoute)).toBeNull()
+    expect(configOf(outbox, "c1")).toBeUndefined()
+    expect(configOf(outbox, "c2")).toBeDefined()
 
     // When the first conversation, whose process was stopped, continues
     chat.handleBrowserMessage({

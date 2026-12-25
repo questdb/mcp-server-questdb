@@ -65,6 +65,9 @@ export const DETACHED_GRACE_MS = 30_000
 // start. Gemini CLI gives a server 10 minutes and Claude Code a hook as long,
 // so this only ends a request that would never be answered.
 const SESSION_REQUEST_MINUTES = 11
+// Each configuration lists all of the agent's models, and every status has
+// those of this many conversations.
+const MAX_REPORTED_CONVERSATIONS = 10
 const MAX_BUFFERED_MESSAGES = 5_000
 const MAX_BUFFERED_BYTES = 32 * 1024 * 1024
 const EXPIRED_REPLY =
@@ -144,6 +147,9 @@ type LiveSession = {
   // The first non-command prompt carries the Console instructions for
   // agents that do not read the MCP server's own instructions.
   instructionsPending: boolean
+  // As the agent opened it. The effort can depend on the models a session had
+  // before, so only the first change shows what a new session would use.
+  asOpened?: boolean
   // Reopened, and the agent has not started to reply yet. Its notices until
   // then are about the reopening, like Codex's warning that the session was
   // recorded with another model before the console's model applies.
@@ -241,7 +247,6 @@ const unlessStopped = async <T>(
 
 type AgentStatus = {
   state: AgentState
-  config: AgentConfig | null
   error: string | null
   commands: AgentCommand[]
   acceptsImages: boolean
@@ -283,17 +288,16 @@ export class AgentChat implements AgentChannel {
   private readonly processes: AgentProcesses
   private status: AgentStatus = {
     state: "starting",
-    config: null,
     error: null,
     commands: [],
     acceptsImages: false,
   }
   private settings: DesiredAgentConfig = { model: null, effort: null }
-  // The console has one picker. It follows the latest prompt even if an
-  // earlier conversation is still opening or answering.
-  private configConversationId: string | null = null
+  // What a new session last started with, once the console's settings applied.
+  private newSessionConfig: AgentConfig | null = null
   private warm: PendingWarmSession | null = null
   private warmAttempt = 0
+  // Most recently used last.
   private sessions = new Map<string, LiveSession>()
   // Keyed by sessionKey(): session ids are only unique within one process.
   private conversationBySession = new Map<string, string>()
@@ -492,7 +496,17 @@ export class AgentChat implements AgentChannel {
       v: MCP_BRIDGE_VERSION,
       type: "agent_status",
       ...this.status,
+      config: this.newConversationConfig(),
+      conversationConfigs: Object.fromEntries(
+        [...this.sessions]
+          .slice(-MAX_REPORTED_CONVERSATIONS)
+          .map(([id, { config }]) => [id, config]),
+      ),
     })
+  }
+
+  private newConversationConfig(): AgentConfig | null {
+    return this.warm?.opened?.config ?? this.newSessionConfig
   }
 
   private discardWarm(warm: PendingWarmSession | null): void {
@@ -508,36 +522,27 @@ export class AgentChat implements AgentChannel {
     const route = this.newRoute()
     const agentProcess = this.processes.forWarmSession()
     this.setStatus({ state: "starting", error: null })
+    const abandoned = () => {
+      if (!this.stopped && attempt === this.warmAttempt) return false
+      this.dropUnclaimedRoute(route)
+      return true
+    }
     const open = async (): Promise<WarmSession | null> => {
       try {
         const connection = await agentProcess.connection()
-        if (this.stopped || attempt !== this.warmAttempt) {
-          this.dropUnclaimedRoute(route)
-          return null
-        }
+        if (abandoned()) return null
         const created = await this.newSession(connection, route)
-        if (this.stopped || attempt !== this.warmAttempt) {
-          this.dropUnclaimedRoute(route)
-          return null
-        }
+        if (abandoned()) return null
         const opened = (warm.opened = { ...created, route })
+        await this.applySettingsBetweenTurns(opened)
+        if (abandoned()) return null
         this.checkTools(opened, route)
-        const acceptsImages =
-          connection.capabilities.promptCapabilities?.image === true
-        if (this.configConversationId === null || this.status.config === null) {
-          this.setStatus({
-            state: "ready",
-            config: created.config,
-            error: null,
-            acceptsImages,
-          })
-        } else if (this.status.state === "starting") {
-          this.setStatus({
-            state: "ready",
-            error: null,
-            acceptsImages,
-          })
-        }
+        this.setStatus({
+          state: "ready",
+          error: null,
+          acceptsImages:
+            connection.capabilities.promptCapabilities?.image === true,
+        })
         return opened
       } catch (err) {
         this.dropUnclaimedRoute(route)
@@ -567,7 +572,6 @@ export class AgentChat implements AgentChannel {
     if (this.stopped) return
     this.freshProcessNeeded = false
     this.forgetLiveSessions()
-    this.configConversationId = null
     const attempt = this.warmAttempt
     this.restartCount++
     try {
@@ -591,6 +595,12 @@ export class AgentChat implements AgentChannel {
     this.discardWarm(this.warm)
     this.routes.clear()
     this.routeByConversation.clear()
+    this.sendStatus()
+  }
+
+  private openSessions(): LiveSession[] {
+    const warm = this.warm?.opened
+    return [...this.sessions.values(), ...(warm ? [warm] : [])]
   }
 
   private forgetProcessOf(conversationId: string): void {
@@ -606,6 +616,7 @@ export class AgentChat implements AgentChannel {
     if (!session) return
     this.sessions.delete(conversationId)
     this.conversationBySession.delete(sessionKey(session))
+    this.sendStatus()
   }
 
   private handleAgentExit(): void {
@@ -661,11 +672,13 @@ export class AgentChat implements AgentChannel {
         _meta: CLAUDE_SESSION_META,
       }),
     )
+    this.newSessionConfig = toAgentConfig(response)
     return {
       generation: connection.generation,
       agent: connection.agent,
       sessionId: response.sessionId,
-      config: toAgentConfig(response),
+      config: this.newSessionConfig,
+      asOpened: true,
       instructionsPending: true,
     }
   }
@@ -702,10 +715,8 @@ export class AgentChat implements AgentChannel {
     const { label } = this.config.launch
     const error = `${label} could not start the QuestDB tools. Check that no proxy or firewall blocks connections to 127.0.0.1, then try again. ${label} reported: ${reason.slice(0, 300)}`
     this.toolsFailures.set(key, error)
-    const warm = this.warm?.opened
-    const inUse =
-      this.conversationBySession.has(key) || (warm && sessionKey(warm) === key)
-    if (!inUse) return
+    if (!this.openSessions().some((session) => sessionKey(session) === key))
+      return
     this.freshProcessNeeded = true
     this.config.log("WARN", `agent unavailable: ${error}`)
     this.setStatus({ state: "error", error })
@@ -750,7 +761,7 @@ export class AgentChat implements AgentChannel {
       const { config, unconfirmed } = resolveReopenedConfig(
         response,
         this.reopeningConfig.get(reopeningKey) ?? null,
-        this.status.config,
+        this.newConversationConfig(),
       )
       return {
         generation: connection.generation,
@@ -815,6 +826,8 @@ export class AgentChat implements AgentChannel {
     ) {
       if (pendingWarm) this.discardWarm(pendingWarm)
       if (saved && !saved.instructionsPending) live.instructionsPending = false
+      this.sessions.delete(conversationId)
+      this.sessions.set(conversationId, live)
       return live
     }
     if (live) this.forgetSessionOf(conversationId)
@@ -869,40 +882,37 @@ export class AgentChat implements AgentChannel {
     return session
   }
 
-  // The session the console's pickers describe: the latest prompt's or,
-  // before the first prompt, the warm one.
-  private configSession(): LiveSession | null {
-    return this.configConversationId === null
-      ? (this.warm?.opened ?? null)
-      : (this.sessions.get(this.configConversationId) ?? null)
-  }
-
-  // The effort levels depend on the model, so an open session takes a change
-  // at once and reports what it then uses. Otherwise, and while its turn runs,
-  // the change waits for the next message.
+  // The effort levels depend on the model, so every open session takes a
+  // change at once and the console learns what each then uses. A session whose
+  // turn runs takes it with its next message.
   private async changeSettings({
     model,
     effort,
   }: DesiredAgentConfig): Promise<void> {
     if (model === this.settings.model && effort === this.settings.effort) return
     const settings = (this.settings = { model, effort })
-    const session = this.configSession()
-    if (!session || this.activeTurns.has(this.configConversationId ?? ""))
-      return
-    let refusal: unknown = null
+    const busy = [...this.activeTurns.keys()].map((id) => this.sessions.get(id))
+    const idle = this.openSessions().filter((open) => !busy.includes(open))
+    await Promise.all(
+      idle.map(async (session) => {
+        await this.applySettingsBetweenTurns(session)
+        // A later change reports instead.
+        if (this.settings === settings) this.sendStatus()
+      }),
+    )
+  }
+
+  // A setting the agent refuses is only logged here: the next message, which
+  // needs it, fails with the reason.
+  private async applySettingsBetweenTurns(session: LiveSession): Promise<void> {
     try {
-      await this.applySettings(session, settings)
+      await this.applySettings(session, this.settings)
     } catch (err) {
-      refusal = err
-    }
-    // A later change or another session's prompt reports instead.
-    if (this.settings !== settings || this.configSession() !== session) return
-    if (refusal)
       this.config.log(
         "WARN",
-        `agent refused a setting: ${describeAgentError(refusal, this.config.launch)}`,
+        `agent refused a setting: ${describeAgentError(err, this.config.launch)}`,
       )
-    this.setStatus({ config: session.config })
+    }
   }
 
   // One request at a time per session, in the order they were asked for, so
@@ -925,6 +935,7 @@ export class AgentChat implements AgentChannel {
     // One change at a time: a new model can offer other effort levels, so
     // each next change is checked against the config the agent returned.
     const attempted = new Set<string>()
+    const startsAsNew = session.asOpened
     for (;;) {
       const change = configChanges(
         session.config,
@@ -933,12 +944,14 @@ export class AgentChat implements AgentChannel {
       ).find(({ configId }) => !attempted.has(configId))
       if (!change) break
       attempted.add(change.configId)
+      session.asOpened = false
       session.config = await this.applyChange(session, change)
       this.config.log(
         "INFO",
         `agent setting: ${change.configId} = ${change.value}`,
       )
     }
+    if (startsAsNew) this.newSessionConfig = session.config
   }
 
   private async applyChange(
@@ -1017,7 +1030,6 @@ export class AgentChat implements AgentChannel {
       this.stopped || this.activeTurns.get(conversationId) !== turn
     const stoppedSetup = this.stoppedSetups.get(conversationId)
     this.activeTurns.set(conversationId, turn)
-    this.configConversationId = conversationId
     let warmToClaim: PendingWarmSession | null = null
     try {
       if (stoppedSetup) {
@@ -1088,22 +1100,12 @@ export class AgentChat implements AgentChannel {
       this.checkTools(session, this.routeByConversation.get(conversationId))
       const readsImages =
         turn.connection.capabilities.promptCapabilities?.image === true
-      if (this.configConversationId === conversationId) {
-        // A prompt can recover from a failed warm start on a new process.
-        this.setStatus({
-          state: "ready",
-          config: session.config,
-          error: null,
-          acceptsImages: readsImages,
-        })
-      } else if (this.status.state === "starting") {
-        this.setStatus({
-          state: "ready",
-          ...(this.status.config === null ? { config: session.config } : {}),
-          error: null,
-          acceptsImages: readsImages,
-        })
-      }
+      // A prompt can recover from a failed warm start on a new process.
+      this.setStatus({
+        state: "ready",
+        error: null,
+        acceptsImages: readsImages,
+      })
       // A new session has not received its first ordinary prompt. If the
       // console skipped previously delivered history, request it before
       // running anything. A resumed session keeps its delivery state.
@@ -1180,7 +1182,6 @@ export class AgentChat implements AgentChannel {
         (unusable ||
           (!wasEnded && this.status.state === "starting" && this.warm === null))
       ) {
-        if (this.status.config === null) this.configConversationId = null
         this.setStatus({ state: "error", error })
       }
       this.config.log("ERROR", `agent turn failed: ${error}`)
@@ -1198,7 +1199,6 @@ export class AgentChat implements AgentChannel {
         this.warm === null &&
         this.activeTurns.size === 0
       ) {
-        if (this.status.config === null) this.configConversationId = null
         this.openWarmSession()
       }
     }
@@ -1328,11 +1328,12 @@ export class AgentChat implements AgentChannel {
         if (merged) this.reopeningConfig.set(key, merged)
         return
       }
-      const conversationId = this.conversationBySession.get(key)
-      if (!conversationId) return
-      const session = this.sessions.get(conversationId)
+      const session = this.openSessions().find(
+        (candidate) => sessionKey(candidate) === key,
+      )
       if (session) {
         session.config = withSessionModel(next, session.config)
+        session.asOpened = false
         if (session.unconfirmedConfig) {
           if (next.model) {
             session.unconfirmedConfig.model = false
@@ -1341,9 +1342,7 @@ export class AgentChat implements AgentChannel {
             session.unconfirmedConfig.effort = false
           }
         }
-        if (this.configConversationId === conversationId) {
-          this.setStatus({ config: session.config })
-        }
+        this.sendStatus()
       }
       return
     }
