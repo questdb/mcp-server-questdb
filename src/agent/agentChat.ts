@@ -78,6 +78,8 @@ const EXPIRED_REPLY =
 const INCOMPLETE_REPLY =
   "The reply was too large to restore after reconnecting. Please retry."
 
+export const MISSING_TOOLS_HINT = `Check its settings for the MCP server ${QUESTDB_MCP_SERVER_NAME}, then run connect again.`
+
 const CANCELLED_PERMISSION: acp.RequestPermissionResponse = {
   outcome: { outcome: "cancelled" },
 }
@@ -316,6 +318,11 @@ const unlessStopped = async <T>(
   }
 }
 
+// Whether the agent has its QuestDB tools: "listed" once it asked for them,
+// "failed" when it reported that they did not start, "missing" when it answered
+// a message without asking for them. A problem stays until it asks for them.
+export type AgentToolsState = "unknown" | "listed" | "failed" | "missing"
+
 type AgentStatus = {
   state: AgentState
   error: string | null
@@ -386,6 +393,7 @@ export class AgentChat implements AgentChannel {
   private reopeningConfig = new Map<string, AgentConfig>()
   // Why the agent could not start a session's QuestDB tools, by sessionKey().
   private toolsFailures = new Map<string, string>()
+  private toolsProblem: "failed" | "missing" | null = null
   // Route segment of a session's MCP URL → its conversation. The warm
   // session's route is known before any conversation claims it (null): agents
   // connect to their MCP servers as soon as the session opens.
@@ -445,6 +453,17 @@ export class AgentChat implements AgentChannel {
 
   routeOf(route: string): QuestdbMcpRoute | null {
     return this.routes.get(route) ?? null
+  }
+
+  get toolsState(): AgentToolsState {
+    if (this.toolsProblem) return this.toolsProblem
+    const isListed = [...this.routes.values()].some((r) => r.toolsListed)
+    return isListed ? "listed" : "unknown"
+  }
+
+  handleToolsListed(): void {
+    this.toolsProblem = null
+    this.sendStatus()
   }
 
   turnSignalFor(conversationId: string): AbortSignal | undefined {
@@ -812,11 +831,35 @@ export class AgentChat implements AgentChannel {
     const { label } = this.config.launch
     const error = `${label} could not start the QuestDB tools. Check that no proxy or firewall blocks connections to 127.0.0.1, then try again. ${label} reported: ${reason.slice(0, 300)}`
     this.toolsFailures.set(key, error)
+    this.toolsProblem = "failed"
     if (!this.openSessions().some((session) => sessionKey(session) === key))
       return
     this.freshProcessNeeded = true
     this.config.log("WARN", `agent unavailable: ${error}`)
     this.setStatus({ state: "error", error })
+  }
+
+  // For an answered message. Agents ask for the tools when a session opens, or
+  // at the latest for its first message, so one that has not asked has none.
+  // Said once, not with every message.
+  private reportMissingTools(conversationId: string, turnId: string): void {
+    if (this.toolsState !== "unknown") return
+    this.toolsProblem = "missing"
+    const title = `${this.config.launch.label} has not loaded the QuestDB tools`
+    this.config.log("WARN", title)
+    this.deliver({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_update",
+      conversationId,
+      turnId,
+      update: {
+        kind: "notice",
+        severity: "warning",
+        title,
+        description: `It cannot work with QuestDB without them. ${MISSING_TOOLS_HINT}`,
+      },
+    })
+    this.sendStatus()
   }
 
   // Picks the agent's own session back up after a bridge restart. Resume
@@ -1345,6 +1388,8 @@ export class AgentChat implements AgentChannel {
       }
       if (ended()) return
       this.config.log("INFO", `agent turn finished: ${response.stopReason}`)
+      if (!isCommand && response.stopReason !== "cancelled")
+        this.reportMissingTools(conversationId, turnId)
       this.endTurn(conversationId, {
         outcome: "completed",
         modelName: confirmedModelName(session.config.model),

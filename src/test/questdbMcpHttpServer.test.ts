@@ -39,6 +39,7 @@ const startServer = async (
   turnSignalFor: (conversationId: string) => AbortSignal | undefined = (id) =>
     id === "conversation-1" ? new AbortController().signal : undefined,
   routeOf: (route: string) => QuestdbMcpRoute | null = defaultRouteOf,
+  onToolsListed?: () => void,
 ) => {
   session.attachAgentChannel({
     info: { id: "fake", label: "Fake Agent", cwd: "/tmp" },
@@ -52,6 +53,7 @@ const startServer = async (
     session,
     token: TOKEN,
     routeOf,
+    onToolsListed,
     log,
   })
   servers.push(server)
@@ -122,13 +124,21 @@ describe("questdb MCP HTTP server", () => {
       ),
       permissions: { grantSchemaAccess: true, read: true, write: false },
     })
-    const server = await startServer(session)
+    const onToolsListed = vi.fn()
+    const server = await startServer(
+      session,
+      undefined,
+      undefined,
+      undefined,
+      onToolsListed,
+    )
 
     // When
     const response = await listTools(server.urlFor(ROUTE))
 
     // Then
     expect(response.status).toBe(200)
+    expect(onToolsListed).toHaveBeenCalledOnce()
     const { result } = (await response.json()) as {
       result: {
         tools: { name: string; annotations: Record<string, boolean> }[]

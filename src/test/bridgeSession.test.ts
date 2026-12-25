@@ -15,6 +15,7 @@ import {
   CONSOLE_AGENT_CHAT_WAIT_MS,
   watchConsoleAgentChat,
 } from "../agent/connect.js"
+import type { AgentToolsState } from "../agent/agentChat.js"
 import { WebSocket } from "ws"
 import { createBrowserConn } from "../wsServer.js"
 import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
@@ -2071,32 +2072,73 @@ describe("BridgeSession — agent channel", () => {
   it.each<{
     agent: string
     answers: boolean
-    statuses: [AgentState, string?][]
+    statuses: [AgentState, AgentToolsState, string?][]
     printed: RegExp[]
   }>([
     {
       agent: "ready agent in a console without agent chat",
       answers: false,
-      statuses: [["ready"]],
+      statuses: [["ready", "listed"]],
       printed: [/does not work in the AI Assistant yet.*Update QuestDB/],
     },
     {
       agent: "ready agent",
       answers: true,
-      statuses: [["ready"]],
+      statuses: [["ready", "listed"]],
       printed: [/^Connected: /],
     },
     {
       agent: "agent that is still starting",
       answers: true,
-      statuses: [["starting"]],
+      statuses: [["starting", "unknown"]],
       printed: [],
     },
     {
       agent: "signed-out agent that recovers",
       answers: true,
-      statuses: [["error", "Sign in first."], ["starting"], ["ready"]],
-      printed: [/does not work.*Sign in first\./, /^Connected: /],
+      statuses: [
+        ["ready", "listed"],
+        ["error", "listed", "Sign in first."],
+        ["starting", "unknown"],
+        ["ready", "unknown"],
+        ["ready", "listed"],
+        ["starting", "unknown"],
+        ["ready", "unknown"],
+      ],
+      printed: [
+        /^Connected: /,
+        /does not work.*Sign in first\./,
+        /is ready .* has not loaded the QuestDB tools yet/,
+        /^Connected: /,
+      ],
+    },
+    {
+      agent: "agent whose QuestDB tools fail with every message",
+      answers: true,
+      statuses: [
+        ["ready", "unknown"],
+        ["error", "failed", "No tools."],
+        ["starting", "failed"],
+        ["ready", "failed"],
+        ["error", "failed", "No tools."],
+      ],
+      printed: [
+        /is ready .* has not loaded the QuestDB tools yet/,
+        /does not work.*No tools\./,
+      ],
+    },
+    {
+      agent: "agent that answers without the QuestDB tools",
+      answers: true,
+      statuses: [
+        ["ready", "unknown"],
+        ["ready", "missing"],
+        ["ready", "missing"],
+      ],
+      printed: [
+        /is ready .* has not loaded the QuestDB tools yet/,
+        /answered without the QuestDB tools.*questdb_console/,
+      ],
     },
   ])(
     "tells the terminal once about each state of a $agent",
@@ -2117,14 +2159,17 @@ describe("BridgeSession — agent channel", () => {
             model: null,
             effort: null,
           })
-        for (const [state, error = null] of seen)
-          watched.onAgentStatus({
-            v: MCP_BRIDGE_VERSION,
-            type: "agent_status",
-            state,
-            error,
-            config: null,
-          })
+        for (const [state, tools, error = null] of seen)
+          watched.onAgentStatus(
+            {
+              v: MCP_BRIDGE_VERSION,
+              type: "agent_status",
+              state,
+              error,
+              config: null,
+            },
+            tools,
+          )
         vi.advanceTimersByTime(CONSOLE_AGENT_CHAT_WAIT_MS)
       }
 

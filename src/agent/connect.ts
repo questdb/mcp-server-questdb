@@ -12,7 +12,11 @@ import { createShutdownController } from "../shutdown.js"
 import { toolDeadlineMs } from "../toolDeadlines.js"
 import { startWsServer } from "../wsServer.js"
 import { confirmGeminiWorkspaceTrust } from "./geminiWorkspaceTrust.js"
-import { AgentChat } from "./agentChat.js"
+import {
+  AgentChat,
+  MISSING_TOOLS_HINT,
+  type AgentToolsState,
+} from "./agentChat.js"
 import {
   AgentNotRunnable,
   resolveAgentLaunch,
@@ -70,19 +74,29 @@ export const CONSOLE_AGENT_CHAT_WAIT_MS = 5_000
 
 // Passes `channel` on, and prints whether the agent works in the console that
 // paired: what to do when the console does not answer, else what the agent's own
-// status says. Prints only what differs from the last time. A console that
-// reconnects after it answered is not asked again.
+// status says. It works once it has loaded the QuestDB tools, which can take
+// until its first message. Prints only what differs from the last time. A
+// console that reconnects after it answered is not asked again.
 export const watchConsoleAgentChat = (
   channel: AgentChannel,
   print: (lines: string[]) => void,
 ): AgentChannel & {
-  onAgentStatus: (status: AgentStatusMessage) => void
+  onAgentStatus: (status: AgentStatusMessage, tools: AgentToolsState) => void
   stop: () => void
 } => {
   const { label } = channel.info
   // Whether the paired console sent an agent chat frame; null while it may.
   let answered: boolean | null = null
   let status: AgentStatusMessage | null = null
+  let tools: AgentToolsState = "unknown"
+  const works = [`Connected: ${label} works in the Web Console's AI Assistant.`]
+  const isReady = [
+    `${label} is ready in the Web Console's AI Assistant, but has not loaded the QuestDB tools yet.`,
+    "Some agents load them with your first message. This terminal tells you once it has them.",
+  ]
+  // Whether it was told that the agent is ready, or works, since it last
+  // stopped working. A start while the tools keep failing is no news.
+  let toldReady = false
   let printed = ""
   let timer: ReturnType<typeof setTimeout> | null = null
   let stopped = false
@@ -98,18 +112,31 @@ export const watchConsoleAgentChat = (
         "If the Web Console shows a connection dialog, accept it.",
         "If it shows no dialog, it does not support agent chat. Update QuestDB, then open the link again.",
       ]
-    if (status?.state === "ready")
-      return [`Connected: ${label} works in the Web Console's AI Assistant.`]
     if (status?.state === "error")
       return [
         `${label} does not work in the AI Assistant. ${status.error ?? ""}`,
         "You can start it again from the AI Assistant.",
       ]
-    return null
+    if (status?.state !== "ready") return null
+    switch (tools) {
+      case "listed":
+        return works
+      case "unknown":
+        return toldReady ? null : isReady
+      case "missing":
+        return [
+          `${label} answered without the QuestDB tools, so it cannot work with QuestDB.`,
+          MISSING_TOOLS_HINT,
+        ]
+      case "failed":
+        return null
+    }
   }
   const update = () => {
     const lines = linesNow()
     if (stopped || !lines || lines.join() === printed) return
+    if (lines === works || lines === isReady) toldReady = true
+    else if (printed === works.join()) toldReady = false
     printed = lines.join()
     print(lines)
   }
@@ -146,8 +173,9 @@ export const watchConsoleAgentChat = (
       if (stopped) return
       channel.onBrowserDetached()
     },
-    onAgentStatus: (next) => {
+    onAgentStatus: (next, nextTools) => {
       status = next
+      tools = nextTools
       update()
     },
     stop: () => {
@@ -277,12 +305,13 @@ export const runConnect = async (
       session,
       token: mcpToken,
       routeOf: (route) => chat?.routeOf(route) ?? null,
+      onToolsListed: () => chat?.handleToolsListed(),
       log,
     })
     mcpHttp = startedMcpHttp
 
     let shuttingDown = false
-    const startedChat = new AgentChat({
+    const startedChat: AgentChat = new AgentChat({
       info: { id: launch.id, label, cwd: options.workspace },
       launch,
       questdbMcpServerFor: (route) => ({
@@ -294,7 +323,8 @@ export const runConnect = async (
       store,
       send: (msg) => {
         if (shuttingDown) return false
-        if (msg.type === "agent_status") watchedChannel?.onAgentStatus(msg)
+        if (msg.type === "agent_status")
+          watchedChannel?.onAgentStatus(msg, startedChat.toolsState)
         return session.sendToBrowser(msg)
       },
       log,

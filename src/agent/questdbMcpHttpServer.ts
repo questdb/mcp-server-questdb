@@ -84,11 +84,13 @@ type QuestdbMcpHttpServerConfig = {
   // Resolves the route segment of a session's MCP URL; null for an unknown
   // route. A known route has no conversation until one claims its session.
   routeOf: (route: string) => QuestdbMcpRoute | null
+  // Called each time an agent has loaded the tools of a route.
+  onToolsListed?: () => void
   log: Log
 }
 
 const createQuestdbMcpServer = (
-  { session, log }: QuestdbMcpHttpServerConfig,
+  { session, onToolsListed, log }: QuestdbMcpHttpServerConfig,
   route: QuestdbMcpRoute,
 ) => {
   const server = new Server(
@@ -101,6 +103,7 @@ const createQuestdbMcpServer = (
   server.setRequestHandler(ListToolsRequestSchema, () => {
     const tools = session.getChatTools()
     route.toolsListed = tools.length > 0
+    if (route.toolsListed) onToolsListed?.()
     return { tools }
   })
   server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {

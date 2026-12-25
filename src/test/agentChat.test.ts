@@ -65,6 +65,8 @@ type ChatOptions = {
   launch?: Partial<AgentLaunch>
   mcpUrl?: string | ((route: string) => string)
   onMcpServerOffered?: (chat: AgentChat, route: string) => void
+  // Whether the agent asks for the QuestDB tools when it opens a session.
+  loadsTools?: boolean
   // Whether the console's socket takes a frame right now.
   writable?: (msg: AgentOutboundMessage) => boolean
   maxBufferedBytes?: number
@@ -76,6 +78,7 @@ const startChat = async ({
   launch,
   mcpUrl = "http://127.0.0.1:1/mcp",
   onMcpServerOffered,
+  loadsTools = true,
   writable = () => true,
   maxBufferedBytes,
 }: ChatOptions = {}): Promise<Harness> => {
@@ -97,6 +100,7 @@ const startChat = async ({
     info: { id: "fake", label: "Fake Agent", cwd: folder },
     launch: agent,
     questdbMcpServerFor: (route) => {
+      chat.routeOf(route)!.toolsListed = loadsTools
       onMcpServerOffered?.(chat, route)
       return {
         type: "http",
@@ -1883,6 +1887,42 @@ describe("AgentChat", () => {
       ).toBe("error")
     },
   )
+
+  it("says once that an agent answered without asking for the QuestDB tools", async () => {
+    // Given an agent that does not load them, and a command, which can run
+    // without them
+    const { chat, outbox } = await startChat({ loadsTools: false })
+    prompt(chat, "c1", "/compact")
+    await waitFor(outbox, turnEnd("c1"))
+    expect(noticesOf(outbox, "c1")).toEqual([])
+    expect(chat.toolsState).toBe("unknown")
+
+    // When it answers messages, also after it was started again
+    prompt(chat, "c2", "hello")
+    await waitFor(outbox, turnEnd("c2"))
+    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    prompt(chat, "c3", "hello")
+    await waitFor(outbox, turnEnd("c3"))
+
+    // Then the first answer says it, and the agent stays usable
+    expect(noticesOf(outbox, "c2")).toEqual([
+      expect.objectContaining({
+        severity: "warning",
+        title: "Fake Agent has not loaded the QuestDB tools",
+      }),
+    ])
+    expect(noticesOf(outbox, "c3")).toEqual([])
+    expect(outbox.some((msg) => msg.type === "agent_status" && msg.error)).toBe(
+      false,
+    )
+    expect(chat.toolsState).toBe("missing")
+
+    // When it asks for them after all
+    chat.handleToolsListed()
+
+    // Then the problem is over
+    expect(chat.toolsState).not.toBe("missing")
+  })
 
   it("keeps Gemini's interrupted stream separate from the retried response", async () => {
     const { chat, outbox } = await startChat({

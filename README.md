@@ -47,6 +47,8 @@ name the agent.
 2. It starts the agent and prints a link. Open it and accept the
    connection; the AI Assistant opens with the agent selected, and the
    terminal confirms that the agent works there, or says why it does not.
+   Some agents load the QuestDB tools only with your first message; the
+   terminal confirms it then.
 3. Pick the agent's model and effort in the AI Assistant, next to the message box.
 
 The agent runs in `~/.questdb/mcp-server/workspace` unless you pass
