@@ -12,6 +12,7 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import * as acp from "@agentclientprotocol/sdk"
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest"
+import { WebSocket } from "ws"
 import type {
   AgentOutboundMessage,
   AgentQuestionMessage,
@@ -41,6 +42,7 @@ import {
 import { AgentSessionStore } from "../agent/agentSessionStore.js"
 import { autoApprovalOf, isQuestdbToolCall } from "../agent/agentPermissions.js"
 import { parseInboundAgentMessage } from "../agent/inboundMessages.js"
+import { createBrowserConn } from "../wsServer.js"
 
 const FAKE_AGENT = fileURLToPath(
   new URL("./fixtures/fakeAgent.mjs", import.meta.url),
@@ -2302,8 +2304,96 @@ describe("AgentChat", () => {
     )
   })
 
-  it("preserves code-fence image tracking across usage, notice and plan updates", async () => {
-    // Given an image on disk and an agent that emits metadata mid-fence
+  const usage: acp.SessionUpdate = {
+    sessionUpdate: "usage_update",
+    used: 100,
+    size: 1_000,
+  }
+  const notice: acp.SessionUpdate = {
+    sessionUpdate: "notice",
+    severity: "info",
+    title: "Still working",
+  }
+  const plan: acp.SessionUpdate = {
+    sessionUpdate: "plan",
+    entries: [
+      { content: "Render chart", priority: "medium", status: "in_progress" },
+    ],
+  }
+  const toolCall: acp.SessionUpdate = {
+    sessionUpdate: "tool_call",
+    toolCallId: "build",
+    title: "make build",
+  }
+  const toolCallUpdate: acp.SessionUpdate = {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "build",
+  }
+  const thought: acp.SessionUpdate = {
+    sessionUpdate: "agent_thought_chunk",
+    content: { type: "text", text: "Next, the chart." },
+  }
+  const fenced = "```md\n![example](PATH)\n"
+  const afterFence = "```\n![real](PATH)"
+  const afterFenceShown = "```\n![real](DATA)"
+  it.each<
+    [
+      name: string,
+      messageId: string | undefined,
+      pieces: (string | acp.SessionUpdate)[],
+      shown: string[],
+    ]
+  >([
+    [
+      "remembers an open code block across usage, notice and plan updates",
+      undefined,
+      [fenced, usage, notice, plan, afterFence],
+      [fenced, "usage", "notice", "plan", afterFenceShown],
+    ],
+    [
+      "remembers an open code block across an update of a tool call",
+      undefined,
+      [fenced, toolCallUpdate, afterFence],
+      [fenced, "tool_call_update", afterFenceShown],
+    ],
+    [
+      "waits for the rest of an image across an update of a tool call",
+      undefined,
+      ["See ![real](", toolCallUpdate, "PATH)"],
+      ["See ", "tool_call_update", "![real](DATA)"],
+    ],
+    [
+      "remembers an open code block when a message goes on after a tool call",
+      "m1",
+      [fenced, toolCall, afterFence],
+      [fenced, "tool_call", afterFenceShown],
+    ],
+    [
+      "remembers an open code block when a message goes on after a thought",
+      "m1",
+      [fenced, thought, afterFence],
+      [fenced, "thought_chunk", afterFenceShown],
+    ],
+    [
+      "sees a code block that starts when a message goes on after a tool call",
+      "m1",
+      ["See:", toolCall, "```md\n\n![example](PATH)\n```\n"],
+      ["See:", "tool_call", "```md\n\n![example](PATH)\n```\n"],
+    ],
+    [
+      "starts a new message after a tool call without message IDs",
+      undefined,
+      [fenced, toolCall, "![real](PATH)"],
+      [fenced, "tool_call", "![real](DATA)"],
+    ],
+    [
+      "shows all text before a tool call that comes after it",
+      "m1",
+      ["Look!", toolCall, " Done"],
+      ["Look!", "tool_call", " Done"],
+    ],
+  ])("%s", async (_name, messageId, pieces, shown) => {
+    // Given an image on disk and an agent whose reply has other updates in it
     const folder = mkdtempSync(join(tmpdir(), "agent-fence-image-"))
     folders.push(folder)
     const imagePath = join(folder, "chart.png")
@@ -2318,41 +2408,22 @@ describe("AgentChat", () => {
       }))
       .onRequest("session/new", () => ({ sessionId: "s" }))
       .onRequest("session/prompt", async ({ client, params }) => {
-        const sendText = (text: string) =>
-          client.notify("session/update", {
+        for (const piece of pieces) {
+          await client.notify("session/update", {
             sessionId: params.sessionId,
-            update: {
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text },
-            },
+            update:
+              typeof piece === "string"
+                ? {
+                    sessionUpdate: "agent_message_chunk",
+                    messageId,
+                    content: {
+                      type: "text",
+                      text: piece.replace("PATH", imagePath),
+                    },
+                  }
+                : piece,
           })
-        await sendText(`\`\`\`md\n![example](${imagePath})\n`)
-        await client.notify("session/update", {
-          sessionId: params.sessionId,
-          update: { sessionUpdate: "usage_update", used: 100, size: 1_000 },
-        })
-        await client.notify("session/update", {
-          sessionId: params.sessionId,
-          update: {
-            sessionUpdate: "notice",
-            severity: "info",
-            title: "Still working",
-          },
-        })
-        await client.notify("session/update", {
-          sessionId: params.sessionId,
-          update: {
-            sessionUpdate: "plan",
-            entries: [
-              {
-                content: "Render chart",
-                priority: "medium",
-                status: "in_progress",
-              },
-            ],
-          },
-        })
-        await sendText(`\`\`\`\n![real](${imagePath})`)
+        }
         return { stopReason: "end_turn" }
       })
     const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
@@ -2367,11 +2438,24 @@ describe("AgentChat", () => {
     prompt(chat, "c1", "fence")
     await waitFor(outbox, turnEnd("c1"))
 
-    // Then the fenced example stays literal and the real image after the fence is inlined
-    const reply = replyText(outbox, "c1")
-    expect(reply).toContain(`![example](${imagePath})`)
-    expect(reply).toContain(
-      `![real](data:image/png;base64,${pngBytes.toString("base64")})`,
+    // Then only the image outside a code block is written in, and the text and
+    // the other updates keep their order
+    const data = `data:image/png;base64,${pngBytes.toString("base64")}`
+    const received: string[] = []
+    let afterText = false
+    for (const msg of outbox) {
+      if (msg.type !== "agent_update" || msg.update.kind === "dispatched")
+        continue
+      const { update } = msg
+      const isText = update.kind === "message_chunk"
+      if (isText && afterText) received[received.length - 1] += update.text
+      else received.push(isText ? update.text : update.kind)
+      afterText = isText
+    }
+    expect(received).toEqual(
+      shown.map((part) =>
+        part.replace("PATH", imagePath).replace("DATA", data),
+      ),
     )
   })
 
@@ -4711,6 +4795,79 @@ describe("AgentChat while the console is away", () => {
       if (result.outcome === "failed") expect(result.error).toMatch(/retry/i)
       expect(replyText(outbox, "c1")).toBe(
         count === 5000 ? "x".repeat(count) : "",
+      )
+    },
+  )
+
+  it.each([
+    ["just fits the replay", 5, "completed"],
+    ["is too large for the replay", 6, "failed"],
+  ] as const)(
+    "gives a returning console all of a reply that %s, or says it is lost",
+    async (_name, count, outcome) => {
+      // Given a socket that has sent nothing on yet, and an agent that replies
+      // with large pieces while the console is away
+      const piece = "x".repeat(6_600_000)
+      const app = acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+        }))
+        .onRequest("session/new", () => ({ sessionId: "s" }))
+        .onRequest("session/prompt", async ({ client, params }) => {
+          for (let i = 0; i < count; i++)
+            await client.notify("session/update", {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: piece },
+              },
+            })
+          return { stopReason: "end_turn" }
+        })
+      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+      transport.mockImplementation(function (this: acp.ClientApp) {
+        transport.mockRestore()
+        return this.connect(app)
+      })
+      onTestFinished(() => transport.mockRestore())
+      const terminate = vi.fn()
+      const socket = {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        send: (data: string) => {
+          socket.bufferedAmount += data.length
+        },
+        close: () => undefined,
+        terminate,
+      }
+      const conn = createBrowserConn(socket, {})
+      const log = vi.fn<Log>()
+      const { chat, outbox } = await startChat({
+        log,
+        writable: (msg) => conn.send(msg),
+        onDispatched: (chat) => chat.onBrowserDetached(),
+      })
+      await waitFor(outbox, isReady)
+      prompt(chat, "c1", "large")
+      await vi.waitFor(
+        () =>
+          expect(log).toHaveBeenCalledWith(
+            "INFO",
+            expect.stringMatching(/^agent turn finished/),
+          ),
+        { timeout: 5000 },
+      )
+
+      // When the console returns
+      chat.onBrowserAttached(true)
+
+      // Then the socket takes the whole replay, and only a complete reply ends
+      // as completed
+      expect(terminate).not.toHaveBeenCalled()
+      expect(outbox.filter(turnEnd("c1"))[0].result.outcome).toBe(outcome)
+      expect(replyText(outbox, "c1").length).toBe(
+        outcome === "completed" ? count * piece.length : 0,
       )
     },
   )

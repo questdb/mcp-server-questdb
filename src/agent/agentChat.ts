@@ -1648,10 +1648,15 @@ export class AgentChat implements AgentChannel {
     if (!this.stopped && session) this.updateSettingsOf(session)
   }
 
-  // Sends what of the reply waited for the rest of an image.
-  private flushReply(conversationId: string, turn: ActiveTurn): void {
+  // Sends what of the reply waited for the rest of an image. The next piece
+  // starts a new message, unless `messageGoesOn`.
+  private flushReply(
+    conversationId: string,
+    turn: ActiveTurn,
+    messageGoesOn = false,
+  ): void {
     if (!turn.reply) return
-    const text = turn.reply.stream.flush()
+    const text = turn.reply.stream.flush(messageGoesOn)
     if (!text) return
     this.deliver({
       v: MCP_BRIDGE_VERSION,
@@ -1784,14 +1789,11 @@ export class AgentChat implements AgentChannel {
       const text = turn.reply.stream.push(update.text)
       if (!text) return
       update = { ...update, text }
-    } else if (
-      turn.reply &&
-      update.kind !== "usage" &&
-      update.kind !== "notice" &&
-      update.kind !== "plan"
-    ) {
-      // A step between two parts of the reply ends the part before it.
-      this.flushReply(conversationId, turn)
+    } else if (update.kind === "tool_call" || update.kind === "thought_chunk") {
+      // The console shows these after the text so far. As there, only the
+      // agent's own ID says that its message goes on after them.
+      const hasOwnId = turn.reply?.messageId != null && !turn.geminiAttempt
+      this.flushReply(conversationId, turn, hasOwnId)
     }
     this.deliver({
       v: MCP_BRIDGE_VERSION,

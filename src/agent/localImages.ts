@@ -447,8 +447,10 @@ export class LocalImageStream {
     return next.text
   }
 
-  flush(): string {
-    const { text } = inlineOutsideCode(
+  // The text that waited. The next piece starts a new message, or a new line
+  // of this one when `messageGoesOn`.
+  flush(messageGoesOn = false): string {
+    const { text, position } = inlineOutsideCode(
       this.held,
       this.position,
       this.cwd,
@@ -456,7 +458,10 @@ export class LocalImageStream {
       true,
     )
     this.held = ""
-    this.position = REPLY_START
+    this.position = {
+      ...REPLY_START,
+      fence: messageGoesOn ? position.fence : null,
+    }
     return text
   }
 }
