@@ -1840,6 +1840,36 @@ describe("AgentChat", () => {
     )
   })
 
+  it.each(["before", "after"])(
+    "says why the QuestDB tools did not start when the agent reports it %s it opens the session",
+    async (when) => {
+      // Given an agent that reports the failure while no message uses the session
+      const { chat, outbox } = await startChat({
+        launch: { env: { FAKE_AGENT_TOOLS_FAIL: when } },
+      })
+      const isToolsError = (
+        msg: AgentOutboundMessage,
+      ): msg is AgentStatusMessage =>
+        msg.type === "agent_status" &&
+        msg.state === "error" &&
+        /could not start the QuestDB tools.*502 Bad Gateway/.test(
+          msg.error ?? "",
+        )
+
+      // Then the console learns it before the first message
+      await waitFor(outbox, isToolsError)
+
+      // And a message does not make the agent look ready
+      outbox.length = 0
+      prompt(chat, "c1", "hello")
+      await waitFor(outbox, turnEnd("c1"))
+      await waitFor(outbox, isToolsError)
+      expect(
+        outbox.filter((msg) => msg.type === "agent_status").at(-1)?.state,
+      ).toBe("error")
+    },
+  )
+
   it("keeps Gemini's interrupted stream separate from the retried response", async () => {
     const { chat, outbox } = await startChat({
       launch: { id: "gemini" },

@@ -38,6 +38,9 @@
 //                                servers registered last, like OpenCode
 //   FAKE_AGENT_RESUME_KEEPS_MCP — ignores the MCP servers in a resume of a
 //                                session it still has open, like Codex
+//   FAKE_AGENT_TOOLS_FAIL      — reports that the questdb_console server did not
+//                                start, like Codex: "before" or "after" it
+//                                answers session/new
 //   FAKE_AGENT_START_DELAY_MS  — waits this long before it reads `initialize`
 //   FAKE_AGENT_PID_FILE        — appends its process id to this file
 import { appendFileSync, existsSync } from "node:fs"
@@ -151,6 +154,22 @@ const callQuestdbTool = async (server, name = "get_tables", args = {}) => {
   return body.result?.content?.[0]?.text ?? JSON.stringify(body)
 }
 
+const TOOLS_FAIL = process.env.FAKE_AGENT_TOOLS_FAIL
+const reportToolsFailure = (client, sessionId) =>
+  client.notify("session/update", {
+    sessionId,
+    update: {
+      sessionUpdate: "tool_call",
+      toolCallId: "mcp_startup.questdb_console.1",
+      kind: "other",
+      title: "mcp__questdb_console__startup",
+      status: "failed",
+      content: [
+        { type: "content", content: { type: "text", text: "502 Bad Gateway" } },
+      ],
+    },
+  })
+
 const app = acp
   .agent({ name: "fake-agent" })
   .onRequest("initialize", ({ params }) => {
@@ -177,9 +196,12 @@ const app = acp
     authenticated = true
     return {}
   })
-  .onRequest("session/new", ({ params, client }) => {
+  .onRequest("session/new", async ({ params, client }) => {
     const sessionId = `fake-${++sessionCount}`
     registerMcpServers(sessionId, params.mcpServers)
+    if (TOOLS_FAIL === "before") await reportToolsFailure(client, sessionId)
+    if (TOOLS_FAIL === "after")
+      setTimeout(() => void reportToolsFailure(client, sessionId), 5)
     // Like real agents, list its commands once the session is open.
     setTimeout(() => {
       void client.notify("session/update", {

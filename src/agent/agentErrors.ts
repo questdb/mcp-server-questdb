@@ -1,4 +1,6 @@
+import type * as acp from "@agentclientprotocol/sdk"
 import type { AgentLaunch } from "./agentPresets.js"
+import { QUESTDB_MCP_SERVER_NAME } from "./questdbMcpHttpServer.js"
 
 const AUTH_REQUIRED_CODE = -32000
 
@@ -23,6 +25,36 @@ export const isAuthError = (err: unknown): boolean => {
       message,
     )
   )
+}
+
+// The running agent process cannot serve conversations. The message tells the
+// user why and what to do.
+export class AgentUnusable extends Error {}
+
+// Whether only a new agent process can get past the error.
+export const needsFreshProcess = (err: unknown): boolean =>
+  isAuthError(err) || err instanceof AgentUnusable
+
+// Why the agent could not start the QuestDB tools, when the update says so.
+// Codex reports it as a failed tool call, Claude Code as a notice.
+export const toolsFailureIn = (update: acp.SessionUpdate): string | null => {
+  if (update.sessionUpdate === "notice") {
+    const { title, description } = update
+    return title.includes(QUESTDB_MCP_SERVER_NAME) &&
+      /failed to start/i.test(title)
+      ? [title, description].filter(Boolean).join(": ")
+      : null
+  }
+  if (
+    update.sessionUpdate !== "tool_call" ||
+    update.status !== "failed" ||
+    update.title !== `mcp__${QUESTDB_MCP_SERVER_NAME}__startup`
+  )
+    return null
+  const [output] = update.content ?? []
+  return output?.type === "content" && output.content.type === "text"
+    ? output.content.text
+    : "no reason"
 }
 
 // Some agents pass on an API error as JSON, sometimes JSON inside JSON, like
@@ -50,6 +82,7 @@ export const describeAgentError = (
   err: unknown,
   launch: AgentLaunch,
 ): string => {
+  if (err instanceof AgentUnusable) return err.message
   const notAllowed = NOT_ALLOWED_HINTS[launch.id]
   if (notAllowed && isNotAllowedError(err)) return notAllowed
   if (isAuthError(err)) {

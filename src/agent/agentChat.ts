@@ -40,7 +40,12 @@ import {
   QUESTDB_MCP_SERVER_NAME,
   type QuestdbMcpRoute,
 } from "./questdbMcpHttpServer.js"
-import { describeAgentError, isAuthError } from "./agentErrors.js"
+import {
+  AgentUnusable,
+  describeAgentError,
+  needsFreshProcess,
+  toolsFailureIn,
+} from "./agentErrors.js"
 import type { AgentLaunch } from "./agentPresets.js"
 import type { AgentSessionStore, SessionMapping } from "./agentSessionStore.js"
 import { parseHttpUrl } from "./agentContent.js"
@@ -139,8 +144,6 @@ type LiveSession = {
   // recorded with another model before the console's model applies.
   reopened?: boolean
 }
-
-class GeminiToolsUnavailable extends Error {}
 
 type WarmSession = LiveSession & { route: string }
 
@@ -276,6 +279,8 @@ export class AgentChat implements AgentChannel {
   // Config option updates emitted while reopening a session, merged once
   // session/resume or session/load resolves.
   private reopeningConfig = new Map<string, AgentConfig>()
+  // Why the agent could not start a session's QuestDB tools, by sessionKey().
+  private toolsFailures = new Map<string, string>()
   // Route segment of a session's MCP URL → its conversation. The warm
   // session's route is known before any conversation claims it (null): agents
   // connect to their MCP servers as soon as the session opens.
@@ -481,7 +486,7 @@ export class AgentChat implements AgentChannel {
     const route = this.newRoute()
     const agentProcess = this.processes.forWarmSession()
     this.setStatus({ state: "starting", error: null })
-    const session = (async (): Promise<WarmSession | null> => {
+    const open = async (): Promise<WarmSession | null> => {
       try {
         const connection = await agentProcess.connection()
         if (this.stopped || attempt !== this.warmAttempt) {
@@ -493,6 +498,8 @@ export class AgentChat implements AgentChannel {
           this.routes.delete(route)
           return null
         }
+        const opened = (warm.opened = { ...created, route })
+        this.checkTools(opened, route)
         const acceptsImages =
           connection.capabilities.promptCapabilities?.image === true
         if (this.configConversationId === null || this.status.config === null) {
@@ -509,30 +516,25 @@ export class AgentChat implements AgentChannel {
             acceptsImages,
           })
         }
-        return { ...created, route }
+        return opened
       } catch (err) {
         this.routes.delete(route)
         if (this.stopped || attempt !== this.warmAttempt) return null
-        if (isAuthError(err) || err instanceof GeminiToolsUnavailable)
-          this.freshProcessNeeded = true
-        this.setStatus({
-          state: "error",
-          error: describeAgentError(err, this.config.launch),
-        })
+        if (needsFreshProcess(err)) this.freshProcessNeeded = true
+        const error = describeAgentError(err, this.config.launch)
+        this.config.log("WARN", `agent unavailable: ${error}`)
+        this.setStatus({ state: "error", error })
         return null
       }
-    })()
+    }
     const warm: PendingWarmSession = {
       attempt,
       route,
       process: agentProcess,
-      session,
+      session: open(),
       opened: null,
     }
     this.warm = warm
-    void session.then((opened) => {
-      warm.opened = opened
-    })
   }
 
   private async restart(): Promise<void> {
@@ -558,6 +560,7 @@ export class AgentChat implements AgentChannel {
       this.conversationBySession.delete(sessionKey(session))
     }
     this.sessions.clear()
+    this.toolsFailures.clear()
     this.warmAttempt++
     this.discardWarm(this.warm)
     this.routes.clear()
@@ -624,7 +627,6 @@ export class AgentChat implements AgentChannel {
       mcpServers: [this.config.questdbMcpServerFor(route)],
       _meta: CLAUDE_SESSION_META,
     })
-    this.checkGeminiTools(route)
     return {
       generation: connection.generation,
       agent: connection.agent,
@@ -634,14 +636,33 @@ export class AgentChat implements AgentChannel {
     }
   }
 
-  // Gemini finishes MCP discovery before it opens the session, even when
-  // workspace trust or MCP settings silently disabled the server.
-  private checkGeminiTools(route: string): void {
-    const entry = this.routes.get(route)
+  // Runs before the agent is reported ready with this session. Codex reports
+  // tools that failed to start. Gemini finishes MCP discovery before it opens
+  // the session, even when workspace trust or MCP settings silently disabled
+  // the server.
+  private checkTools(session: LiveSession, route: string | undefined): void {
+    const failure = this.toolsFailures.get(sessionKey(session))
+    if (failure) throw new AgentUnusable(failure)
+    const entry = route && this.routes.get(route)
     if (this.config.launch.id === "gemini" && entry && !entry.toolsListed)
-      throw new GeminiToolsUnavailable(
+      throw new AgentUnusable(
         `Gemini CLI did not load the QuestDB tools. Open Gemini CLI in ${this.info.cwd}, run /permissions trust and choose Trust folder, then try again. If you already trust it, check that Gemini allows the ${QUESTDB_MCP_SERVER_NAME} MCP server.`,
       )
+  }
+
+  // The report can arrive before the session's request is answered, which
+  // checkTools covers, or once the agent is already reported ready.
+  private handleToolsFailure(key: string, reason: string): void {
+    const { label } = this.config.launch
+    const error = `${label} could not start the QuestDB tools. Check that no proxy or firewall blocks connections to 127.0.0.1, then try again. ${label} reported: ${reason.slice(0, 300)}`
+    this.toolsFailures.set(key, error)
+    const warm = this.warm?.opened
+    const inUse =
+      this.conversationBySession.has(key) || (warm && sessionKey(warm) === key)
+    if (!inUse) return
+    this.freshProcessNeeded = true
+    this.config.log("WARN", `agent unavailable: ${error}`)
+    this.setStatus({ state: "error", error })
   }
 
   // Picks the agent's own session back up after a bridge restart. Resume
@@ -673,7 +694,6 @@ export class AgentChat implements AgentChannel {
           ? await connection.agent.request("session/load", params)
           : null
       if (!response) return null
-      this.checkGeminiTools(route)
       const { config, unconfirmed } = resolveReopenedConfig(
         response,
         this.reopeningConfig.get(reopeningKey) ?? null,
@@ -691,7 +711,6 @@ export class AgentChat implements AgentChannel {
         reopened: true,
       }
     } catch (err) {
-      if (err instanceof GeminiToolsUnavailable) throw err
       this.config.log(
         "WARN",
         `could not reopen agent session ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -996,6 +1015,7 @@ export class AgentChat implements AgentChannel {
       if (ended() || !session) return
       await this.applySettings(session, desired)
       if (this.stopped) return
+      this.checkTools(session, this.routeByConversation.get(conversationId))
       const readsImages =
         turn.connection.capabilities.promptCapabilities?.image === true
       if (this.configConversationId === conversationId) {
@@ -1084,12 +1104,11 @@ export class AgentChat implements AgentChannel {
       }
       const error = describeAgentError(err, this.config.launch)
       const wasEnded = ended()
-      const authOrTools =
-        isAuthError(err) || err instanceof GeminiToolsUnavailable
-      if (authOrTools) this.freshProcessNeeded = true
+      const unusable = needsFreshProcess(err)
+      if (unusable) this.freshProcessNeeded = true
       if (
         this.restartCount === 0 &&
-        (authOrTools ||
+        (unusable ||
           (!wasEnded && this.status.state === "starting" && this.warm === null))
       ) {
         if (this.status.config === null) this.configConversationId = null
@@ -1227,6 +1246,8 @@ export class AgentChat implements AgentChannel {
       return
     }
     const key = sessionKey({ generation, sessionId: notification.sessionId })
+    const toolsFailure = toolsFailureIn(notification.update)
+    if (toolsFailure) this.handleToolsFailure(key, toolsFailure)
     if (notification.update.sessionUpdate === "config_option_update") {
       const next = toAgentConfig({
         configOptions: notification.update.configOptions,
