@@ -1473,6 +1473,57 @@ describe("AgentChat", () => {
     }
   })
 
+  it("answers a tool call that is still open when its turn ends by itself", async () => {
+    // Given a turn with a tool call that the console is still running
+    const { session, sent, attach, hello } = createBridge()
+    const { chat, outbox } = await startChat()
+    session.attachAgentChannel(chat)
+    attach()
+    hello()
+    prompt(chat, "c1", "question")
+    const { requestId: question } = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+    const running = session.callBrowserTool(
+      "run_query",
+      { sql: "insert into t values (1)" },
+      undefined,
+      "c1",
+    )
+    const [call] = sent.filter((msg) => msg.type === "tool_call")
+
+    // When the agent finishes its reply without waiting for the call
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_question_answer",
+      requestId: question,
+      answers: null,
+    })
+    const end = await waitFor(outbox, turnEnd("c1"))
+
+    // Then the call is answered at once, not as cancelled by the user, and its
+    // late result goes nowhere
+    expect(end.result).toMatchObject({ stopReason: "end_turn" })
+    expect(await running).toEqual({
+      content: [
+        {
+          type: "text",
+          text: "turn_ended: your reply in the Web Console chat ended before this tool call finished. The call may have completed in the console. Verify current state first; do NOT retry a data-modifying call unless verification shows it did not apply.",
+        },
+      ],
+      isError: true,
+    })
+    const answered = sent.length
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "tool_result",
+      requestId: call.requestId,
+      content: [{ type: "text", text: "late" }],
+    })
+    expect(sent).toHaveLength(answered)
+  })
+
   it("turns a sign-in failure into instructions instead of a protocol error", async () => {
     // Given
     const { chat, outbox } = await startChat()

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto"
 import type * as acp from "@agentclientprotocol/sdk"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { redactUrlCredentials } from "../consoleOrigin.js"
-import type { AgentChannel } from "../bridgeSession.js"
+import { TURN_ENDED, type AgentChannel } from "../bridgeSession.js"
 import type {
   AgentCommand,
   AgentConfig,
@@ -1572,6 +1572,9 @@ export class AgentChat implements AgentChannel {
       }
     }
     this.sendTurnEnd(conversationId, turn.turnId, result)
+    // An agent's background work can still wait for a tool call of this turn,
+    // which the console dropped with it.
+    turn.cancellation.abort(TURN_ENDED)
     this.wakeWaitingForPage()
     const session = this.sessions.get(conversationId)
     if (!this.stopped && session) this.updateSettingsOf(session)

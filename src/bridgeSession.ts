@@ -79,6 +79,15 @@ const INTERRUPTED_TURN_TEXT =
   "The call may have completed in the console. Verify current state first; " +
   "do NOT retry a data-modifying call unless verification shows it did not apply."
 
+// Why a turn's signal aborts when the turn ended without being stopped.
+export const TURN_ENDED = "ended"
+
+const ENDED_TURN_TEXT =
+  "turn_ended: your reply in the Web Console chat ended before this tool call " +
+  "finished. The call may have completed in the console. Verify current state " +
+  "first; do NOT retry a data-modifying call unless verification shows it did " +
+  "not apply."
+
 // A deadline timeout means the result was lost, not that the work was rolled
 // back — the console may have committed it (e.g. a long INSERT that finished
 // just as the deadline fired). Carry the same do-not-blindly-retry guidance as
@@ -154,6 +163,7 @@ export type BrowserConn = {
 
 export type AgentChannel = {
   info: AgentInfo
+  // Aborts when the turn is stopped, or with TURN_ENDED when it ends otherwise.
   turnSignalFor: (conversationId: string) => AbortSignal | undefined
   handleBrowserMessage: (msg: AgentInboundMessage) => void
   // A frame that failed validation, which the console waits on an answer to.
@@ -703,9 +713,11 @@ export class BridgeSession {
             content: [
               {
                 type: "text",
-                text: turnSignal?.aborted
-                  ? INTERRUPTED_TURN_TEXT
-                  : "cancelled: caller cancelled tool call",
+                text: !turnSignal?.aborted
+                  ? "cancelled: caller cancelled tool call"
+                  : turnSignal.reason === TURN_ENDED
+                    ? ENDED_TURN_TEXT
+                    : INTERRUPTED_TURN_TEXT,
               },
             ],
             isError: true,
