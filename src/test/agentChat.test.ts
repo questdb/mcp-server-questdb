@@ -2593,29 +2593,35 @@ describe("AgentChat", () => {
     },
   )
 
-  it("reports what a new conversation starts with after another model was picked and changed back at once", async () => {
-    // Given a conversation on Deep and High
-    installAgentWithLevels()
-    const { chat, outbox } = await startChat()
-    prompt(chat, "c1", "hello")
-    await waitFor(outbox, turnEnd("c1"))
+  it.each(["at once", "later"])(
+    "reports what a new conversation starts with when another model is picked and changed back %s",
+    async (when) => {
+      // Given a conversation on Deep and High
+      installAgentWithLevels()
+      const { chat, outbox } = await startChat()
+      prompt(chat, "c1", "hello")
+      await waitFor(outbox, turnEnd("c1"))
+      const reported = (model: string, effort: string) =>
+        vi.waitFor(() =>
+          expect(configOf(outbox, "c1")).toMatchObject({
+            model: { current: model },
+            effort: { current: effort },
+          }),
+        )
 
-    // When its session switches to Lite and back, which lowers its effort
-    chooseModel(chat, "lite")
-    chooseModel(chat, "deep")
-    await vi.waitFor(() =>
-      expect(configOf(outbox, "c1")).toMatchObject({
+      // When its session switches to Lite and back, which lowers its effort
+      chooseModel(chat, "lite")
+      if (when === "later") await reported("lite", "low")
+      chooseModel(chat, "deep")
+      await reported("deep", "low")
+
+      // Then a new conversation still starts on High
+      expect(outbox.filter(isReady).at(-1)?.config).toMatchObject({
         model: { current: "deep" },
-        effort: { current: "low" },
-      }),
-    )
-
-    // Then a new conversation still starts on High
-    expect(outbox.filter(isReady).at(-1)?.config).toMatchObject({
-      model: { current: "deep" },
-      effort: { current: "high" },
-    })
-  })
+        effort: { current: "high" },
+      })
+    },
+  )
 
   it("asks again for a model the agent never reported when it does not answer the first request", async () => {
     // Given a saved conversation on Deep, Lite picked, and an agent that says

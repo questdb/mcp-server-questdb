@@ -366,6 +366,9 @@ export class AgentChat implements AgentChannel {
   private settings: DesiredAgentConfig = { model: null, effort: null }
   // What a new session starts with, once the console's settings applied.
   private newSessionConfig: AgentConfig | null = null
+  // What a session shows right after it opened on a model, or switched to it as
+  // its first change. Later, the effort can depend on the models before.
+  private freshConfigs = new Map<string | undefined, AgentConfig>()
   private warm: PendingWarmSession | null = null
   private warmAttempt = 0
   // Most recently used last.
@@ -1030,6 +1033,7 @@ export class AgentChat implements AgentChannel {
 
   private noteOpened({ config }: LiveSession): void {
     this.newSessionConfig = config
+    this.freshConfigs.set(config.model?.current, config)
   }
 
   // The effort levels depend on the model, so every open session takes a
@@ -1100,7 +1104,7 @@ export class AgentChat implements AgentChannel {
     // each next one is checked against the config the agent returned.
     const answered = new Set<string>()
     const givenUp = new Map<string, Promise<true>>()
-    const opened = session.asOpened ? session.config : null
+    const { asOpened } = session
     try {
       for (;;) {
         if (change.askedAgain) answered.clear()
@@ -1111,18 +1115,16 @@ export class AgentChat implements AgentChannel {
           session.unconfirmedConfig,
         ).find(({ configId }) => !answered.has(configId))
         if (!next) {
-          // The effort can depend on the models a session had before, so
-          // back on the model it opened with, it no longer shows a new one's.
-          if (opened)
+          const { model } = session.config
+          const fresh = this.freshConfigs.get(model?.current)
+          if (asOpened || model?.current === wanted.model)
             this.newSessionConfig =
-              wanted.effort === null &&
-              opened.model?.current === session.config.model?.current
-                ? opened
-                : session.config
+              wanted.effort === null && fresh ? fresh : session.config
           return
         }
         const { configId, value } = next
         const setting = `${configId} = ${value}`
+        const isFirst = session.asOpened
         session.asOpened = false
         // Asked for again, the agent can still answer the first request first.
         const answer = Promise.race([
@@ -1134,6 +1136,9 @@ export class AgentChat implements AgentChannel {
           if (await answerTo(change, answer, change.stopped)) {
             answered.add(configId)
             givenUp.delete(setting)
+            const { model } = session.config
+            if (isFirst && model?.id === configId)
+              this.freshConfigs.set(model.current, session.config)
             this.config.log("INFO", `agent setting: ${setting}`)
           } else {
             givenUp.set(setting, answer)
