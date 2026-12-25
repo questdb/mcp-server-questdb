@@ -2060,7 +2060,8 @@ describe("the Pi preset", () => {
     writeFileSync(join(adapterRoot, ".installed"), key)
     expect(isAgentInstalled("pi", install)).toBe(true)
 
-    return { root, bin, cli, adapterEntry }
+    const agentDir = join(home, ".pi", "agent")
+    return { home, root, bin, cli, adapterEntry, agentDir }
   }
 
   const writePackageMarker = (pkgDir: string): string => {
@@ -2095,7 +2096,7 @@ describe("the Pi preset", () => {
     "accepts Node.js %s and launches the preinstalled Pi adapter",
     async (version) => {
       // Given a runnable Pi CLI on a supported Node.js release without a standalone or beside-bin SDK layout
-      const { cli, adapterEntry } = setupPiEnvironment(version)
+      const { cli, adapterEntry, agentDir } = setupPiEnvironment(version)
       const notify = vi.fn()
 
       // When resolving the Pi preset
@@ -2110,15 +2111,34 @@ describe("the Pi preset", () => {
         env: {
           PI_ACP_PI_PACKAGE_DIR: cli,
           PI_ACP_QUIET_STARTUP: "1",
+          PI_CODING_AGENT_DIR: agentDir,
         },
       })
       expect(notify).not.toHaveBeenCalled()
     },
   )
 
+  it.each([
+    ["~/pi-work", (home: string) => join(home, "pi-work")],
+    ["pi-work", () => resolve("pi-work")],
+  ])(
+    "gives the adapter the folder that PI_CODING_AGENT_DIR=%s means to Pi",
+    async (value, expected) => {
+      // Given a value the adapter would resolve inside the workspace
+      const { home } = setupPiEnvironment()
+      vi.stubEnv("PI_CODING_AGENT_DIR", value)
+
+      // When resolving the Pi preset
+      const launch = await resolvePi()
+
+      // Then the adapter reads the folder that holds the user's Pi login
+      expect(launch.env.PI_CODING_AGENT_DIR).toBe(expected(home))
+    },
+  )
+
   it("resolves PI_ACP_PI_PACKAGE_DIR from a standalone Pi install layout", async () => {
     // Given a standalone Pi layout (<root>/bin/pi + <root>/install/current-version + releases/<ver>/...)
-    const { root, bin, adapterEntry } = setupPiEnvironment()
+    const { root, bin, adapterEntry, agentDir } = setupPiEnvironment()
     const version = "1.2.3-rc.1+build_2"
     const installs = join(root, "install")
     mkdirSync(installs, { recursive: true })
@@ -2142,6 +2162,7 @@ describe("the Pi preset", () => {
       env: {
         PI_ACP_PI_PACKAGE_DIR: standalonePkg,
         PI_ACP_QUIET_STARTUP: "1",
+        PI_CODING_AGENT_DIR: agentDir,
       },
     })
     expect(notify).not.toHaveBeenCalled()
@@ -2222,7 +2243,7 @@ describe("the Pi preset", () => {
 
   it("resolves PI_ACP_PI_PACKAGE_DIR from a beside-bin npm layout", async () => {
     // Given a Pi CLI with @earendil-works/pi-coding-agent installed beside bin (Windows npm layout)
-    const { bin, adapterEntry } = setupPiEnvironment()
+    const { bin, adapterEntry, agentDir } = setupPiEnvironment()
     const npmPkg = writePackageMarker(join(bin, "node_modules", PI_PACKAGE))
     const notify = vi.fn()
 
@@ -2238,6 +2259,7 @@ describe("the Pi preset", () => {
       env: {
         PI_ACP_PI_PACKAGE_DIR: npmPkg,
         PI_ACP_QUIET_STARTUP: "1",
+        PI_CODING_AGENT_DIR: agentDir,
       },
     })
     expect(notify).not.toHaveBeenCalled()
@@ -2245,7 +2267,7 @@ describe("the Pi preset", () => {
 
   it("lets an explicit PI_ACP_PI_PACKAGE_DIR override take precedence over discovered layouts", async () => {
     // Given both standalone and beside-bin Pi SDK layouts alongside an explicit env override
-    const { root, bin, adapterEntry } = setupPiEnvironment()
+    const { root, bin, adapterEntry, agentDir } = setupPiEnvironment()
     const installs = join(root, "install")
     mkdirSync(installs, { recursive: true })
     writeFileSync(join(installs, "current-version"), "1.0.0\n")
@@ -2269,6 +2291,7 @@ describe("the Pi preset", () => {
       env: {
         PI_ACP_PI_PACKAGE_DIR: overrideDir,
         PI_ACP_QUIET_STARTUP: "1",
+        PI_CODING_AGENT_DIR: agentDir,
       },
     })
     expect(notify).not.toHaveBeenCalled()

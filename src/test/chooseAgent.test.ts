@@ -96,6 +96,39 @@ describe("choosing the agent connect runs", () => {
     }
   })
 
+  it("asks for claude.exe when PATH has only a claude.cmd on Windows", async () => {
+    // Given a shim whose package is elsewhere, as pnpm installs it
+    const home = homeWith("pnpm")
+    const shim = join(home, "pnpm", "claude.cmd")
+    writeFileSync(shim, "", { mode: 0o755 })
+    vi.stubEnv("HOME", home)
+    vi.stubEnv("USERPROFILE", home)
+    vi.stubEnv("APPDATA", "")
+    vi.stubEnv("CLAUDE_CODE_EXECUTABLE", undefined)
+    vi.stubEnv("PATH", join(home, "pnpm"))
+    const platform = vi.spyOn(process, "platform", "get")
+    try {
+      platform.mockReturnValue("win32")
+      vi.resetModules()
+      const { resolveAgentLaunch } = await import("../agent/agentPresets.js")
+
+      // When connect starts Claude Code
+      const resolving = resolveAgentLaunch(
+        { kind: "preset", id: "claude" },
+        { log: vi.fn(), notify: vi.fn() },
+      )
+
+      // Then the user reads which file is missing and how to name it
+      await expect(resolving).rejects.toThrow(
+        `Found ${shim}, but connect needs the claude.exe of Claude Code. Set CLAUDE_CODE_EXECUTABLE to the absolute path of claude.exe, then run connect again. If you do not have a claude.exe, update Claude Code first.`,
+      )
+    } finally {
+      platform.mockRestore()
+      vi.unstubAllEnvs()
+      vi.resetModules()
+    }
+  })
+
   it("offers the installed agents first, and preselects the last choice", () => {
     // When
     const firstRun = agentOptionsOf(new Set(["gemini", "codex"]), null)

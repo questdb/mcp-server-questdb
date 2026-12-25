@@ -42,7 +42,8 @@ name the agent.
    executable; Pi loads the SDK from the user's Pi installation. Pi's adapter
    requires Node.js 22.19 or later and a Pi SDK version from 1.3.0 up to 2.0.0
    (exclusive). Adapter installation requires npm, and Codex archive extraction
-   also uses tar.
+   also uses tar. On Windows, `connect` needs the `claude.exe` of Claude Code. If it finds
+   only a `claude.cmd`, set `CLAUDE_CODE_EXECUTABLE` to the absolute path of `claude.exe`.
 2. It starts the agent and prints a link. Open it and accept the
    connection; the AI Assistant opens with the agent selected, and the
    terminal confirms that the agent works there.

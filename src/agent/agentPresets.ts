@@ -187,7 +187,8 @@ const cliOverride = ({ adapterEnv }: AgentPreset, env: NodeJS.ProcessEnv) => {
   return path ? { name: adapterEnv, path } : undefined
 }
 
-// Pi expands a leading ~ in PI_CODING_AGENT_DIR itself.
+// The folder Pi itself uses. Its adapter does not expand a ~ and runs in the
+// workspace, so connect passes it this resolved folder.
 export const piAgentDir = (env = process.env, home = homedir()): string =>
   resolveUserPath(
     env.PI_CODING_AGENT_DIR || join(home, ".pi", "agent"),
@@ -349,6 +350,16 @@ export const resolveAgentLaunch = async (
       throw new AgentNotRunnable(
         `${override.name} does not point to a runnable ${preset.label} CLI. Set it to the absolute path of the executable or unset it to use PATH, then run connect again.`,
       )
+    const shim =
+      isWindows &&
+      choice.id === "claude" &&
+      pathFolders(process.env.PATH)
+        .map((dir) => join(dir, "claude.cmd"))
+        .find(executable)
+    if (shim)
+      throw new AgentNotRunnable(
+        `Found ${shim}, but connect needs the claude.exe of Claude Code. Set CLAUDE_CODE_EXECUTABLE to the absolute path of claude.exe, then run connect again. If you do not have a claude.exe, update Claude Code first.`,
+      )
     throw new AgentNotRunnable(
       `Could not find ${preset.label} (${preset.cli}). Make sure its CLI is installed and available on PATH, then run connect again.`,
     )
@@ -366,7 +377,10 @@ export const resolveAgentLaunch = async (
   const args = adapter ? [await adapterEntry(choice.id, context)] : preset.args
   const env: Record<string, string> = {}
   if (adapter) env[adapter] = choice.id === "pi" ? piPackageFor(cli) : cli
-  if (choice.id === "pi") env.PI_ACP_QUIET_STARTUP = "1"
+  if (choice.id === "pi") {
+    env.PI_ACP_QUIET_STARTUP = "1"
+    env.PI_CODING_AGENT_DIR = piAgentDir()
+  }
   const authMethodId =
     choice.id === "antigravity" && process.env.GEMINI_API_KEY
       ? "gemini-api-key"
