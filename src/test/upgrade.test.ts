@@ -213,14 +213,25 @@ describe("upgradeAgent — PUT semantics", () => {
     env: { CONSOLE_ORIGIN: "http://x" },
   }
   const newLaunch = { ...oldLaunch, args: ["-y", SPEC] }
+  const remote = { url: "http://x/mcp", headers: { Authorization: "Bearer a" } }
   const copilotLimit = { type: "local", tools: ["list_notebooks"] }
   it.each([
     ["copilot", oldLaunch, { ...copilotLimit, timeout: 5000 }],
     ["antigravity", oldLaunch, { enabledTools: ["list_notebooks"] }],
     ["pi", oldLaunch, { excludeTools: ["run_query"], disabled: true }],
     // An entry can't both launch a command and point at a remote server.
-    ["copilot", { type: "http", url: "http://x/mcp" }, copilotLimit],
-    ["antigravity", { serverUrl: "http://x/mcp" }, { disabledTools: ["a"] }],
+    [
+      "copilot",
+      { type: "http", ...remote, oauthClientId: "a", oauthScopes: ["b"] },
+      { ...copilotLimit, oidc: true },
+    ],
+    [
+      "antigravity",
+      { serverUrl: "http://x/mcp", headers: {}, oauth: { clientId: "a" } },
+      { disabledTools: ["a"], timeoutSeconds: 600 },
+    ],
+    ["pi", { type: "http", ...remote }, { exposure: "direct", timeout: 9 }],
+    ["pi", { ...remote, oauth: {}, auth: { provider: "a" } }, { cwd: "/a" }],
   ] as const)(
     "changes only how the %s entry starts the server (from %j)",
     async (id, launch, userFields) => {

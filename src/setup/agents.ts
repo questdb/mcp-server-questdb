@@ -69,14 +69,28 @@ export const buildAgents = (
     ...(hasEnv(env) ? { env } : {}),
   })
   // Only how the server starts is ours. The other fields, like tool limits,
-  // are the user's. A remote address can't stay next to a command.
-  const keepUserFields: AgentConfig["buildEntry"] = (env, existing) => ({
-    ...existing,
-    env: undefined,
-    url: undefined,
-    serverUrl: undefined,
-    ...jsonStdioEntry(env),
-  })
+  // are the user's. `transportKeys` are the fields the agent documents for
+  // choosing the transport or reaching a remote server: none can stay next to
+  // a command.
+  const keepUserFields =
+    (transportKeys: string[]): AgentConfig["buildEntry"] =>
+    (env, existing = {}) => ({
+      ...Object.fromEntries(
+        Object.entries(existing).filter(
+          ([key]) => !transportKeys.includes(key),
+        ),
+      ),
+      env: undefined,
+      ...jsonStdioEntry(env),
+    })
+  const copilotEntry = keepUserFields([
+    "url",
+    "headers",
+    "oauthClientId",
+    "oauthScopes",
+    "oauthPublicClient",
+    "oauthGrantType",
+  ])
   return {
     claude: {
       id: "claude",
@@ -121,7 +135,13 @@ export const buildAgents = (
       configPaths: [agyConfig],
       configKey: "mcpServers",
       envKey: "env",
-      buildEntry: keepUserFields,
+      buildEntry: keepUserFields([
+        "serverUrl",
+        "url",
+        "headers",
+        "authProviderType",
+        "oauth",
+      ]),
       detectPaths: [join(homedir(), ".gemini", "antigravity-cli"), agyConfig],
     },
     opencode: {
@@ -154,7 +174,7 @@ export const buildAgents = (
       configPaths: [join(piAgentDir(), "mcp.json")],
       configKey: "mcpServers",
       envKey: "env",
-      buildEntry: keepUserFields,
+      buildEntry: keepUserFields(["type", "url", "headers", "oauth", "auth"]),
       detectPaths: [piAgentDir()],
     },
     copilot: {
@@ -166,7 +186,7 @@ export const buildAgents = (
       configKey: "mcpServers",
       envKey: "env",
       buildEntry: (env, existing) => ({
-        ...keepUserFields(env, { tools: ["*"], ...existing }),
+        ...copilotEntry(env, { tools: ["*"], ...existing }),
         type: "local",
       }),
       detectPaths: [copilotHome],
