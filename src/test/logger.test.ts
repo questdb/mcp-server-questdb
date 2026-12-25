@@ -68,6 +68,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   vi.unstubAllEnvs()
+  vi.restoreAllMocks()
   vi.mocked(chmodSync).mockReset().mockImplementation(realFs.chmodSync)
   vi.mocked(fchmodSync).mockReset().mockImplementation(realFs.fchmodSync)
   vi.mocked(fstatSync).mockReset().mockImplementation(realFs.fstatSync)
@@ -103,6 +104,23 @@ it.each([
     expect(readFileSync(join(dir, "bridge.log"), "utf8")).toMatch(
       /\[INFO\] paired\n.*\[WARN\] slow\n$/,
     )
+  },
+)
+
+it.each([
+  ["linux", "/dev/null"],
+  ["win32", "NUL"],
+] as const)(
+  "on %s writes no log file for LOG_PATH=%s and keeps the stderr level",
+  (platform, path) => {
+    vi.spyOn(process, "platform", "get").mockReturnValue(platform)
+    vi.stubEnv("LOG_PATH", path)
+    const logger = new Logger({ stderrLevel: "WARN" })
+    logger.log("INFO", "paired")
+    logger.log("WARN", "slow")
+    expect(logger.getFilePath()).toBeNull()
+    expect(readdirSync(dir)).toEqual([])
+    expect(stderrLines()).toEqual(["[WARN] slow"])
   },
 )
 

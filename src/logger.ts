@@ -43,9 +43,13 @@ const safeISOTimestamp = (): string => {
   }
 }
 
+const isNullDevice = (path: string | undefined): boolean =>
+  path === "/dev/null" ||
+  (process.platform === "win32" && path?.toUpperCase() === "NUL")
+
 export type LoggerOptions = {
   // The most detailed level also written to stderr; the log file gets every
-  // enabled level. Without a log file, stderr gets every enabled level.
+  // enabled level. If the log file fails, stderr gets every enabled level.
   stderrLevel?: LogLevel
 }
 
@@ -53,7 +57,7 @@ export class Logger {
   private filePath: string | null = null
   private requirePrivateDir = false
   private levelThreshold: number = LOG_LEVEL_ORDER.INFO
-  private readonly stderrThreshold: number
+  private stderrThreshold: number
 
   constructor({ stderrLevel = "DEBUG" }: LoggerOptions = {}) {
     this.stderrThreshold = LOG_LEVEL_ORDER[stderrLevel]
@@ -66,21 +70,15 @@ export class Logger {
     const body = args.map(this.formatArg).join(" ")
     const line = this.formatLine(level, body)
     const toStderr = LOG_LEVEL_ORDER[level] <= this.stderrThreshold
-    if (toStderr || !this.filePath) this.writeStderrSync(line)
+    if (toStderr) this.writeStderrSync(line)
     if (this.filePath) {
       try {
         this.appendToFile(this.filePath, line)
       } catch (err) {
-        const failedPath = this.filePath
-        this.filePath = null
-        this.requirePrivateDir = false
-        this.writeStderrSync(
-          this.formatLine(
-            "ERROR",
-            `log file ${failedPath} write failed (${
-              err instanceof Error ? err.message : String(err)
-            }); disabled`,
-          ),
+        this.fallBackToStderr(
+          `log file ${this.filePath} write failed (${
+            err instanceof Error ? err.message : String(err)
+          }); disabled`,
         )
         if (!toStderr) this.writeStderrSync(line)
       }
@@ -138,6 +136,13 @@ export class Logger {
     } catch (err) {
       void err
     }
+  }
+
+  private fallBackToStderr(reason: string): void {
+    this.filePath = null
+    this.requirePrivateDir = false
+    this.stderrThreshold = LOG_LEVEL_ORDER.DEBUG
+    this.writeStderrSync(this.formatLine("ERROR", reason))
   }
 
   private initLevel(): void {
@@ -304,11 +309,12 @@ export class Logger {
   }
 
   private initFile(): void {
+    const requested = process.env.LOG_PATH
+    if (isNullDevice(requested)) return
     try {
       const defaultDir = defaultLogDir()
       const resolvedDefaultDir = resolve(defaultDir)
       const candidates: string[] = []
-      const requested = process.env.LOG_PATH
       if (requested && requested.length > 0) candidates.push(requested)
       candidates.push(this.buildDefaultPath(defaultDir))
       const failures: string[] = []
@@ -333,22 +339,16 @@ export class Logger {
         }
         failures.push(`${path}: ${err.message}`)
       }
-      this.writeStderrSync(
-        this.formatLine(
-          "ERROR",
-          `log file disabled — all candidates failed: ${failures.join(
-            "; ",
-          )}; stderr only`,
-        ),
+      this.fallBackToStderr(
+        `log file disabled — all candidates failed: ${failures.join(
+          "; ",
+        )}; stderr only`,
       )
     } catch (err) {
-      this.writeStderrSync(
-        this.formatLine(
-          "ERROR",
-          `initFile crashed: ${
-            err instanceof Error ? err.message : String(err)
-          }; stderr only`,
-        ),
+      this.fallBackToStderr(
+        `initFile crashed: ${
+          err instanceof Error ? err.message : String(err)
+        }; stderr only`,
       )
     }
   }
