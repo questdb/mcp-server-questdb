@@ -3751,35 +3751,48 @@ describe("AcpAgentProcess", () => {
   }
 
   it.skipIf(process.platform === "win32").each([
-    [undefined, undefined, "127.0.0.1,localhost", "127.0.0.1,localhost"],
+    [
+      undefined,
+      undefined,
+      "127.0.0.1,localhost|127.0.0.1,localhost|proxy|proxy",
+    ],
     [
       "corp.example",
       undefined,
-      "corp.example,127.0.0.1,localhost",
-      "corp.example,127.0.0.1,localhost",
+      "corp.example,127.0.0.1,localhost|corp.example,127.0.0.1,localhost|proxy|proxy",
     ],
-    ["localhost", "a, b", "localhost,127.0.0.1", "a,b,127.0.0.1,localhost"],
+    [
+      "localhost",
+      "a, b",
+      "localhost,127.0.0.1|a,b,127.0.0.1,localhost|proxy|proxy",
+    ],
     [
       "corp.example 127.0.0.1",
       "corp.example,*",
-      "corp.example,127.0.0.1,localhost",
-      "corp.example,*,127.0.0.1,localhost",
+      "corp.example,127.0.0.1,localhost|corp.example,*,127.0.0.1,localhost|proxy|proxy",
     ],
-    // Codex needs the hosts next to `*`, Pi takes `*` only on its own
-    ["*", undefined, "*,127.0.0.1,localhost", "*"],
+    // Codex needs the hosts next to `*`, others take `*` only on its own, so
+    // they get no proxy to use
+    ["*", undefined, "*,127.0.0.1,localhost|*||"],
+    [
+      "*",
+      "corp.example",
+      "*,127.0.0.1,localhost|corp.example,127.0.0.1,localhost|proxy|proxy",
+    ],
   ])(
     "lets the agent reach this computer without a proxy when NO_PROXY is %s and no_proxy is %s",
-    async (upper, lower, expectedUpper, expectedLower) => {
+    async (upper, lower, expected) => {
       vi.stubEnv("NO_PROXY", upper)
       vi.stubEnv("no_proxy", lower)
+      vi.stubEnv("HTTP_PROXY", "proxy")
+      vi.stubEnv("https_proxy", "proxy")
       onTestFinished(() => void vi.unstubAllEnvs())
       const { agent, pidFile } = launchScript(
-        (path) => `printf '%s|%s' "$NO_PROXY" "$no_proxy" > "${path}"`,
+        (path) =>
+          `echo "$NO_PROXY|$no_proxy|$HTTP_PROXY|$https_proxy" > "${path}"`,
       )
       await expect(agent.connection()).rejects.toThrow()
-      expect(readFileSync(pidFile, "utf8")).toBe(
-        `${expectedUpper}|${expectedLower}`,
-      )
+      expect(readFileSync(pidFile, "utf8")).toBe(`${expected}\n`)
     },
   )
 

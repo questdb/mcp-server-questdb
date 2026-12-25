@@ -150,18 +150,25 @@ const LOOPBACK_HOSTS = ["127.0.0.1", "localhost"]
 
 // The QuestDB tools are on this computer, where an HTTP proxy cannot reach
 // them. Clients read either spelling, so a value set in one is kept in both.
+// It is also set without a proxy variable: Codex reads the system settings then.
 // The spellings differ for a lone `*`: Codex reads NO_PROXY first and applies
-// `*` to host names only, not to 127.0.0.1. Pi reads no_proxy first and takes
-// `*` only on its own.
+// `*` to host names only, not to 127.0.0.1. Pi, curl and git take `*` only on
+// its own, and Windows has one spelling, so they get no proxy to use instead.
 const withDirectLoopback = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
   const exempt = (value = ""): string => {
     const hosts = value.split(/[\s,]+/).filter(Boolean)
     return [...new Set([...hosts, ...LOOPBACK_HOSTS])].join(",")
   }
+  const upper = env.NO_PROXY || env.no_proxy
   const lower = env.no_proxy || env.NO_PROXY
+  const usesNoProxy = upper?.trim() === "*" && lower?.trim() === "*"
   return {
-    ...env,
-    NO_PROXY: exempt(env.NO_PROXY || env.no_proxy),
+    ...Object.fromEntries(
+      Object.entries(env).filter(
+        ([name]) => !usesNoProxy || !/^(https?|all)_proxy$/i.test(name),
+      ),
+    ),
+    NO_PROXY: exempt(upper),
     no_proxy: lower?.trim() === "*" ? "*" : exempt(lower),
   }
 }
