@@ -912,15 +912,25 @@ export class AgentChat implements AgentChannel {
     const agentProcess = this.processes.forConversation(conversationId)
     const saved = await store.get(conversationId)
     current()
-    if (saved && perConversation && this.warm?.process === agentProcess) {
-      // The process got the tools of the session it started with.
-      this.discardWarm(this.warm)
+    const restartProcess = async () => {
+      if (this.warm?.process === agentProcess) this.discardWarm(this.warm)
       this.replaceWarmSession()
       await agentProcess.stop()
       current()
     }
-    const connection = await agentProcess.connection()
-    current()
+    // The process got the tools of the session it started with.
+    if (saved && perConversation && this.warm?.process === agentProcess)
+      await restartProcess()
+    let connection: AcpAgentConnection | null = null
+    while (!connection) {
+      const connecting = agentProcess.connection()
+      // All conversations wait for a shared process, so none gives it up.
+      connection = perConversation
+        ? await answerTo(current(), connecting)
+        : await connecting
+      current()
+      if (!connection) await restartProcess()
+    }
 
     const live = this.sessions.get(conversationId)
     if (

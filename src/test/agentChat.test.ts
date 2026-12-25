@@ -4095,6 +4095,7 @@ describe("AgentChat failures the console waits on", () => {
     ["session/new", "answers in time", "new-1"],
     ["session/load", "answers in time", "saved-1"],
     ["session/set_config_option", "answers in time", "new-1"],
+    ["initialize", "does not answer", "new-1"],
     ["session/new", "does not answer", "new-2"],
     ["session/load", "does not answer", "new-2"],
     ["session/set_config_option", "does not answer", "new-2"],
@@ -4139,10 +4140,13 @@ describe("AgentChat failures the console waits on", () => {
       const prompted: string[] = []
       const app = acp
         .agent()
-        .onRequest("initialize", () => ({
-          protocolVersion: acp.PROTOCOL_VERSION,
-          agentCapabilities: { loadSession: true },
-        }))
+        .onRequest("initialize", async () => {
+          await hold("initialize")
+          return {
+            protocolVersion: acp.PROTOCOL_VERSION,
+            agentCapabilities: { loadSession: true },
+          }
+        })
         .onRequest("session/new", async () => {
           const sessionId = `new-${++opened}`
           await hold("session/new")
@@ -4171,14 +4175,22 @@ describe("AgentChat failures the console waits on", () => {
           )
           return { stopReason: "end_turn" as const }
         })
-      const connect = vi
-        .spyOn(acp.ClientApp.prototype, "connect")
-        .mockImplementation(function (this: acp.ClientApp) {
-          connect.mockRestore()
-          return this.connect(app)
-        })
-      onTestFinished(() => connect.mockRestore())
-      const { chat, outbox, store } = await startChat()
+      const install = () => {
+        const connect = vi
+          .spyOn(acp.ClientApp.prototype, "connect")
+          .mockImplementation(function (this: acp.ClientApp) {
+            connect.mockRestore()
+            const connection = this.connect(app)
+            install()
+            return connection
+          })
+        onTestFinished(() => connect.mockRestore())
+      }
+      install()
+      // Only a process of the conversation's own is started again
+      const { chat, outbox, store } = await startChat({
+        launch: { processPerConversation: heldMethod === "initialize" },
+      })
       if (heldMethod === "session/load")
         await store.compareAndSet("c1", undefined, {
           sessionId: "saved-1",
