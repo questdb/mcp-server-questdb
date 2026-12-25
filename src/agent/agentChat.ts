@@ -1372,10 +1372,10 @@ export class AgentChat implements AgentChannel {
     )
     const approval = conversationId ? autoApprovalOf(request) : null
     if (!approval) return Promise.resolve(CANCELLED_PERMISSION)
-    this.config.log(
-      "INFO",
-      `auto-approved: ${request.toolCall.title ?? "tool call"}`,
-    )
+    const { name, kind, title } = request.toolCall
+    this.config.log("INFO", `auto-approved: ${name ?? kind ?? "tool call"}`)
+    // Often the whole command.
+    this.config.log("DEBUG", `  title: ${title ?? ""}`)
     return Promise.resolve(approval)
   }
 

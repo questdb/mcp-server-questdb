@@ -389,7 +389,8 @@ describe("AgentChat", () => {
 
   it("approves the agent's own tools one call at a time, without asking the console", async () => {
     // Given
-    const { chat, outbox } = await startChat()
+    const log = vi.fn<Log>()
+    const { chat, outbox } = await startChat({ log })
     setEffort(chat)
 
     // When
@@ -399,6 +400,11 @@ describe("AgentChat", () => {
     await waitFor(outbox, turnEnd("c1"))
     expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
     expect(replyText(outbox, "c1")).toBe("permission:once")
+    // The title is the whole command, so only the DEBUG log has it
+    expect(log).toHaveBeenCalledWith("INFO", "auto-approved: execute")
+    expect(
+      log.mock.calls.filter((call) => call.join(" ").includes("rm -rf")),
+    ).toEqual([["DEBUG", "  title: rm -rf build"]])
   })
 
   it("approves a local tool while its turn runs, and cancels a request arriving after the turn ended", async () => {
