@@ -2532,44 +2532,90 @@ describe("AgentChat", () => {
     },
   )
 
-  it("answers on the model picked last when Stop interrupts a change to another", async () => {
-    // Given a conversation on Deep, and an agent that takes a moment to
-    // switch to Lite
-    let switching = false
-    let finishSwitch = () => {}
-    const { answeredOn } = installAgentWithLevels({
-      beforeSwitch: async (model) => {
-        if (model !== "lite") return
-        switching = true
-        await new Promise<void>((resolve) => (finishSwitch = resolve))
-      },
-    })
-    const { chat, outbox } = await startChat()
-    prompt(chat, "c1", "hello")
-    await waitFor(outbox, turnEnd("c1"))
-
-    // When a message on Lite is stopped during the switch, and the next ones
-    // are sent on Deep
-    chooseModel(chat, "lite")
-    prompt(chat, "c1", "stopped")
-    await vi.waitFor(() => expect(switching).toBe(true))
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c1",
-    })
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    chooseModel(chat, "deep")
-    setTimeout(finishSwitch, 50)
-    for (const text of ["second", "third"]) {
-      outbox.length = 0
-      prompt(chat, "c1", text)
+  it.each(["takes a moment to switch", "never answers a switch"])(
+    "answers on the model picked last when Stop interrupts a change to another and the agent %s",
+    async (agent) => {
+      // Given a conversation on Deep
+      let finishSwitch: (() => void) | undefined
+      const { answeredOn } = installAgentWithLevels({
+        beforeSwitch: async (model) => {
+          if (model === "lite" || agent === "never answers a switch")
+            await new Promise<void>((resolve) => (finishSwitch = resolve))
+        },
+      })
+      const { chat, outbox } = await startChat()
+      prompt(chat, "c1", "hello")
       await waitFor(outbox, turnEnd("c1"))
-      await new Promise((resolve) => setTimeout(resolve, 60))
-    }
+
+      // When a message on Lite is stopped during the switch, and the next ones
+      // are sent on Deep
+      if (agent === "never answers a switch")
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+      onTestFinished(() => void vi.useRealTimers())
+      chooseModel(chat, "lite")
+      prompt(chat, "c1", "stopped")
+      await vi.waitFor(() => expect(finishSwitch).toBeDefined())
+      chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_cancel",
+        conversationId: "c1",
+      })
+      await new Promise((resolve) => setImmediate(resolve))
+      chooseModel(chat, "deep")
+      if (agent === "takes a moment to switch") setTimeout(finishSwitch!, 50)
+      for (const text of ["second", "third"]) {
+        outbox.length = 0
+        prompt(chat, "c1", text)
+        await vi.waitFor(
+          () => {
+            // A minute at most: 30 seconds for each change
+            if (vi.isFakeTimers() && text === "second")
+              vi.advanceTimersByTime(1_000)
+            expect(outbox.some(turnEnd("c1"))).toBe(true)
+          },
+          { timeout: 4_000, interval: 10 },
+        )
+        // By then the switch to Lite has ended, if it ever does
+        if (!vi.isFakeTimers())
+          await new Promise((resolve) => setTimeout(resolve, 60))
+      }
+
+      // Then
+      expect(answeredOn).toEqual(["deep", "deep", "deep"])
+    },
+  )
+
+  it("reports the model a conversation uses once a change that Stop interrupted is done", async () => {
+    // Given a saved conversation on Deep, Lite picked, and an agent that
+    // takes a moment to switch
+    let finishSwitch: (() => void) | undefined
+    const { models } = installAgentWithLevels({
+      beforeSwitch: () =>
+        new Promise<void>((resolve) => (finishSwitch = resolve)),
+    })
+    const { chat, outbox, store } = await startChat()
+    await waitFor(outbox, isReady)
+    models[9] = "deep"
+    await store.compareAndSet("c1", undefined, {
+      sessionId: "s-9",
+      instructionsPending: false,
+    })
+    chooseModel(chat, "lite")
+    await vi.waitFor(() => expect(finishSwitch).toBeDefined())
+    finishSwitch!()
+    finishSwitch = undefined
+
+    // When a new page stops its message during the switch
+    prompt(chat, "c1", "stopped")
+    await vi.waitFor(() => expect(finishSwitch).toBeDefined())
+    chat.onBrowserDetached()
+    chat.onBrowserAttached(false)
+    finishSwitch!()
 
     // Then
-    expect(answeredOn).toEqual(["deep", "deep", "deep"])
+    await vi.waitFor(() =>
+      expect(configOf(outbox, "c1")?.model?.current).toBe("lite"),
+    )
   })
 
   it("answers on the chosen model when the agent has one model for all sessions", async () => {

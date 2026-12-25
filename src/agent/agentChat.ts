@@ -65,9 +65,9 @@ export const DETACHED_GRACE_MS = 30_000
 // start. Gemini CLI gives a server 10 minutes and Claude Code a hook as long,
 // so this only ends a request that would never be answered.
 const SESSION_REQUEST_MINUTES = 11
-// How long after its start a message still waits for a request that was already
-// running when the message was sent, like one that a stopped message left.
-const EARLIER_REQUEST_MS = 30_000
+// How long after its start a message still waits for a request that a stopped
+// message left behind.
+const LEFTOVER_REQUEST_MS = 30_000
 // Each configuration lists all of the agent's models, and every status has
 // those of this many conversations.
 const MAX_REPORTED_CONVERSATIONS = 10
@@ -140,6 +140,24 @@ type AgentChatConfig = {
 // A request the agent has not answered, and how to stop waiting for it.
 type HeldRequest = { since: number; giveUp: () => void }
 
+// Work the agent does for a conversation or a session, one request at a time.
+// It goes on when the message that waits for it is stopped, and the next
+// message waits for the same work.
+type SharedWork = {
+  request?: HeldRequest
+  // Whether a message that waited for it was stopped.
+  stopped?: boolean
+}
+
+// Moves a session to the settings it was last asked to take. A later pick only
+// changes where it is going, so it never works through earlier ones.
+type SettingsChange = SharedWork & {
+  // Another object each time it is asked for, so that a refusal only fails
+  // those who asked before the request.
+  wanted: DesiredAgentConfig
+  done: Promise<void>
+}
+
 type LiveSession = {
   generation: number
   agent: acp.ClientContext
@@ -148,10 +166,8 @@ type LiveSession = {
   config: AgentConfig
   // The settings it was last asked to take.
   wanted?: DesiredAgentConfig
-  // Settles once the setting changes asked for so far are done.
-  settled?: Promise<void>
-  // The setting change the agent works on.
-  request?: HeldRequest
+  // Set while the agent works on its settings.
+  changing?: SettingsChange
   // Settings whose value on this session the agent has not confirmed: taken
   // only from the fallback catalog on reopen, or given up on.
   unconfirmedConfig?: UnconfirmedAgentConfig
@@ -182,13 +198,8 @@ type PendingWarmSession = {
 }
 
 // The search for a conversation's session: the open one, the saved one
-// reopened, or a new one. It belongs to the conversation, not to the message
-// that started it: it goes on after Stop, and the next message uses it.
-type SessionOpening = {
-  session: Promise<LiveSession>
-  // The request to open a session that the agent works on.
-  request?: HeldRequest
-}
+// reopened, or a new one.
+type SessionOpening = SharedWork & { session: Promise<LiveSession> }
 
 type ActiveTurn = {
   turnId: string
@@ -246,48 +257,53 @@ const CANCELLED_ELICITATION: acp.CreateElicitationResponse = {
   action: "cancel",
 }
 
-// The agent's answer to a request of this opening or session, or null once a
-// message gives the request up.
+const giveUpWhenOld = ({ since, giveUp }: HeldRequest) =>
+  setTimeout(giveUp, Math.max(0, since + LEFTOVER_REQUEST_MS - Date.now()))
+
+// The agent's answer to a request of this work, or null once it is given up:
+// by a message that finds it left behind, or by itself when `limited`.
 const answerTo = async <T>(
-  holder: { request?: HeldRequest },
+  work: SharedWork,
   answer: Promise<T>,
+  limited = false,
 ): Promise<T | null> => {
   let giveUp = () => {}
   const givenUp = new Promise<null>((resolve) => {
     giveUp = () => resolve(null)
   })
-  holder.request = { since: Date.now(), giveUp }
+  const request = (work.request = { since: Date.now(), giveUp })
+  const timer = limited ? giveUpWhenOld(request) : undefined
   try {
     return await Promise.race([answer, givenUp])
   } finally {
-    holder.request = undefined
+    clearTimeout(timer)
+    work.request = undefined
   }
 }
 
-// What a message waits for before it is sent, or null once it is stopped. The
-// work goes on then. A request that runs already is given up when it is too
-// old, so an agent that never answers it cannot block the conversation.
+// What a message waits for before it is sent, or null once it is stopped. An
+// agent that never answers what a stopped message left behind cannot block
+// the conversation.
 const unlessStopped = async <T>(
-  work: Promise<T>,
-  { request }: { request?: HeldRequest },
+  work: SharedWork,
+  result: Promise<T>,
   signal: AbortSignal,
 ): Promise<T | null> => {
+  const { request, stopped } = work
+  const timer = stopped && request ? giveUpWhenOld(request) : undefined
   let onStop = () => {}
-  const stopped = new Promise<null>((resolve) => {
-    onStop = () => resolve(null)
+  const stop = new Promise<null>((resolve) => {
+    onStop = () => {
+      work.stopped = true
+      resolve(null)
+    }
     if (signal.aborted) onStop()
     signal.addEventListener("abort", onStop, { once: true })
   })
-  const tooOld =
-    request &&
-    setTimeout(
-      request.giveUp,
-      Math.max(0, request.since + EARLIER_REQUEST_MS - Date.now()),
-    )
   try {
-    return await Promise.race([work, stopped])
+    return await Promise.race([result, stop])
   } finally {
-    clearTimeout(tooOld)
+    clearTimeout(timer)
     signal.removeEventListener("abort", onStop)
   }
 }
@@ -873,8 +889,10 @@ export class AgentChat implements AgentChannel {
     }
     opening.session.then((session) => {
       finish()
+      if (this.activeTurns.has(conversationId)) return
       // Its message was stopped, so nothing else gives it the settings.
-      if (!this.activeTurns.has(conversationId)) void this.takeSettings(session)
+      void this.takeSettings(session)
+      if (session.changing) session.changing.stopped = true
     }, finish)
     return opening
   }
@@ -984,14 +1002,15 @@ export class AgentChat implements AgentChannel {
     await Promise.all(idle.map((session) => this.takeSettings(session)))
   }
 
-  // For a session that can have missed the current settings: a change during
-  // its turn, a message stopped before it applied them, or an earlier change
-  // the agent made late.
+  // For a session that can have missed the current settings, or whose change
+  // no message waits for any more: after its turn, and when the agent answers
+  // a change that was given up.
   private updateSettingsOf(session: LiveSession): void {
     const conversationId = this.conversationBySession.get(sessionKey(session))
     if (conversationId === undefined || this.activeTurns.has(conversationId))
       return
-    if (session.wanted !== this.settings) void this.takeSettings(session)
+    if (session.changing || session.wanted !== this.settings)
+      void this.takeSettings(session)
   }
 
   private async takeSettings(session: LiveSession): Promise<void> {
@@ -1005,7 +1024,7 @@ export class AgentChat implements AgentChannel {
   // needs it, fails with the reason.
   private async applySettingsBetweenTurns(session: LiveSession): Promise<void> {
     try {
-      await this.applySettings(session, this.settings)
+      await this.applySettings(session, this.settings).done
     } catch (err) {
       this.config.log(
         "WARN",
@@ -1014,61 +1033,95 @@ export class AgentChat implements AgentChannel {
     }
   }
 
-  // One request at a time per session, in the order they were asked for, so
-  // the session ends on the last one.
   private applySettings(
     session: LiveSession,
-    desired: DesiredAgentConfig,
-  ): Promise<void> {
-    session.wanted = desired
-    const applied = (session.settled ?? Promise.resolve()).then(() =>
-      this.applyChanges(session, desired),
-    )
-    session.settled = applied.catch(() => undefined)
-    return applied
+    wanted: DesiredAgentConfig,
+  ): SettingsChange {
+    session.wanted = wanted
+    if (session.changing) {
+      session.changing.wanted = { ...wanted }
+      return session.changing
+    }
+    const change: SettingsChange = { wanted, done: Promise.resolve() }
+    session.changing = change
+    change.done = this.applyWanted(session, change)
+    return change
   }
 
-  private async applyChanges(
+  private async applyWanted(
     session: LiveSession,
-    desired: DesiredAgentConfig,
+    change: SettingsChange,
   ): Promise<void> {
-    // One change at a time: a new model can offer other effort levels, so
-    // each next change is checked against the config the agent returned.
+    // One request at a time: a new model can offer other effort levels, so
+    // each next one is checked against the config the agent returned.
+    let { wanted } = change
     const attempted = new Set<string>()
+    let givenUp: { setting: string; answer: Promise<true> } | undefined
     const startsAsNew = session.asOpened
-    for (;;) {
-      const change = configChanges(
-        session.config,
-        desired,
-        session.unconfirmedConfig,
-      ).find(({ configId }) => !attempted.has(configId))
-      if (!change) break
-      attempted.add(change.configId)
-      session.asOpened = false
-      const applying = this.applyChange(session, change).then(() => true)
-      if (!(await answerTo(session, applying))) {
-        // The agent can still apply it, so what the session uses is unknown
-        // until the agent answers this change or a later one.
-        session.unconfirmedConfig = { model: true, effort: true }
-        applying.then(
-          () => {
-            session.wanted = undefined
-            this.sendStatus()
-            this.updateSettingsOf(session)
-          },
-          () => undefined,
-        )
-        return
+    try {
+      for (;;) {
+        if (change.wanted !== wanted) attempted.clear()
+        wanted = change.wanted
+        const next = configChanges(
+          session.config,
+          wanted,
+          session.unconfirmedConfig,
+        ).find(({ configId }) => !attempted.has(configId))
+        if (!next) break
+        const { configId, value } = next
+        const setting = `${configId} = ${value}`
+        attempted.add(configId)
+        session.asOpened = false
+        let answer = this.applyChange(session, next)
+        // Asked for again, the agent can still answer the first request first.
+        if (givenUp?.setting === setting)
+          answer = Promise.race([givenUp.answer, answer])
+        try {
+          if (await answerTo(change, answer, change.stopped)) {
+            this.config.log("INFO", `agent setting: ${setting}`)
+            continue
+          }
+        } catch (err) {
+          if (change.wanted === wanted) throw err
+          continue
+        }
+        givenUp = { setting, answer }
+        const { model, effort } = session.config
+        if (
+          [model, effort].some(
+            (known) => known?.id === configId && known.current === value,
+          )
+        ) {
+          // Only repeats what the agent confirmed last, to undo a change that
+          // it did not answer. The session most likely uses it already.
+          session.unconfirmedConfig = undefined
+        } else {
+          // The agent can still apply it, so what the session uses is unknown.
+          session.unconfirmedConfig = { model: true, effort: true }
+          attempted.delete(configId)
+        }
       }
-      this.config.log(
-        "INFO",
-        `agent setting: ${change.configId} = ${change.value}`,
-      )
+      if (startsAsNew) this.newSessionConfig = session.config
+    } finally {
+      session.changing = undefined
     }
-    if (startsAsNew) this.newSessionConfig = session.config
   }
 
   private async applyChange(
+    session: LiveSession,
+    change: { configId: string; value: string },
+  ): Promise<true> {
+    await this.requestChange(session, change)
+    if (!session.changing) {
+      // Given up before, so it can have replaced a later pick.
+      session.wanted = undefined
+      this.sendStatus()
+      this.updateSettingsOf(session)
+    }
+    return true
+  }
+
+  private async requestChange(
     session: LiveSession,
     change: { configId: string; value: string },
   ): Promise<void> {
@@ -1140,10 +1193,10 @@ export class AgentChat implements AgentChannel {
     this.activeTurns.set(conversationId, turn)
     try {
       const opening = this.openingFor(conversationId)
-      const session = await unlessStopped(opening.session, opening, signal)
+      const session = await unlessStopped(opening, opening.session, signal)
       if (ended() || !session) return
-      const applied = this.applySettings(session, desired)
-      await unlessStopped(applied, session, signal)
+      const change = this.applySettings(session, desired)
+      await unlessStopped(change, change.done, signal)
       if (ended()) return
       this.checkTools(session, this.routeByConversation.get(conversationId))
       // A prompt can recover from a failed warm start on a new process.
