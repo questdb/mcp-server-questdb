@@ -3174,6 +3174,32 @@ describe("AcpAgentProcess", () => {
     return { agent, pidFile }
   }
 
+  it.skipIf(process.platform === "win32").each([
+    [undefined, undefined, "127.0.0.1,localhost", "127.0.0.1,localhost"],
+    [
+      "corp.example",
+      undefined,
+      "corp.example,127.0.0.1,localhost",
+      "corp.example,127.0.0.1,localhost",
+    ],
+    ["localhost", "a, b", "localhost,127.0.0.1", "a, b,127.0.0.1,localhost"],
+    ["*", undefined, "*", "*"],
+  ])(
+    "lets the agent reach this computer without a proxy when NO_PROXY is %s and no_proxy is %s",
+    async (upper, lower, expectedUpper, expectedLower) => {
+      vi.stubEnv("NO_PROXY", upper)
+      vi.stubEnv("no_proxy", lower)
+      onTestFinished(() => void vi.unstubAllEnvs())
+      const { agent, pidFile } = launchScript(
+        (path) => `printf '%s|%s' "$NO_PROXY" "$no_proxy" > "${path}"`,
+      )
+      await expect(agent.connection()).rejects.toThrow()
+      expect(readFileSync(pidFile, "utf8")).toBe(
+        `${expectedUpper}|${expectedLower}`,
+      )
+    },
+  )
+
   // The bridge can write to a launcher that ended before it learns of the exit.
   it.skipIf(process.platform === "win32").each([
     ["while the bridge starts it", 0],

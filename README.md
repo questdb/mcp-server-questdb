@@ -101,7 +101,9 @@ session on the next message.
 | `-h`, `--help`            | Print these arguments and exit.                                                                |
 
 The QuestDB tools reach the agent as an MCP server named `questdb_console`
-on a loopback port, with a separate route per conversation. Conversations
+on a loopback port, with a separate route per conversation. If you use an HTTP
+proxy, the MCP server adds `127.0.0.1` and `localhost` to the agent's
+`NO_PROXY`, so the agent reaches the tools directly. Conversations
 keep their agent session across MCP server restarts. If the agent's own
 configuration also has a QuestDB MCP server (for example from `setup`), the
 agent may pick that one instead; remove it from the agent's configuration

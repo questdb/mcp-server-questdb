@@ -146,6 +146,25 @@ export const spawnArgsOf = (
   launch: Pick<AgentLaunch, "args" | "shell">,
 ): string[] => (launch.shell ? launch.args.map(winQuote) : launch.args)
 
+const LOOPBACK_HOSTS = ["127.0.0.1", "localhost"]
+
+// The QuestDB tools are on this computer, where an HTTP proxy cannot reach
+// them. Clients read either spelling, so a value set in one is kept in both.
+// A `*` exempts every host already, and some clients take it only on its own.
+const withDirectLoopback = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
+  const exempt = (value = ""): string => {
+    const hosts = value.split(/[\s,]+/)
+    if (hosts.includes("*")) return value
+    const missing = LOOPBACK_HOSTS.filter((host) => !hosts.includes(host))
+    return [...(value ? [value] : []), ...missing].join(",")
+  }
+  return {
+    ...env,
+    NO_PROXY: exempt(env.NO_PROXY || env.no_proxy),
+    no_proxy: exempt(env.no_proxy || env.NO_PROXY),
+  }
+}
+
 export const agentStopped = (): Error => new Error("The coding agent stopped.")
 
 // An agent that ends can break its pipes before Node reports the exit. Without
@@ -452,7 +471,7 @@ export class AcpAgentProcess {
 
     const child = spawn(spawnCommandOf(launch), spawnArgsOf(launch), {
       cwd,
-      env: { ...process.env, ...launch.env },
+      env: { ...withDirectLoopback(process.env), ...launch.env },
       stdio: ["pipe", "pipe", "pipe"],
       detached: !isWindows,
       windowsHide: true,
