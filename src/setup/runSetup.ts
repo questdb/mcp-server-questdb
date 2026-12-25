@@ -10,15 +10,12 @@ import {
   selfPath,
   setupCommand,
   commandShellLabel,
+  shellNote,
 } from "../distribution.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { brand, gray, green, red, renderBanner } from "./banner.js"
 import { armFastEscape, BACK, confirmBack, text } from "./prompts.js"
-import {
-  buildAgents,
-  type AgentConfig,
-  type AgentId,
-} from "./agents.js"
+import { buildAgents, type AgentConfig, type AgentId } from "./agents.js"
 import { applyAgentConfig, detectInstalledAgents } from "./applyConfig.js"
 import {
   buildBridgeEnv,
@@ -233,8 +230,9 @@ export const runSetup = async (): Promise<number> => {
       )
       const consoleUrl = env.CONSOLE_ORIGIN
       const consoleArg = consoleUrl ? ` ${commandArg(consoleUrl)}` : ""
+      const connect = `${pinnedLaunch()} connect${consoleArg}${agentFlagOf(selectedIds)}`
       out(
-        `  To let your coding agent work in the Web Console's AI Assistant instead, run ${gray(`${pinnedLaunch()} connect${consoleArg}${agentFlagOf(selectedIds)}`)}.\n\n`,
+        `  To let your coding agent work in the Web Console's AI Assistant instead, run ${gray(connect)}${shellNote(connect)}.\n\n`,
       )
       if (!consoleUrl) {
         out(

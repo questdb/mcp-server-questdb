@@ -1,5 +1,5 @@
 import { BRIDGE_PACKAGE, LEGACY_BRIDGE_PACKAGE } from "../bridgePackage.js"
-import { setupCommand } from "../distribution.js"
+import { setupCommand, shellNote } from "../distribution.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { buildAgents, SERVER_NAME, type AgentConfig } from "./agents.js"
 import { resolveConfigPath } from "./applyConfig.js"
@@ -257,9 +257,10 @@ export const runUpgrade = async (): Promise<number> => {
   }
 
   if (reported.length === 0) {
+    const setup = setupCommand(target)
     console.log(
       `  No coding agent is set up for the QuestDB Web Console yet.\n` +
-        `  Run \`${setupCommand(target)}\` to set one up.`,
+        `  Run \`${setup}\`${shellNote(setup)} to set one up.`,
     )
   } else {
     console.log(reported.join("\n"))
