@@ -2501,8 +2501,9 @@ describe("AgentChat restart", () => {
     expect(chat.routeOf(firstBoundRoute)).toBeNull()
   })
 
-  it("evicts bound routes on fresh console attach while preserving an unclaimed warm route", async () => {
+  it("keeps a conversation's QuestDB tools after the page reloads, with an agent that ignores a new route", async () => {
     // Given a chat started before the initial console attaches (as connect does)
+    // with an agent that, like Codex, keeps the MCP servers of an open session
     const mcp = await startRouteEcho()
     const folder = await mkdtemp(join(tmpdir(), "agent-chat-attach-"))
     folders.push(folder)
@@ -2511,7 +2512,7 @@ describe("AgentChat restart", () => {
       label: "Fake Agent",
       command: process.execPath,
       args: [FAKE_AGENT],
-      env: {},
+      env: { FAKE_AGENT_RESUME_KEEPS_MCP: "1" },
     }
     const store = new AgentSessionStore(
       join(folder, "sessions.json"),
@@ -2561,15 +2562,49 @@ describe("AgentChat restart", () => {
     chat.onBrowserDetached()
     chat.onBrowserAttached(false)
 
-    // Then c1's bound route is evicted and the next turn rotates to a fresh route
-    expect(chat.routeOf(warmRoute)).toBeNull()
+    // Then c1's tool calls still reach it on the route its session holds
     prompt(chat, "c1", "tool")
     await waitFor(outbox, turnEnd("c1"))
-    const rotatedRoute = replyText(outbox, "c1").split("tables:")[1] ?? ""
-    expect(rotatedRoute).not.toBe("")
-    expect(rotatedRoute).not.toBe(warmRoute)
-    expect(chat.routeOf(rotatedRoute)).toMatchObject({ conversationId: "c1" })
-    expect(chat.routeOf(warmRoute)).toBeNull()
+    expect(replyText(outbox, "c1")).toBe(`tables:${warmRoute}`)
+    expect(chat.routeOf(warmRoute)).toMatchObject({ conversationId: "c1" })
+  })
+
+  it("keeps a conversation's QuestDB tools when Stop interrupts reopening its session", async () => {
+    // Given a saved conversation, and an agent that, like Codex, keeps the
+    // MCP servers of an open session
+    const mcp = await startRouteEcho()
+    const offered: string[] = []
+    const { chat, outbox, store } = await startChat({
+      launch: { env: { FAKE_AGENT_RESUME_KEEPS_MCP: "1" } },
+      mcpUrl: mcp.url,
+      onMcpServerOffered: (chat, route) => {
+        offered.push(route)
+        // The first route is the warm session's, the second the reopened one's
+        if (offered.length !== 2) return
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_cancel",
+          conversationId: "c1",
+        })
+      },
+    })
+    await waitFor(outbox, isReady)
+    await store.compareAndSet("c1", undefined, {
+      sessionId: "saved-1",
+      instructionsPending: false,
+    })
+
+    // When a message is stopped while the session reopens, and another is sent
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+    outbox.length = 0
+    prompt(chat, "c1", "tool")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then its tool calls arrive on a route that still belongs to it
+    const usedRoute = replyText(outbox, "c1").split("tables:")[1] ?? ""
+    expect(usedRoute).toBe(offered[1])
+    expect(chat.routeOf(usedRoute)).toMatchObject({ conversationId: "c1" })
   })
 
   it("ignores superseded warm startups and preserves an active conversation's config", async () => {

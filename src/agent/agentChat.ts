@@ -276,6 +276,8 @@ export class AgentChat implements AgentChannel {
   // session's route is known before any conversation claims it (null): agents
   // connect to their MCP servers as soon as the session opens.
   private routes = new Map<string, QuestdbMcpRoute>()
+  // Kept while the conversation's agent process runs: an agent can ignore a
+  // new URL for a session it still has open, as Codex does.
   private routeByConversation = new Map<string, string>()
   private activeTurns = new Map<string, ActiveTurn>()
   // Setup steps still running for turns that Stop already ended.
@@ -312,10 +314,10 @@ export class AgentChat implements AgentChannel {
           this.answerElicitation(request, generation, signal),
         onElicitationComplete: (elicitationId, generation) =>
           this.closeLinkRequest(elicitationId, generation),
-        onExit: (generation) => this.handleAgentExit(generation),
+        onExit: () => this.handleAgentExit(),
       },
       isBusy: (conversationId) => this.activeTurns.has(conversationId),
-      onRetired: (conversationId) => this.forgetSessionOf(conversationId),
+      onRetired: (conversationId) => this.forgetProcessOf(conversationId),
     })
   }
 
@@ -376,12 +378,6 @@ export class AgentChat implements AgentChannel {
           `stopping the turn of conversation ${conversationId}: a new console paired`,
         )
         this.cancelTurn(conversationId)
-      }
-      for (const conversationId of new Set([
-        ...this.sessions.keys(),
-        ...this.routeByConversation.keys(),
-      ])) {
-        this.forgetSessionOf(conversationId)
       }
     }
     this.sendStatus()
@@ -554,30 +550,23 @@ export class AgentChat implements AgentChannel {
     this.routeByConversation.clear()
   }
 
-  private forgetSessionOf(conversationId: string): void {
+  private forgetProcessOf(conversationId: string): void {
+    this.forgetSessionOf(conversationId)
     const route = this.routeByConversation.get(conversationId)
-    if (route) {
-      this.routeByConversation.delete(conversationId)
-      this.routes.delete(route)
-    }
+    if (!route) return
+    this.routeByConversation.delete(conversationId)
+    this.routes.delete(route)
+  }
+
+  private forgetSessionOf(conversationId: string): void {
     const session = this.sessions.get(conversationId)
     if (!session) return
     this.sessions.delete(conversationId)
     this.conversationBySession.delete(sessionKey(session))
   }
 
-  // With a process per conversation, one ending only affects its own
-  // conversation, which starts it again on its next message.
-  private handleAgentExit(generation: number): void {
+  private handleAgentExit(): void {
     if (this.stopped) return
-    if (this.processes.perConversation) {
-      for (const [conversationId, session] of this.sessions) {
-        if (session.generation === generation) {
-          this.forgetSessionOf(conversationId)
-        }
-      }
-      return
-    }
     this.forgetLiveSessions()
     this.setStatus({
       state: "error",
@@ -701,7 +690,7 @@ export class AgentChat implements AgentChannel {
   private async claimWarmSession(
     connection: AcpAgentConnection,
     conversationId: string,
-    pending: PendingWarmSession | null = this.warm,
+    pending: PendingWarmSession | null,
   ): Promise<LiveSession | null> {
     if (!pending) return null
     if (this.warm === pending) this.warm = null
@@ -744,76 +733,39 @@ export class AgentChat implements AgentChannel {
     }
     if (live) this.forgetSessionOf(conversationId)
 
-    let session: LiveSession
-    try {
-      if (saved) {
-        if (pendingWarm) this.discardWarm(pendingWarm)
-        const reopened = await this.reopenSession(
+    if (saved && pendingWarm) this.discardWarm(pendingWarm)
+    let session = saved
+      ? await this.reopenSession(connection, conversationId, saved)
+      : await this.claimWarmSession(
           connection,
           conversationId,
-          saved,
+          this.processes.perConversation ? pendingWarm : this.warm,
         )
-        if (this.stopped) throw agentStopped()
-        if (signal.aborted) {
-          this.forgetSessionOf(conversationId)
-          return null
-        }
-        session =
-          reopened ??
-          (await this.newSession(connection, this.routeFor(conversationId)))
-      } else {
-        const warmCandidate = this.processes.perConversation
-          ? pendingWarm
-          : this.warm
-        const claimed = await this.claimWarmSession(
-          connection,
-          conversationId,
-          warmCandidate,
-        )
-        if (this.stopped) throw agentStopped()
-        if (signal.aborted) {
-          this.forgetSessionOf(conversationId)
-          return null
-        }
-        session =
-          claimed ??
-          (await this.newSession(connection, this.routeFor(conversationId)))
-      }
-      if (this.stopped) throw agentStopped()
-      if (signal.aborted) {
-        this.forgetSessionOf(conversationId)
-        return null
-      }
+    if (this.stopped) throw agentStopped()
+    if (signal.aborted) return null
+    session ??= await this.newSession(connection, this.routeFor(conversationId))
+    if (this.stopped) throw agentStopped()
+    if (signal.aborted) return null
 
-      const conflict = await store.compareAndSet(conversationId, saved, session)
-      if (this.stopped) throw agentStopped()
-      if (signal.aborted) {
-        this.forgetSessionOf(conversationId)
-        return null
+    const conflict = await store.compareAndSet(conversationId, saved, session)
+    if (this.stopped) throw agentStopped()
+    if (signal.aborted) return null
+    if (conflict) {
+      const { current } = conflict
+      if (session.reopened && current?.sessionId === session.sessionId) {
+        session.instructionsPending = current.instructionsPending
+      } else {
+        // Another bridge won while we were opening. Never prompt the loser
+        // or replace the winner if it can't be reopened here.
+        const winner =
+          current &&
+          (await this.reopenSession(connection, conversationId, current))
+        if (this.stopped) throw agentStopped()
+        if (signal.aborted) return null
+        if (!winner)
+          throw new Error("The saved agent session changed. Please retry.")
+        session = winner
       }
-      if (conflict) {
-        const { current } = conflict
-        if (session.reopened && current?.sessionId === session.sessionId) {
-          session.instructionsPending = current.instructionsPending
-        } else {
-          // Another bridge won while we were opening. Never prompt the loser
-          // or replace the winner if it can't be reopened here.
-          const winner =
-            current &&
-            (await this.reopenSession(connection, conversationId, current))
-          if (this.stopped) throw agentStopped()
-          if (signal.aborted) {
-            this.forgetSessionOf(conversationId)
-            return null
-          }
-          if (!winner)
-            throw new Error("The saved agent session changed. Please retry.")
-          session = winner
-        }
-      }
-    } catch (err) {
-      this.forgetSessionOf(conversationId)
-      throw err
     }
 
     if (!this.routeByConversation.has(conversationId)) throw agentStopped()

@@ -18,7 +18,8 @@ type AgentProcessesConfig = {
   log: Log
   // Whether a conversation's turn is running, so its process is kept.
   isBusy: (conversationId: string) => boolean
-  // Called when a conversation's process is stopped to make room.
+  // Called when a conversation's own process exits or is stopped to make room;
+  // its next message starts another. handlers.onExit is for a shared process.
   onRetired: (conversationId: string) => void
 }
 
@@ -98,7 +99,20 @@ export class AgentProcesses {
   private create(): AcpAgentProcess {
     if (this.stopped) throw agentStopped()
     const { launch, cwd, handlers, log } = this.config
-    return new AcpAgentProcess({ launch, cwd, handlers, log })
+    const agentProcess: AcpAgentProcess = new AcpAgentProcess({
+      launch,
+      cwd,
+      handlers: {
+        ...handlers,
+        onExit: (generation) => {
+          if (this.shared) return handlers.onExit(generation)
+          for (const [conversationId, owned] of this.byConversation)
+            if (owned === agentProcess) this.config.onRetired(conversationId)
+        },
+      },
+      log,
+    })
+    return agentProcess
   }
 
   retireExtra(): void {

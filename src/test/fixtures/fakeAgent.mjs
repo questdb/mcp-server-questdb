@@ -36,6 +36,8 @@
 //                                field and switches with session/set_model
 //   FAKE_AGENT_SHARED_MCP      — sends every session's tool calls to the MCP
 //                                servers registered last, like OpenCode
+//   FAKE_AGENT_RESUME_KEEPS_MCP — ignores the MCP servers in a resume of a
+//                                session it still has open, like Codex
 //   FAKE_AGENT_START_DELAY_MS  — waits this long before it reads `initialize`
 //   FAKE_AGENT_PID_FILE        — appends its process id to this file
 import { appendFileSync, existsSync } from "node:fs"
@@ -77,6 +79,7 @@ const CONFIG = () => [
 const AUTH_METHOD = process.env.FAKE_AGENT_AUTH_METHOD
 const SESSION_MODELS = process.env.FAKE_AGENT_SESSION_MODELS === "1"
 const SHARED_MCP = process.env.FAKE_AGENT_SHARED_MCP === "1"
+const RESUME_KEEPS_MCP = process.env.FAKE_AGENT_RESUME_KEEPS_MCP === "1"
 
 let authenticated = !AUTH_METHOD
 const SIGN_IN_FILE = process.env.FAKE_AGENT_SIGN_IN_FILE
@@ -201,7 +204,11 @@ const app = acp
   .onRequest("session/resume", ({ params, client }) => {
     if (process.env.FAKE_AGENT_REJECT_RESUME === "1")
       throw acp.RequestError.invalidParams()
-    registerMcpServers(params.sessionId, params.mcpServers)
+    const open = sessions.get(params.sessionId)
+    registerMcpServers(
+      params.sessionId,
+      (RESUME_KEEPS_MCP && open) || params.mcpServers,
+    )
     // Like Codex, warn about the reopened session, as a notice when the
     // client takes notices and as reply text otherwise.
     setTimeout(() => {
