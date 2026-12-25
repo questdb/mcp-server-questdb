@@ -1347,6 +1347,9 @@ export class AgentChat implements AgentChannel {
       await unlessStopped(change, change.done, signal)
       if (ended()) return
       this.checkTools(session, this.routeByConversation.get(conversationId))
+      // A reopened session only stands in: it can use another model than a new
+      // chat, which only a new session tells. The agent is not ready yet here.
+      if (!this.newSessionReport && !this.warm) this.openWarmSession()
       // A prompt can recover from a failed warm start on a new process.
       this.setStatus({
         state: "ready",

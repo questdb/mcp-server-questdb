@@ -2809,8 +2809,11 @@ describe("AgentChat", () => {
           instructionsPending: false,
         })
         await answered(harness, "c1")
+        const ready = harness.outbox.filter(isReady)
+        expect(ready).not.toHaveLength(0)
+        expect(ready.every(({ config }) => config?.model)).toBe(true)
       },
-      expected: { model: "lite", levels: ["low"] },
+      expected: { model: "deep", levels: ["low", "high"] },
     },
   ])(
     "reports what a new conversation starts with after $after",
