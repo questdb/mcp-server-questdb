@@ -329,8 +329,7 @@ const unlessStopped = async <T>(
 
 // Whether the agent has its QuestDB tools: "listed" once it asked for them,
 // "failed" when it reported that they did not start, "missing" when it answered
-// a message without asking for them. A problem stays until it asks for them,
-// stops by itself or the user starts it again.
+// a message without asking for them. A problem stays until it asks for them.
 export type AgentToolsState = "unknown" | "listed" | "failed" | "missing"
 
 type AgentStatus = {
@@ -701,7 +700,6 @@ export class AgentChat implements AgentChannel {
     if (this.stopped) return
     this.freshProcessNeeded = false
     this.forgetLiveSessions()
-    this.toolsProblem = null
     const attempt = this.warmAttempt
     this.restartCount++
     try {
@@ -754,7 +752,6 @@ export class AgentChat implements AgentChannel {
   private handleAgentExit(): void {
     if (this.stopped) return
     this.forgetLiveSessions()
-    this.toolsProblem = null
     this.setStatus({
       state: "error",
       error: "The agent stopped. Start it again to continue.",

@@ -1963,7 +1963,6 @@ describe("AgentChat", () => {
     prompt(chat, "c2", "list `orders`")
     await waitFor(outbox, turnEnd("c2"))
     chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
-    expect(chat.toolsState).toBe("unknown")
     prompt(chat, "c3", "hello")
     await waitFor(outbox, turnEnd("c3"))
 
