@@ -156,13 +156,13 @@ const upgradeCodexAgent = async (
   }
 }
 
-// PUT semantics: the `questdb` server entry is wholly ours. When one exists,
-// it is replaced with the exact entry setup would write today — pinned to this
+// PUT semantics: how the `questdb` server starts is wholly ours. When an entry
+// exists, it gets the exact launch setup would write today — pinned to this
 // CLI's version — no matter what launched it before (range pins, corrupted
-// specs, node_modules paths). Only the env block carries over: setup selected
-// it, and users hand-add debug vars there. Copilot also keeps its `tools`.
-// Everything else in the config file, including bridge references outside the
-// `questdb` entry, is not ours to touch.
+// specs, node_modules paths). The env block carries over: setup selected it,
+// and users hand-add debug vars there. Whether other fields stay is up to the
+// agent's buildEntry. Everything else in the config file, including bridge
+// references outside the `questdb` entry, is not ours to touch.
 export const upgradeAgent = async (
   agent: AgentConfig,
   codexExec: ExecFn = execCodex,

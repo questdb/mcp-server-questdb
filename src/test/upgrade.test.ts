@@ -207,31 +207,47 @@ describe("upgradeAgent — PUT semantics", () => {
     })
   })
 
-  it("keeps the tools a Copilot user limited the entry to", async () => {
-    const path = tmpPath(
-      "mcp-config.json",
-      JSON.stringify({
-        mcpServers: {
-          questdb: {
-            command: "npx",
-            args: ["-y", "@questdb/mcp-server-questdb@0.5.0"],
-            tools: ["list_notebooks", "run_query"],
-          },
-        },
-      }),
-    )
-    const r = await upgradeAgent(at(agents.copilot, path))
-    expect(r.kind).toBe("updated")
-    const parsed = JSON.parse(readFileSync(path, "utf-8")) as {
-      mcpServers: { questdb: Record<string, unknown> }
-    }
-    expect(parsed.mcpServers.questdb).toEqual({
-      type: "local",
-      tools: ["list_notebooks", "run_query"],
-      command: "npx",
-      args: ["-y", SPEC],
-    })
-  })
+  const oldLaunch = {
+    command: "npx",
+    args: ["-y", "@questdb/mcp-server-questdb@0.5.0"],
+    env: { CONSOLE_ORIGIN: "http://x" },
+  }
+  const newLaunch = { ...oldLaunch, args: ["-y", SPEC] }
+  const copilotLimit = { type: "local", tools: ["list_notebooks"] }
+  it.each([
+    ["copilot", oldLaunch, { ...copilotLimit, timeout: 5000 }],
+    ["antigravity", oldLaunch, { enabledTools: ["list_notebooks"] }],
+    ["pi", oldLaunch, { excludeTools: ["run_query"], disabled: true }],
+    // An entry can't both launch a command and point at a remote server.
+    ["copilot", { type: "http", url: "http://x/mcp" }, copilotLimit],
+    ["antigravity", { serverUrl: "http://x/mcp" }, { disabledTools: ["a"] }],
+  ] as const)(
+    "changes only how the %s entry starts the server (from %j)",
+    async (id, launch, userFields) => {
+      // Given an entry the user limited by hand
+      const path = tmpPath(
+        "mcp.json",
+        JSON.stringify({
+          mcpServers: { questdb: { ...userFields, ...launch } },
+        }),
+      )
+
+      // When upgrading it
+      const agent = at(agents[id], path)
+      expect((await upgradeAgent(agent)).kind).toBe("updated")
+
+      // Then it launches this version and the user's fields stay
+      const parsed = JSON.parse(readFileSync(path, "utf-8")) as {
+        mcpServers: { questdb: Record<string, unknown> }
+      }
+      const { env, ...bareLaunch } = newLaunch
+      expect(parsed.mcpServers.questdb).toEqual({
+        ...userFields,
+        ...("command" in launch ? { ...bareLaunch, env } : bareLaunch),
+      })
+      expect((await upgradeAgent(agent)).kind).toBe("current")
+    },
+  )
 
   // Codex is delegated to its own CLI: `codex mcp get --json` to read,
   // `codex mcp add` to PUT. These tests fake the exec; the real binary is

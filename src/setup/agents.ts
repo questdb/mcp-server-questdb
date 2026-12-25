@@ -66,6 +66,15 @@ export const buildAgents = (
     args: [...spec.args],
     ...(hasEnv(env) ? { env } : {}),
   })
+  // Only how the server starts is ours. The other fields, like tool limits,
+  // are the user's. A remote address can't stay next to a command.
+  const keepUserFields: AgentConfig["buildEntry"] = (env, existing) => ({
+    ...existing,
+    env: undefined,
+    url: undefined,
+    serverUrl: undefined,
+    ...jsonStdioEntry(env),
+  })
   return {
     claude: {
       id: "claude",
@@ -106,7 +115,7 @@ export const buildAgents = (
       configPaths: [agyConfig],
       configKey: "mcpServers",
       envKey: "env",
-      buildEntry: jsonStdioEntry,
+      buildEntry: keepUserFields,
       detectPaths: [join(homedir(), ".gemini", "antigravity-cli"), agyConfig],
     },
     opencode: {
@@ -137,7 +146,7 @@ export const buildAgents = (
       configPaths: [join(piAgentDir(), "mcp.json")],
       configKey: "mcpServers",
       envKey: "env",
-      buildEntry: jsonStdioEntry,
+      buildEntry: keepUserFields,
       detectPaths: [piAgentDir()],
     },
     copilot: {
@@ -147,11 +156,9 @@ export const buildAgents = (
       configPaths: [join(copilotHome, "mcp-config.json")],
       configKey: "mcpServers",
       envKey: "env",
-      // Users limit `tools` by hand, so an existing value stays.
       buildEntry: (env, existing) => ({
+        ...keepUserFields(env, { tools: ["*"], ...existing }),
         type: "local",
-        tools: existing?.tools ?? ["*"],
-        ...jsonStdioEntry(env),
       }),
       detectPaths: [copilotHome],
     },
