@@ -17,6 +17,7 @@ import {
 } from "node:fs/promises"
 import { createRequire } from "node:module"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 import lockfile from "proper-lockfile"
 import type { Log } from "../types.js"
 import { agentInstallsDir } from "./bridgeHome.js"
@@ -578,9 +579,19 @@ const removeOtherVersions = async (
   }
 }
 
-const isAlreadyThere = (err: unknown): boolean => {
-  const code = (err as { code?: unknown } | null)?.code
-  return code === "EEXIST" || code === "ENOTEMPTY" || code === "EPERM"
+// A refused move is fine only when a finished install is at `root` anyway.
+// Windows refuses it while another program, such as antivirus, reads the new
+// files, so it is tried again there for about a second.
+const moveIntoPlace = async (staging: string, root: string): Promise<void> => {
+  for (let retries = process.platform === "win32" ? 10 : 0; ; retries--) {
+    try {
+      return await rename(staging, root)
+    } catch (err) {
+      if (hasInstalledMarker(root)) return
+      if (retries === 0) throw err
+      await delay(100)
+    }
+  }
 }
 
 // Installs the pinned package once per version and lockfile, returning its
@@ -646,14 +657,16 @@ export const ensureAgentInstalled = async (
           ) {
             // A root without the marker is an interrupted install; replace it.
             await rm(root, { recursive: true, force: true })
-            await rename(staging, root).catch(async (err: unknown) => {
-              if (!isAlreadyThere(err)) throw err
-              await verifyPrivateDir(root)
-              if (!hasInstalledMarker(root)) throw err
-            })
+            await moveIntoPlace(staging, root)
           }
         } finally {
-          await rm(staging, { recursive: true, force: true })
+          // Only logged, so that it does not hide why an install failed. The
+          // next connect removes the folder.
+          await rm(staging, { recursive: true, force: true }).catch(
+            (err: unknown) => {
+              log("WARN", `could not remove ${staging}: ${String(err)}`)
+            },
+          )
         }
       }
       await verifyPrivateDir(root)

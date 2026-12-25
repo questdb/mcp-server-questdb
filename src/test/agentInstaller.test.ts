@@ -16,7 +16,7 @@ import {
   writeFileSync,
   type Stats,
 } from "node:fs"
-import { chmod, lstat } from "node:fs/promises"
+import { chmod, lstat, rename, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -25,7 +25,11 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 
 const { realFsPromises } = vi.hoisted(() => ({
   realFsPromises: {} as {
-    -readonly [K in "chmod" | "lstat"]: (typeof import("node:fs/promises"))[K]
+    -readonly [K in
+      | "chmod"
+      | "lstat"
+      | "rename"
+      | "rm"]: (typeof import("node:fs/promises"))[K]
   },
 }))
 
@@ -33,10 +37,14 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>()
   realFsPromises.chmod = actual.chmod
   realFsPromises.lstat = actual.lstat
+  realFsPromises.rename = actual.rename
+  realFsPromises.rm = actual.rm
   return {
     ...actual,
     chmod: vi.fn(actual.chmod),
     lstat: vi.fn(actual.lstat),
+    rename: vi.fn(actual.rename),
+    rm: vi.fn(actual.rm),
   }
 })
 
@@ -86,6 +94,8 @@ afterEach(() => {
   spawnOverride = null
   vi.mocked(chmod).mockReset().mockImplementation(realFsPromises.chmod)
   vi.mocked(lstat).mockReset().mockImplementation(realFsPromises.lstat)
+  vi.mocked(rename).mockReset().mockImplementation(realFsPromises.rename)
+  vi.mocked(rm).mockReset().mockImplementation(realFsPromises.rm)
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
   for (const folder of folders.splice(0)) {
@@ -681,6 +691,48 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     await expect(resolving).rejects.toThrow(
       "The Claude Code ACP adapter is missing its executable after installation.",
     )
+  })
+
+  it("reports why a finished install could not be moved into place, and retries the move on Windows", async () => {
+    // Given an npm that succeeds, and a move the system refuses once
+    fakeNpm("mkdir -p node_modules")
+    const install = agentInstallOf("claude")
+    const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+    const refused = Object.assign(new Error("EPERM: rename refused"), {
+      code: "EPERM",
+    })
+    const log = vi.fn()
+
+    // Case 1: the refusal is reported, and the staging folder is removed
+    vi.mocked(rename).mockRejectedValueOnce(refused)
+    await expect(ensureAgentInstalled("claude", install, log)).rejects.toBe(
+      refused,
+    )
+    expect(readdirSync(agentsDir)).toEqual([])
+
+    // Case 2: the refusal is reported even when the cleanup is refused too
+    vi.mocked(rename).mockRejectedValueOnce(refused)
+    vi.mocked(rm).mockImplementation(async (target, options) => {
+      if (String(target).includes(".staging-")) throw new Error("EBUSY")
+      return realFsPromises.rm(target, options)
+    })
+    await expect(ensureAgentInstalled("claude", install, log)).rejects.toBe(
+      refused,
+    )
+    expect(log).toHaveBeenCalledWith("WARN", expect.stringContaining("EBUSY"))
+    vi.mocked(rm).mockImplementation(realFsPromises.rm)
+
+    // Case 3: on Windows the move is tried again, without a second download
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32")
+    let npmRuns = 0
+    spawnOverride = () => {
+      npmRuns += 1
+      return fakeSpawnChild(0, "")
+    }
+    vi.mocked(rename).mockRejectedValueOnce(refused)
+    await ensureAgentInstalled("claude", install, log)
+    expect(isAgentInstalled("claude", install)).toBe(true)
+    expect(npmRuns).toBe(1)
   })
 
   it("serializes concurrent installs and keeps an install used by another live process", async () => {
