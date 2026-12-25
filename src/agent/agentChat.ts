@@ -146,10 +146,14 @@ type LiveSession = {
   readsImages: boolean
   sessionId: string
   config: AgentConfig
+  // The settings it was last asked to take.
+  wanted?: DesiredAgentConfig
   // Settles once the setting changes asked for so far are done.
   settled?: Promise<void>
-  // Settings taken only from the fallback catalog on reopen, whose value on
-  // this session has not been confirmed by the agent yet.
+  // The setting change the agent works on.
+  request?: HeldRequest
+  // Settings whose value on this session the agent has not confirmed: taken
+  // only from the fallback catalog on reopen, or given up on.
   unconfirmedConfig?: UnconfirmedAgentConfig
   // The first non-command prompt carries the Console instructions for
   // agents that do not read the MCP server's own instructions.
@@ -242,21 +246,21 @@ const CANCELLED_ELICITATION: acp.CreateElicitationResponse = {
   action: "cancel",
 }
 
-// The agent's answer to a request of this opening, or null once a message gives
-// the request up.
+// The agent's answer to a request of this opening or session, or null once a
+// message gives the request up.
 const answerTo = async <T>(
-  opening: SessionOpening,
+  holder: { request?: HeldRequest },
   answer: Promise<T>,
 ): Promise<T | null> => {
   let giveUp = () => {}
   const givenUp = new Promise<null>((resolve) => {
     giveUp = () => resolve(null)
   })
-  opening.request = { since: Date.now(), giveUp }
+  holder.request = { since: Date.now(), giveUp }
   try {
     return await Promise.race([answer, givenUp])
   } finally {
-    opening.request = undefined
+    holder.request = undefined
   }
 }
 
@@ -870,10 +874,7 @@ export class AgentChat implements AgentChannel {
     opening.session.then((session) => {
       finish()
       // Its message was stopped, so nothing else gives it the settings.
-      if (!this.activeTurns.has(conversationId))
-        void this.applySettingsBetweenTurns(session).then(() =>
-          this.sendStatus(),
-        )
+      if (!this.activeTurns.has(conversationId)) void this.takeSettings(session)
     }, finish)
     return opening
   }
@@ -971,22 +972,33 @@ export class AgentChat implements AgentChannel {
 
   // The effort levels depend on the model, so every open session takes a
   // change at once and the console learns what each then uses. A session whose
-  // turn runs takes it with its next message.
+  // turn runs takes it when the turn ends.
   private async changeSettings({
     model,
     effort,
   }: DesiredAgentConfig): Promise<void> {
     if (model === this.settings.model && effort === this.settings.effort) return
-    const settings = (this.settings = { model, effort })
+    this.settings = { model, effort }
     const busy = [...this.activeTurns.keys()].map((id) => this.sessions.get(id))
     const idle = this.openSessions().filter((open) => !busy.includes(open))
-    await Promise.all(
-      idle.map(async (session) => {
-        await this.applySettingsBetweenTurns(session)
-        // A later change reports instead.
-        if (this.settings === settings) this.sendStatus()
-      }),
-    )
+    await Promise.all(idle.map((session) => this.takeSettings(session)))
+  }
+
+  // For a session that can have missed the current settings: a change during
+  // its turn, a message stopped before it applied them, or an earlier change
+  // the agent made late.
+  private updateSettingsOf(session: LiveSession): void {
+    const conversationId = this.conversationBySession.get(sessionKey(session))
+    if (conversationId === undefined || this.activeTurns.has(conversationId))
+      return
+    if (session.wanted !== this.settings) void this.takeSettings(session)
+  }
+
+  private async takeSettings(session: LiveSession): Promise<void> {
+    const { settings } = this
+    await this.applySettingsBetweenTurns(session)
+    // A later change reports instead.
+    if (this.settings === settings) this.sendStatus()
   }
 
   // A setting the agent refuses is only logged here: the next message, which
@@ -1008,6 +1020,7 @@ export class AgentChat implements AgentChannel {
     session: LiveSession,
     desired: DesiredAgentConfig,
   ): Promise<void> {
+    session.wanted = desired
     const applied = (session.settled ?? Promise.resolve()).then(() =>
       this.applyChanges(session, desired),
     )
@@ -1032,7 +1045,21 @@ export class AgentChat implements AgentChannel {
       if (!change) break
       attempted.add(change.configId)
       session.asOpened = false
-      session.config = await this.applyChange(session, change)
+      const applying = this.applyChange(session, change).then(() => true)
+      if (!(await answerTo(session, applying))) {
+        // The agent can still apply it, so what the session uses is unknown
+        // until the agent answers this change or a later one.
+        session.unconfirmedConfig = { model: true, effort: true }
+        applying.then(
+          () => {
+            session.wanted = undefined
+            this.sendStatus()
+            this.updateSettingsOf(session)
+          },
+          () => undefined,
+        )
+        return
+      }
       this.config.log(
         "INFO",
         `agent setting: ${change.configId} = ${change.value}`,
@@ -1044,7 +1071,7 @@ export class AgentChat implements AgentChannel {
   private async applyChange(
     session: LiveSession,
     change: { configId: string; value: string },
-  ): Promise<AgentConfig> {
+  ): Promise<void> {
     if (change.configId === SESSION_MODEL_ID) {
       await this.answered(
         session.agent.request("session/set_model", {
@@ -1054,10 +1081,11 @@ export class AgentChat implements AgentChannel {
       )
       if (session.unconfirmedConfig) session.unconfirmedConfig.model = false
       const model = session.config.model
-      return {
+      session.config = {
         ...session.config,
         model: model && { ...model, current: change.value },
       }
+      return
     }
     const response = await this.answered(
       session.agent.request("session/set_config_option", {
@@ -1081,7 +1109,7 @@ export class AgentChat implements AgentChannel {
         session.unconfirmedConfig.effort = false
       }
     }
-    return withSessionModel(next, session.config)
+    session.config = withSessionModel(next, session.config)
   }
 
   // ---- Turns ----------------------------------------------------------------
@@ -1114,13 +1142,9 @@ export class AgentChat implements AgentChannel {
       const opening = this.openingFor(conversationId)
       const session = await unlessStopped(opening.session, opening, signal)
       if (ended() || !session) return
-      await unlessStopped(this.applySettings(session, desired), {}, signal)
-      if (ended()) {
-        // The next message reopens the session instead of queueing behind a
-        // setting the agent may never answer.
-        this.forgetSessionOf(conversationId)
-        return
-      }
+      const applied = this.applySettings(session, desired)
+      await unlessStopped(applied, session, signal)
+      if (ended()) return
       this.checkTools(session, this.routeByConversation.get(conversationId))
       // A prompt can recover from a failed warm start on a new process.
       this.setStatus({
@@ -1272,6 +1296,8 @@ export class AgentChat implements AgentChannel {
       }
     }
     this.sendTurnEnd(conversationId, turn.turnId, result)
+    const session = this.sessions.get(conversationId)
+    if (!this.stopped && session) this.updateSettingsOf(session)
   }
 
   // Sends what of the reply waited for the rest of an image.

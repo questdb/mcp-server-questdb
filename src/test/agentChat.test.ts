@@ -2379,7 +2379,8 @@ describe("AgentChat", () => {
     await waitFor(outbox, turnEnd("c1"))
     expect(prompted).toEqual([{ model: "lite", effort: "low" }])
 
-    // When the settings change during a turn, they wait for the next message
+    // When the settings change during a turn, the session takes them as soon
+    // as the turn ends, and the console learns what it uses
     outbox.length = 0
     prompt(chat, "c1", "hold")
     await vi.waitFor(() => expect(prompted).toHaveLength(2))
@@ -2393,7 +2394,14 @@ describe("AgentChat", () => {
       "locked",
       "deep",
       "lite",
+      "deep",
     ])
+    await vi.waitFor(() =>
+      expect(configOf(outbox, "c1")).toMatchObject({
+        model: { current: "deep" },
+        effort: { current: "high" },
+      }),
+    )
     outbox.length = 0
     prompt(chat, "c1", "again")
     await waitFor(outbox, turnEnd("c1"))
@@ -2405,7 +2413,12 @@ describe("AgentChat", () => {
   const installAgentWithLevels = ({
     sharesModel = false,
     startup = Promise.resolve(),
-  }: { sharesModel?: boolean; startup?: Promise<void> } = {}) => {
+    beforeSwitch = () => Promise.resolve(),
+  }: {
+    sharesModel?: boolean
+    startup?: Promise<void>
+    beforeSwitch?: (model: string) => Promise<void>
+  } = {}) => {
     const levels: Record<string, string[]> = {
       deep: ["low", "high"],
       lite: ["low"],
@@ -2430,15 +2443,23 @@ describe("AgentChat", () => {
       .agent()
       .onRequest("initialize", async () => {
         await startup
-        return { protocolVersion: acp.PROTOCOL_VERSION }
+        return {
+          protocolVersion: acp.PROTOCOL_VERSION,
+          agentCapabilities: { sessionCapabilities: { resume: {} } },
+        }
       })
       .onRequest("session/new", () => {
         const sessionId = `s-${opened++}`
         const model = (models[modelOf(sessionId)] ??= "deep")
         return { sessionId, configOptions: configOptions(model) }
       })
-      .onRequest("session/set_config_option", ({ params }) => {
-        const model = (models[modelOf(params.sessionId)] = String(params.value))
+      .onRequest("session/resume", ({ params }) => ({
+        configOptions: configOptions(models[modelOf(params.sessionId)]),
+      }))
+      .onRequest("session/set_config_option", async ({ params }) => {
+        const model = String(params.value)
+        await beforeSwitch(model)
+        models[modelOf(params.sessionId)] = model
         return { configOptions: configOptions(model) }
       })
       .onRequest("session/prompt", ({ params }) => {
@@ -2510,6 +2531,46 @@ describe("AgentChat", () => {
       })
     },
   )
+
+  it("answers on the model picked last when Stop interrupts a change to another", async () => {
+    // Given a conversation on Deep, and an agent that takes a moment to
+    // switch to Lite
+    let switching = false
+    let finishSwitch = () => {}
+    const { answeredOn } = installAgentWithLevels({
+      beforeSwitch: async (model) => {
+        if (model !== "lite") return
+        switching = true
+        await new Promise<void>((resolve) => (finishSwitch = resolve))
+      },
+    })
+    const { chat, outbox } = await startChat()
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // When a message on Lite is stopped during the switch, and the next ones
+    // are sent on Deep
+    chooseModel(chat, "lite")
+    prompt(chat, "c1", "stopped")
+    await vi.waitFor(() => expect(switching).toBe(true))
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel",
+      conversationId: "c1",
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    chooseModel(chat, "deep")
+    setTimeout(finishSwitch, 50)
+    for (const text of ["second", "third"]) {
+      outbox.length = 0
+      prompt(chat, "c1", text)
+      await waitFor(outbox, turnEnd("c1"))
+      await new Promise((resolve) => setTimeout(resolve, 60))
+    }
+
+    // Then
+    expect(answeredOn).toEqual(["deep", "deep", "deep"])
+  })
 
   it("answers on the chosen model when the agent has one model for all sessions", async () => {
     // Given two conversations, and Lite picked after both used Deep
