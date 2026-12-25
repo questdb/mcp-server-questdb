@@ -34,12 +34,18 @@ const tightenMode = async (
   }
 }
 
+export type SessionMapping = {
+  sessionId: string
+  instructionsPending: boolean
+  // Whether the session got what the chat told this agent before. Only says
+  // something while the instructions are pending: they go with a message that
+  // brings the history along.
+  hasHistory?: boolean
+}
 // Existing entries are plain session IDs. Only a session that still needs
 // the Console instructions carries extra state.
-type StoredSession = string | { sessionId: string; instructionsPending: true }
+type StoredSession = string | (SessionMapping & { instructionsPending: true })
 type StoreFile = Record<string, Record<string, StoredSession>>
-
-export type SessionMapping = { sessionId: string; instructionsPending: boolean }
 type SessionConflict = { current: SessionMapping | undefined }
 
 const mappingOf = (
@@ -91,8 +97,8 @@ export class AgentSessionStore {
     }
   }
 
-  // The agent may take time to open a session. Compare both fields under
-  // the lock so neither a competing claim nor delivered instructions are lost.
+  // The agent may take time to open a session. Compare all fields under the
+  // lock so neither a competing claim nor what a session got is lost.
   compareAndSet(
     conversationId: string,
     expected: SessionMapping | undefined,
@@ -102,16 +108,19 @@ export class AgentSessionStore {
       const current = mappingOf(sessions.get(conversationId))
       if (
         current?.sessionId !== expected?.sessionId ||
-        current?.instructionsPending !== expected?.instructionsPending
+        current?.instructionsPending !== expected?.instructionsPending ||
+        current?.hasHistory !== expected?.hasHistory
       )
         return { current }
 
       sessions.delete(conversationId)
       if (!next) return
-      const { sessionId, instructionsPending } = next
+      const { sessionId, instructionsPending, hasHistory } = next
       sessions.set(
         conversationId,
-        instructionsPending ? { sessionId, instructionsPending } : sessionId,
+        instructionsPending
+          ? { sessionId, instructionsPending, hasHistory }
+          : sessionId,
       )
       while (sessions.size > MAX_SESSIONS_PER_AGENT) {
         const oldest = sessions.keys().next().value

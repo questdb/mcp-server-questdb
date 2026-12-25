@@ -3221,6 +3221,58 @@ describe("AgentChat instructions", () => {
 })
 
 describe("AgentChat commands", () => {
+  it.each([
+    ["a command", "/blocks", false, false],
+    ["a command", "/blocks", true, false],
+    ["a message that failed", "auth", false, false],
+    ["a message that failed", "auth", true, false],
+    // It went without the history of the session it replaced
+    ["a command in a replaced session", "/blocks", true, true],
+  ])(
+    "asks for the history only when the session did not get it: after %s (%s), connect restarted: %s, asks: %s",
+    async (first, text, restarts, asks) => {
+      // Given a session whose first message is a command or failed
+      let harness = await startChat()
+      const restart = async (env: Record<string, string> = {}) => {
+        await harness.chat.stop()
+        const { storePath } = harness
+        harness = await startChat({ storePath, launch: { env } })
+        setEffort(harness.chat)
+      }
+      setEffort(harness.chat)
+      if (first === "a command in a replaced session") {
+        prompt(harness.chat, "c1", "hello")
+        await waitFor(harness.outbox, turnEnd("c1"))
+        await restart({ FAKE_AGENT_REJECT_RESUME: "1" })
+      }
+      prompt(harness.chat, "c1", text)
+      await waitFor(harness.outbox, turnEnd("c1"))
+      if (restarts) await restart()
+      harness.outbox.length = 0
+
+      // When the next message leaves out what the agent has received
+      harness.chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_prompt",
+        conversationId: "c1",
+        turnId: "next",
+        prompt: [{ type: "text", text: "blocks" }],
+        continuesSession: true,
+      })
+      const { result } = await waitFor(harness.outbox, turnEnd("c1"))
+
+      // Then it is answered, with the instructions, unless history is missing
+      if (asks) {
+        expect(result).toMatchObject({ outcome: "failed", needsHistory: true })
+        return
+      }
+      expect(result.outcome).toBe("completed")
+      expect(replyText(harness.outbox, "c1")).toBe(
+        "blocks:2:<questdb_console_instructions>",
+      )
+    },
+  )
+
   it("delivers deferred instructions once across restarts after a command", async () => {
     // Given a session whose only prompt was a command
     const first = await startChat()

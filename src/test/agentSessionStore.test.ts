@@ -70,7 +70,11 @@ it("resumes each custom launcher separately in the same workspace and conversati
     )
   try {
     // When the user switches agents in the same conversation
-    const first = { sessionId: "first", instructionsPending: true }
+    const first = {
+      sessionId: "first",
+      instructionsPending: true,
+      hasHistory: true,
+    }
     const second = { sessionId: "second", instructionsPending: false }
     const third = { sessionId: "third", instructionsPending: false }
     await open("/bin/a --one").compareAndSet("chat", undefined, first)
@@ -82,6 +86,36 @@ it("resumes each custom launcher separately in the same workspace and conversati
     expect(await open("/bin/a --two").get("chat")).toEqual(second)
     expect(await open("/bin/b --one").get("chat")).toEqual(third)
     expect(await open("/bin/a --one", "elsewhere").get("chat")).toBeUndefined()
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+it("reads the entries of a file that an earlier version wrote", async () => {
+  // Given sessions with and without the Console instructions
+  const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
+  try {
+    const path = join(folder, "sessions.json")
+    const pending = { sessionId: "pending", instructionsPending: true }
+    await writeFile(
+      path,
+      JSON.stringify({ "fake:/tmp": { a: "delivered", b: pending } }),
+    )
+
+    // When they are read
+    const store = new AgentSessionStore(
+      path,
+      FAKE_LAUNCH,
+      "/tmp",
+      () => undefined,
+    )
+
+    // Then only what the file says is taken as received
+    expect(await store.get("a")).toEqual({
+      sessionId: "delivered",
+      instructionsPending: false,
+    })
+    expect(await store.get("b")).toEqual(pending)
   } finally {
     await rm(folder, { recursive: true, force: true })
   }

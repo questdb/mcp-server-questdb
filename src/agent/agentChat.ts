@@ -177,6 +177,10 @@ type LiveSession = {
   // The first non-command prompt carries the Console instructions for
   // agents that do not read the MCP server's own instructions.
   instructionsPending: boolean
+  // Whether it got what the chat told this agent before (see SessionMapping).
+  hasHistory?: boolean
+  // The chat had no session before this one, so there is nothing it misses.
+  isFirstOfChat?: boolean
   // As the agent opened it. The effort can depend on the models a session had
   // before, so only the first change shows what a new session would use.
   asOpened?: boolean
@@ -896,7 +900,7 @@ export class AgentChat implements AgentChannel {
   private async reopenSession(
     connection: AcpAgentConnection,
     conversationId: string,
-    { sessionId, instructionsPending }: SessionMapping,
+    { sessionId, instructionsPending, hasHistory }: SessionMapping,
   ): Promise<LiveSession | null> {
     const route = this.routeFor(conversationId)
     const params = {
@@ -937,6 +941,7 @@ export class AgentChat implements AgentChannel {
           ? { unconfirmedConfig: unconfirmed }
           : {}),
         instructionsPending,
+        hasHistory,
         reopened: true,
       }
     } catch (err) {
@@ -1038,6 +1043,7 @@ export class AgentChat implements AgentChannel {
       (!saved || saved.sessionId === live.sessionId)
     ) {
       if (saved && !saved.instructionsPending) live.instructionsPending = false
+      if (saved?.hasHistory) live.hasHistory = true
       this.sessions.delete(conversationId)
       this.sessions.set(conversationId, live)
       return live
@@ -1053,6 +1059,7 @@ export class AgentChat implements AgentChannel {
     )
     current().forNewChat = undefined
     if (session.asOpened) this.noteOpened(session)
+    session.isFirstOfChat = isNew
 
     const conflict = await store.compareAndSet(conversationId, saved, session)
     current()
@@ -1060,6 +1067,7 @@ export class AgentChat implements AgentChannel {
       const saver = conflict.current
       if (session.reopened && saver?.sessionId === session.sessionId) {
         session.instructionsPending = saver.instructionsPending
+        session.hasHistory = saver.hasHistory
       } else {
         // Another bridge won while we were opening. Never prompt the loser
         // or replace the winner if it can't be reopened here.
@@ -1372,10 +1380,13 @@ export class AgentChat implements AgentChannel {
         error: null,
         acceptsImages: session.readsImages,
       })
-      // A new session has not received its first ordinary prompt. If the
-      // console skipped previously delivered history, request it before
-      // running anything. A resumed session keeps its delivery state.
-      if (msg.continuesSession && session.instructionsPending) {
+      // The console skipped history that this session did not get. Request it
+      // before running anything. A resumed session keeps its delivery state.
+      if (
+        msg.continuesSession &&
+        session.instructionsPending &&
+        !session.hasHistory
+      ) {
         this.endTurn(conversationId, {
           outcome: "failed",
           needsHistory: true,
@@ -1415,6 +1426,18 @@ export class AgentChat implements AgentChannel {
       this.config.log("INFO", "sending prompt to agent")
       turn.session = session
       turn.prompting = true
+      // A command goes without the history, which is only missing in a session
+      // that replaced another one.
+      const givesHistory = !isCommand || session.isFirstOfChat
+      if (session.instructionsPending && !session.hasHistory && givesHistory) {
+        const { sessionId } = session
+        session.hasHistory = true
+        void this.config.store.compareAndSet(
+          conversationId,
+          { sessionId, instructionsPending: true },
+          session,
+        )
+      }
       let response: acp.PromptResponse
       try {
         response = await session.agent.request("session/prompt", {
@@ -1429,7 +1452,11 @@ export class AgentChat implements AgentChannel {
         session.instructionsPending = false
         await this.config.store.compareAndSet(
           conversationId,
-          { sessionId: session.sessionId, instructionsPending: true },
+          {
+            sessionId: session.sessionId,
+            instructionsPending: true,
+            hasHistory: true,
+          },
           session,
         )
       }
