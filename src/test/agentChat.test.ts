@@ -208,6 +208,13 @@ const noticesOf = (outbox: AgentOutboundMessage[], conversationId: string) =>
       : [],
   )
 
+const dispatchedTurns = (outbox: AgentOutboundMessage[]) =>
+  outbox.flatMap((msg) =>
+    msg.type === "agent_update" && msg.update.kind === "dispatched"
+      ? [msg.turnId]
+      : [],
+  )
+
 const isReady = (msg: AgentOutboundMessage): msg is AgentStatusMessage =>
   msg.type === "agent_status" && msg.state === "ready"
 
@@ -1174,6 +1181,56 @@ describe("AgentChat", () => {
     expect(replyText(outbox, "c1")).toBe("")
   })
 
+  it("tells the console once that the agent has a message, only when it was sent to it", async () => {
+    // Given messages that never reach the agent: stopped first, one that needs
+    // the earlier conversation, one during another answer and a refused one
+    const { chat, outbox } = await startChat()
+    prompt(chat, "c1", "stopped")
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel",
+      conversationId: "c1",
+    })
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_prompt",
+      conversationId: "c2",
+      turnId: "c2-history",
+      prompt: [{ type: "text", text: "and then?" }],
+      continuesSession: true,
+    })
+    await waitFor(outbox, turnEnd("c2"))
+    chat.handleRejectedMessage({
+      type: "agent_prompt",
+      conversationId: "c1",
+      turnId: "c1-refused",
+      reason: "Too long.",
+    })
+
+    // When one is answered, and one fails in the agent
+    prompt(chat, "c1", "hello")
+    prompt(chat, "c1", "too early")
+    await vi.waitFor(() =>
+      expect(outbox.filter(turnEnd("c1")).map(({ turnId }) => turnId)).toEqual([
+        "c1-stopped",
+        "c1-refused",
+        "c1-too early",
+        "c1-hello",
+      ]),
+    )
+    prompt(chat, "c2", "auth")
+    await vi.waitFor(() => expect(outbox.filter(turnEnd("c2"))).toHaveLength(2))
+
+    // Then only those two were dispatched, after the status with their session
+    // and before the rest of the reply
+    expect(dispatchedTurns(outbox)).toEqual(["c1-hello", "c2-auth"])
+    const dispatched = outbox.findIndex(
+      (msg) => msg.type === "agent_update" && msg.turnId === "c1-hello",
+    )
+    expect(outbox[dispatched]).toMatchObject({ update: { kind: "dispatched" } })
+    expect(configOf(outbox.slice(0, dispatched), "c1")).toBeDefined()
+  })
+
   it("cancels a running turn on request", async () => {
     // Given
     const { chat, outbox } = await startChat()
@@ -1938,6 +1995,7 @@ describe("AgentChat", () => {
         msg.type === "agent_update" ? [msg.update] : [],
       ),
     ).toEqual([
+      { kind: "dispatched" },
       { kind: "message_chunk", text: "Partial", messageId: null },
       {
         kind: "notice",
@@ -1963,7 +2021,12 @@ describe("AgentChat", () => {
     const kinds = outbox.flatMap((msg) =>
       msg.type === "agent_update" ? [msg.update.kind] : [],
     )
-    expect(kinds).toEqual(["message_chunk", "notice", "message_chunk"])
+    expect(kinds).toEqual([
+      "dispatched",
+      "message_chunk",
+      "notice",
+      "message_chunk",
+    ])
     expect(noticesOf(outbox, "c1")).toEqual([
       {
         kind: "notice",
@@ -3846,10 +3909,11 @@ describe("AgentChat while the console is away", () => {
       expect(end.result.error).toMatch(/expired/i)
   })
 
-  it.each([5000, 5001])(
-    "settles %i buffered updates exactly once",
+  it.each([4999, 5000])(
+    "settles a reply of %i buffered pieces exactly once",
     async (count) => {
-      // Given one full replay buffer, with or without a lost update
+      // Given one full replay buffer, which starts with the dispatch of the
+      // message, with or without a lost piece
       const log = vi.fn()
       const { chat, outbox } = await startChat({ log })
       await waitFor(outbox, isReady)
@@ -3872,10 +3936,10 @@ describe("AgentChat while the console is away", () => {
       // Then it has a complete answer or an explicit failure, never a partial success
       expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
       const { result } = outbox.filter(turnEnd("c1"))[0]
-      expect(result.outcome).toBe(count === 5000 ? "completed" : "failed")
+      expect(result.outcome).toBe(count === 4999 ? "completed" : "failed")
       if (result.outcome === "failed") expect(result.error).toMatch(/retry/i)
       expect(replyText(outbox, "c1")).toBe(
-        count === 5000 ? "x".repeat(count) : "",
+        count === 4999 ? "x".repeat(count) : "",
       )
     },
   )
@@ -3946,6 +4010,7 @@ describe("AgentChat while the console is away", () => {
     chat.onBrowserAttached(true)
 
     // Then the overflowing turn fails cleanly without partial text, and reclaimed space fits c2
+    expect(dispatchedTurns(outbox)).toEqual(["c1-large", "c2-small"])
     expect(replyText(outbox, "c1")).toBe("")
     const c1Ends = outbox.filter(turnEnd("c1"))
     expect(c1Ends).toHaveLength(1)
@@ -3976,7 +4041,9 @@ describe("AgentChat while the console is away", () => {
     chat.onBrowserDetached()
     chat.onBrowserAttached(true)
 
-    // Then it can settle the original turn without showing a partial success
+    // Then it can settle the original turn without showing a partial success,
+    // and knows that the agent has the message
+    expect(dispatchedTurns(outbox)).toEqual(["c1-hello"])
     expect(replyText(outbox, "c1")).toBe("")
     const ends = outbox.filter(turnEnd("c1"))
     expect(ends).toHaveLength(1)

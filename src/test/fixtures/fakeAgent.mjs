@@ -323,7 +323,7 @@ const app = acp
     if (prompt.includes("auth")) {
       throw acp.RequestError.authRequired()
     }
-    if (prompt === "burst:5000" || prompt === "burst:5001") {
+    if (/^burst:\d+$/.test(prompt)) {
       for (let i = 0; i < Number(prompt.slice(6)); i++)
         await client.notify("session/update", text(sessionId, "x"))
       return { stopReason: "end_turn" }
