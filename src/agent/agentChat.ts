@@ -31,6 +31,7 @@ import {
   resolveReopenedConfig,
   SESSION_MODEL_ID,
   toAgentConfig,
+  withoutCurrent,
   type DesiredAgentConfig,
   type UnconfirmedAgentConfig,
 } from "./agentConfig.js"
@@ -391,9 +392,9 @@ export class AgentChat implements AgentChannel {
   private newSessionReport: AgentConfig | null = null
   private reopenedReport: AgentConfig | null = null
   // The effort of a session that opened on a model or switched to it as its
-  // first change. Later, it can depend on the models before, so that only
-  // stands in while no other is known.
-  private effortByModel = new Map<string, AgentConfig["effort"]>()
+  // first change. Later, it can depend on the models before, so that only tells
+  // the levels.
+  private effortByModel = new Map<string | null, AgentConfig["effort"]>()
   private warm: PendingWarmSession | null = null
   private warmAttempt = 0
   // Most recently used last.
@@ -1078,8 +1079,12 @@ export class AgentChat implements AgentChannel {
       }
     }
 
+    // What it uses comes from its own chat, so a new one takes only the levels.
     if (session.reopened && !session.unconfirmedConfig)
-      this.reopenedReport = session.config
+      this.reopenedReport = {
+        ...session.config,
+        effort: withoutCurrent(session.config.effort),
+      }
     this.sessions.set(conversationId, session)
     this.conversationBySession.set(sessionKey(session), conversationId)
     return session
@@ -1265,11 +1270,11 @@ export class AgentChat implements AgentChannel {
     session.asOpened = false
     await this.requestChange(session, change)
     const { model, effort } = session.config
-    if (
-      model?.id === change.configId &&
-      (isFirst || !this.effortByModel.has(model.current))
-    )
-      this.effortByModel.set(model.current, effort)
+    if (model?.id === change.configId) {
+      if (isFirst) this.effortByModel.set(model.current, effort)
+      else if (!this.effortByModel.has(model.current))
+        this.effortByModel.set(model.current, withoutCurrent(effort))
+    }
     if (!session.changing) {
       // Given up before, so it can have replaced a later pick.
       session.wanted = undefined

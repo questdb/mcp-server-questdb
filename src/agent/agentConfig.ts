@@ -141,6 +141,11 @@ export const confirmedModelName = (
   return `${current.name} (${qualifier})`
 }
 
+// The choices of a setting whose value in use is not known.
+export const withoutCurrent = (
+  setting: AgentConfigSetting | null,
+): AgentConfigSetting | null => setting && { ...setting, current: null }
+
 export type DesiredAgentConfig = {
   model: string | null
   effort: string | null

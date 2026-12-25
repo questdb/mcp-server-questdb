@@ -2762,7 +2762,7 @@ describe("AgentChat", () => {
       harness: Harness,
       agent: ReturnType<typeof installAgentWithLevels>,
     ) => Promise<void>
-    expected: { model: string; levels: string[] }
+    expected: { model: string; levels: string[]; effort: string | null }
   }>([
     {
       after: "an older conversation is used once the agent's default changed",
@@ -2772,7 +2772,7 @@ describe("AgentChat", () => {
         await answered(harness, "c2")
         await answered(harness, "c1")
       },
-      expected: { model: "lite", levels: ["low"] },
+      expected: { model: "lite", levels: ["low"], effort: "high" },
     },
     {
       after: "a browser without a picked model follows one that picked Lite",
@@ -2783,7 +2783,7 @@ describe("AgentChat", () => {
         harness.chat.onBrowserAttached(false)
         setEffort(harness.chat)
       },
-      expected: { model: "deep", levels: ["low", "high"] },
+      expected: { model: "deep", levels: ["low", "high"], effort: "high" },
     },
     {
       after: "one model is picked after another",
@@ -2796,7 +2796,8 @@ describe("AgentChat", () => {
           )
         }
       },
-      expected: { model: "pro", levels: ["low", "high", "max"] },
+      // Its Low can come from Lite, so nobody knows what a new one starts with
+      expected: { model: "pro", levels: ["low", "high", "max"], effort: null },
     },
     {
       after: "a saved conversation is used once a failed start is fixed",
@@ -2816,7 +2817,7 @@ describe("AgentChat", () => {
         expect(ready).not.toHaveLength(0)
         expect(ready.every(({ config }) => config?.model)).toBe(true)
       },
-      expected: { model: "deep", levels: ["low", "high"] },
+      expected: { model: "deep", levels: ["low", "high"], effort: "high" },
     },
   ])(
     "reports what a new conversation starts with after $after",
@@ -2832,6 +2833,7 @@ describe("AgentChat", () => {
         expect({
           model: config?.model?.current,
           levels: config?.effort?.choices.map(({ value }) => value),
+          effort: config?.effort?.current,
         }).toEqual(expected)
       })
     },
