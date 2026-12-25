@@ -59,8 +59,8 @@ let lastGeneration = 0
 
 const AUTH_REQUIRED_CODE = -32000
 
-// Rejects with `message` when `promise` takes longer than `ms`.
-const withTimeout = async <T>(
+// Rejects with `onTimeout`'s error when `promise` takes longer than `ms`.
+export const withTimeout = async <T>(
   promise: Promise<T>,
   ms: number,
   onTimeout: () => Error,

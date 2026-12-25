@@ -3837,6 +3837,126 @@ describe("AgentChat failures the console waits on", () => {
     expect(replyText(outbox, "c1")).toBe("echo:again")
   })
 
+  it.each([
+    "session/new",
+    "session/load",
+    "session/set_config_option",
+  ] as const)(
+    "answers the message after Stop while the agent holds %s, and drops its late answer",
+    async (heldMethod) => {
+      // Given an agent that does not answer one request until it is released
+      let reached!: () => void
+      const holding = new Promise<void>((resolve) => (reached = resolve))
+      let release!: () => void
+      const released = new Promise<void>((resolve) => (release = resolve))
+      let held = false
+      const hold = async (method: typeof heldMethod) => {
+        if (method !== heldMethod || held) return
+        held = true
+        reached()
+        await released
+      }
+      const configOptions = (
+        currentValue: string,
+      ): acp.SessionConfigOption[] => [
+        {
+          id: "effort",
+          name: "Effort",
+          category: "thought_level",
+          type: "select",
+          currentValue,
+          options: [
+            { value: "low", name: "Low" },
+            { value: "high", name: "High" },
+          ],
+        },
+      ]
+      const chunk = (sessionId: string, text: string) => ({
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk" as const,
+          content: { type: "text" as const, text },
+        },
+      })
+      let opened = 0
+      const prompted: string[] = []
+      const app = acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+          agentCapabilities: { loadSession: true },
+        }))
+        .onRequest("session/new", async () => {
+          const sessionId = `new-${++opened}`
+          await hold("session/new")
+          return { sessionId, configOptions: configOptions("high") }
+        })
+        .onRequest("session/load", async ({ params, client }) => {
+          await hold("session/load")
+          await client.notify(
+            "session/update",
+            chunk(params.sessionId, "old reply"),
+          )
+          return { configOptions: configOptions("high") }
+        })
+        .onRequest("session/set_config_option", async ({ params }) => {
+          await hold("session/set_config_option")
+          return { configOptions: configOptions(String(params.value)) }
+        })
+        .onRequest("session/prompt", async ({ params, client }) => {
+          // The late answer arrives while the next message is answered
+          release()
+          await new Promise((resolve) => setTimeout(resolve, 50))
+          prompted.push(params.sessionId)
+          await client.notify(
+            "session/update",
+            chunk(params.sessionId, "answer."),
+          )
+          return { stopReason: "end_turn" as const }
+        })
+      const connect = vi
+        .spyOn(acp.ClientApp.prototype, "connect")
+        .mockImplementation(function (this: acp.ClientApp) {
+          connect.mockRestore()
+          return this.connect(app)
+        })
+      onTestFinished(() => connect.mockRestore())
+      const { chat, outbox, store } = await startChat()
+      if (heldMethod === "session/load")
+        await store.compareAndSet("c1", undefined, {
+          sessionId: "saved-1",
+          instructionsPending: false,
+        })
+      setEffort(chat, "low")
+
+      // When a message is stopped while the agent holds it, and more are sent
+      prompt(chat, "c1", "first")
+      await holding
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_cancel",
+        conversationId: "c1",
+      })
+      for (const text of ["second", "third"]) {
+        prompt(chat, "c1", text)
+        const end = await waitFor(
+          outbox,
+          (msg): msg is AgentTurnEndMessage =>
+            msg.type === "agent_turn_end" && msg.turnId === `c1-${text}`,
+        )
+        expect(end.result.outcome).toBe("completed")
+      }
+
+      // Then both are answered in the session that is saved, and nothing of
+      // the late answer shows
+      expect(replyText(outbox, "c1")).toBe("answer.answer.")
+      expect(new Set(prompted)).toEqual(
+        new Set([(await store.get("c1"))?.sessionId]),
+      )
+    },
+  )
+
   it("fails the turn of a message the bridge rejected", async () => {
     // Given
     const { chat, outbox } = await startChat()

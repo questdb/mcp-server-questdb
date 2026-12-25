@@ -19,6 +19,7 @@ import { questionAnswerError } from "../agentProtocol.js"
 import type { Log } from "../types.js"
 import {
   agentStopped,
+  withTimeout,
   type AcpAgentConnection,
   type AcpAgentProcess,
 } from "./acpAgentProcess.js"
@@ -60,6 +61,10 @@ import { toAgentUpdate, toTokenUsage } from "./agentUpdates.js"
 // How long a running turn survives a browser disconnect (sleep, reload). Its
 // updates are buffered and delivered when the console reconnects.
 export const DETACHED_GRACE_MS = 30_000
+// Agents hold a session request while their own MCP servers and startup hooks
+// start. Gemini CLI gives a server 10 minutes and Claude Code a hook as long,
+// so this only ends a request that would never be answered.
+const SESSION_REQUEST_MINUTES = 11
 const MAX_BUFFERED_MESSAGES = 5_000
 const MAX_BUFFERED_BYTES = 32 * 1024 * 1024
 const EXPIRED_REPLY =
@@ -162,8 +167,8 @@ type ActiveTurn = {
   sessionId: string | null
   prompting?: boolean
   cancellation: AbortController
-  // Settles when runTurn returns. Stop ends a turn still in setup at once;
-  // the conversation's next turn waits for the setup step in progress.
+  // Settles when runTurn returns. The conversation's next turn waits for it,
+  // so only one of them sets up at a time.
   settled: Promise<void>
   // Gemini starts a new message when it retries an interrupted stream.
   geminiAttempt?: number
@@ -213,6 +218,25 @@ type PendingQuestion = {
 
 const CANCELLED_ELICITATION: acp.CreateElicitationResponse = {
   action: "cancel",
+}
+
+// A setup step a turn waits for, or null once the turn is stopped. Every step
+// the agent can hold up goes through here, so Stop never waits for the agent.
+const unlessStopped = async <T>(
+  step: Promise<T>,
+  signal: AbortSignal,
+): Promise<T | null> => {
+  let onStop = () => {}
+  const stopped = new Promise<null>((resolve) => {
+    onStop = () => resolve(null)
+    if (signal.aborted) onStop()
+    signal.addEventListener("abort", onStop, { once: true })
+  })
+  try {
+    return await Promise.race([step, stopped])
+  } finally {
+    signal.removeEventListener("abort", onStop)
+  }
 }
 
 type AgentStatus = {
@@ -273,8 +297,8 @@ export class AgentChat implements AgentChannel {
   private sessions = new Map<string, LiveSession>()
   // Keyed by sessionKey(): session ids are only unique within one process.
   private conversationBySession = new Map<string, string>()
-  // Sessions being reopened with session/load, whose history replay must not
-  // reach the console as a live reply.
+  // Sessions the agent has not finished reopening, also after Stop. The history
+  // session/load replays must not reach the console as a live reply.
   private reopening = new Set<string>()
   // Config option updates emitted while reopening a session, merged once
   // session/resume or session/load resolves.
@@ -289,7 +313,7 @@ export class AgentChat implements AgentChannel {
   // new URL for a session it still has open, as Codex does.
   private routeByConversation = new Map<string, string>()
   private activeTurns = new Map<string, ActiveTurn>()
-  // Setup steps still running for turns that Stop already ended.
+  // Turns that Stop ended during setup, until runTurn returns.
   private stoppedSetups = new Map<string, Promise<void>>()
   // An agent CLI often reads its credentials once, when it starts. After a
   // sign-in error the next message starts a fresh process, so a sign-in the
@@ -475,9 +499,7 @@ export class AgentChat implements AgentChannel {
     if (!warm) return
     if (this.warm === warm) this.warm = null
     if (this.warmAttempt === warm.attempt) this.warmAttempt++
-    if (this.routes.get(warm.route)?.conversationId === null) {
-      this.routes.delete(warm.route)
-    }
+    this.dropUnclaimedRoute(warm.route)
   }
 
   private openWarmSession(): void {
@@ -490,12 +512,12 @@ export class AgentChat implements AgentChannel {
       try {
         const connection = await agentProcess.connection()
         if (this.stopped || attempt !== this.warmAttempt) {
-          this.routes.delete(route)
+          this.dropUnclaimedRoute(route)
           return null
         }
         const created = await this.newSession(connection, route)
         if (this.stopped || attempt !== this.warmAttempt) {
-          this.routes.delete(route)
+          this.dropUnclaimedRoute(route)
           return null
         }
         const opened = (warm.opened = { ...created, route })
@@ -518,13 +540,16 @@ export class AgentChat implements AgentChannel {
         }
         return opened
       } catch (err) {
-        this.routes.delete(route)
+        this.dropUnclaimedRoute(route)
         if (this.stopped || attempt !== this.warmAttempt) return null
         if (needsFreshProcess(err)) this.freshProcessNeeded = true
         const error = describeAgentError(err, this.config.launch)
         this.config.log("WARN", `agent unavailable: ${error}`)
         this.setStatus({ state: "error", error })
-        return null
+        // A message that already waits for this session fails with its error;
+        // the next one opens its own.
+        if (this.warm === warm) this.warm = null
+        throw err
       }
     }
     const warm: PendingWarmSession = {
@@ -535,6 +560,7 @@ export class AgentChat implements AgentChannel {
       opened: null,
     }
     this.warm = warm
+    warm.session.catch(() => undefined)
   }
 
   private async restart(): Promise<void> {
@@ -599,6 +625,12 @@ export class AgentChat implements AgentChannel {
     return route
   }
 
+  // A claimed route stays: the agent process can hold it.
+  private dropUnclaimedRoute(route: string): void {
+    if (this.routes.get(route)?.conversationId === null)
+      this.routes.delete(route)
+  }
+
   private bindRoute(route: string, conversationId: string): void {
     const previous = this.routeByConversation.get(conversationId)
     if (previous && previous !== route) this.routes.delete(previous)
@@ -622,11 +654,13 @@ export class AgentChat implements AgentChannel {
   ): Promise<LiveSession> {
     const entry = this.routes.get(route)
     if (entry) entry.toolsListed = false
-    const response = await connection.agent.request("session/new", {
-      cwd: this.info.cwd,
-      mcpServers: [this.config.questdbMcpServerFor(route)],
-      _meta: CLAUDE_SESSION_META,
-    })
+    const response = await this.answered(
+      connection.agent.request("session/new", {
+        cwd: this.info.cwd,
+        mcpServers: [this.config.questdbMcpServerFor(route)],
+        _meta: CLAUDE_SESSION_META,
+      }),
+    )
     return {
       generation: connection.generation,
       agent: connection.agent,
@@ -634,6 +668,18 @@ export class AgentChat implements AgentChannel {
       config: toAgentConfig(response),
       instructionsPending: true,
     }
+  }
+
+  // Every request that opens a session or changes its settings has this limit.
+  private answered<T>(request: Promise<T>): Promise<T> {
+    return withTimeout(
+      request,
+      SESSION_REQUEST_MINUTES * 60_000,
+      () =>
+        new AgentUnusable(
+          `${this.config.launch.label} did not answer for ${SESSION_REQUEST_MINUTES} minutes. One of its own MCP servers or hooks may be stuck. Check them, then try again.`,
+        ),
+    )
   }
 
   // Runs before the agent is reported ready with this session. Codex reports
@@ -684,14 +730,21 @@ export class AgentChat implements AgentChannel {
       generation: connection.generation,
       sessionId,
     })
+    // Stop gave up reopening it, and the agent still works on that. A second
+    // request could mix the two, so the conversation gets a new session.
+    if (this.reopening.has(reopeningKey)) return null
     this.routes.get(route)!.toolsListed = false
     this.reopening.add(reopeningKey)
     this.reopeningConfig.delete(reopeningKey)
     try {
       const response = connection.capabilities.sessionCapabilities?.resume
-        ? await connection.agent.request("session/resume", params)
+        ? await this.answered(
+            connection.agent.request("session/resume", params),
+          )
         : connection.capabilities.loadSession
-          ? await connection.agent.request("session/load", params)
+          ? await this.answered(
+              connection.agent.request("session/load", params),
+            )
           : null
       if (!response) return null
       const { config, unconfirmed } = resolveReopenedConfig(
@@ -711,6 +764,7 @@ export class AgentChat implements AgentChannel {
         reopened: true,
       }
     } catch (err) {
+      if (err instanceof AgentUnusable) throw err
       this.config.log(
         "WARN",
         `could not reopen agent session ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
@@ -729,19 +783,14 @@ export class AgentChat implements AgentChannel {
   ): Promise<LiveSession | null> {
     if (!pending) return null
     if (this.warm === pending) this.warm = null
+    // Bound before the session opens: the agent holds the route from then on,
+    // whether or not this turn is stopped first.
+    this.bindRoute(pending.route, conversationId)
     const warm = await pending.session
-    if (!warm) return null
-    if (
-      warm.generation !== connection.generation ||
-      !this.routes.has(warm.route)
-    ) {
-      if (this.routes.get(warm.route)?.conversationId === null) {
-        this.routes.delete(warm.route)
-      }
-      return null
-    }
-    this.bindRoute(warm.route, conversationId)
-    return warm
+    return warm?.generation === connection.generation &&
+      this.routes.has(pending.route)
+      ? warm
+      : null
   }
 
   private async sessionFor(
@@ -751,6 +800,8 @@ export class AgentChat implements AgentChannel {
     pendingWarm: PendingWarmSession | null = null,
   ): Promise<LiveSession | null> {
     const { store } = this.config
+    // The conversation's process already holds this route, also after Stop.
+    if (pendingWarm) this.bindRoute(pendingWarm.route, conversationId)
     const saved = await store.get(conversationId)
     if (this.stopped) throw agentStopped()
     if (signal.aborted) {
@@ -769,18 +820,24 @@ export class AgentChat implements AgentChannel {
     if (live) this.forgetSessionOf(conversationId)
 
     if (saved && pendingWarm) this.discardWarm(pendingWarm)
-    let session = saved
-      ? await this.reopenSession(connection, conversationId, saved)
-      : await this.claimWarmSession(
-          connection,
-          conversationId,
-          this.processes.perConversation ? pendingWarm : this.warm,
-        )
+    const warm = this.processes.perConversation ? pendingWarm : this.warm
+    let session = await unlessStopped(
+      saved
+        ? this.reopenSession(connection, conversationId, saved)
+        : this.claimWarmSession(connection, conversationId, warm),
+      signal,
+    )
     if (this.stopped) throw agentStopped()
-    if (signal.aborted) return null
-    session ??= await this.newSession(connection, this.routeFor(conversationId))
+    if (signal.aborted) {
+      if (!saved) this.discardWarm(warm)
+      return null
+    }
+    session ??= await unlessStopped(
+      this.newSession(connection, this.routeFor(conversationId)),
+      signal,
+    )
     if (this.stopped) throw agentStopped()
-    if (signal.aborted) return null
+    if (signal.aborted || !session) return null
 
     const conflict = await store.compareAndSet(conversationId, saved, session)
     if (this.stopped) throw agentStopped()
@@ -794,7 +851,10 @@ export class AgentChat implements AgentChannel {
         // or replace the winner if it can't be reopened here.
         const winner =
           current &&
-          (await this.reopenSession(connection, conversationId, current))
+          (await unlessStopped(
+            this.reopenSession(connection, conversationId, current),
+            signal,
+          ))
         if (this.stopped) throw agentStopped()
         if (signal.aborted) return null
         if (!winner)
@@ -886,10 +946,12 @@ export class AgentChat implements AgentChannel {
     change: { configId: string; value: string },
   ): Promise<AgentConfig> {
     if (change.configId === SESSION_MODEL_ID) {
-      await session.agent.request("session/set_model", {
-        sessionId: session.sessionId,
-        modelId: change.value,
-      })
+      await this.answered(
+        session.agent.request("session/set_model", {
+          sessionId: session.sessionId,
+          modelId: change.value,
+        }),
+      )
       if (session.unconfirmedConfig) session.unconfirmedConfig.model = false
       const model = session.config.model
       return {
@@ -897,11 +959,13 @@ export class AgentChat implements AgentChannel {
         model: model && { ...model, current: change.value },
       }
     }
-    const response = await session.agent.request("session/set_config_option", {
-      sessionId: session.sessionId,
-      configId: change.configId,
-      value: change.value,
-    })
+    const response = await this.answered(
+      session.agent.request("session/set_config_option", {
+        sessionId: session.sessionId,
+        configId: change.configId,
+        value: change.value,
+      }),
+    )
     const next = toAgentConfig({ configOptions: response.configOptions })
     if (session.unconfirmedConfig) {
       if (next.model) {
@@ -946,8 +1010,9 @@ export class AgentChat implements AgentChannel {
         settle = resolve
       }),
     }
-    // Stop during setup ends the turn at once (see cancelTurn). The setup
-    // returns after the step in progress, which this turn's setup waits for.
+    const { signal } = turn.cancellation
+    // Stop during setup ends the turn at once (see cancelTurn), and its setup
+    // gives up the step in progress (see unlessStopped).
     const ended = () =>
       this.stopped || this.activeTurns.get(conversationId) !== turn
     const stoppedSetup = this.stoppedSetups.get(conversationId)
@@ -995,8 +1060,8 @@ export class AgentChat implements AgentChannel {
           if (ended()) return
         }
       }
-      turn.connection = await agentProcess.connection()
-      if (ended()) {
+      turn.connection = await unlessStopped(agentProcess.connection(), signal)
+      if (ended() || !turn.connection) {
         if (warmToClaim) {
           this.discardWarm(warmToClaim)
           warmToClaim = null
@@ -1009,12 +1074,17 @@ export class AgentChat implements AgentChannel {
       const session = await this.sessionFor(
         turn.connection,
         conversationId,
-        turn.cancellation.signal,
+        signal,
         pendingWarm,
       )
       if (ended() || !session) return
-      await this.applySettings(session, desired)
-      if (this.stopped) return
+      await unlessStopped(this.applySettings(session, desired), signal)
+      if (ended()) {
+        // The next message reopens the session instead of queueing behind a
+        // setting the agent may never answer.
+        this.forgetSessionOf(conversationId)
+        return
+      }
       this.checkTools(session, this.routeByConversation.get(conversationId))
       const readsImages =
         turn.connection.capabilities.promptCapabilities?.image === true
@@ -1034,7 +1104,6 @@ export class AgentChat implements AgentChannel {
           acceptsImages: readsImages,
         })
       }
-      if (ended()) return
       // A new session has not received its first ordinary prompt. If the
       // console skipped previously delivered history, request it before
       // running anything. A resumed session keeps its delivery state.
@@ -1164,8 +1233,7 @@ export class AgentChat implements AgentChannel {
       return
     }
     // The message has not reached the agent, and starting it or opening its
-    // session can take long. The turn ends now, so the conversation takes
-    // the next message, which waits for the setup step in progress.
+    // session can take long. The turn ends now, and its setup gives up.
     this.stoppedSetups.set(conversationId, turn.settled)
     this.endTurn(conversationId, {
       outcome: "completed",
