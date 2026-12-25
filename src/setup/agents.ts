@@ -20,6 +20,8 @@ export type BridgeEnv = {
 export type AgentConfig = {
   id: AgentId
   displayName: string
+  // The first release whose `setup` and `upgrade` know this agent.
+  setupSince: string
   // "json": we edit the config file directly (comment-preserving).
   // "codex-cli": the agent's own CLI owns its config; we shell out to it.
   format: "json" | "codex-cli"
@@ -79,6 +81,7 @@ export const buildAgents = (
     claude: {
       id: "claude",
       displayName: "Claude Code",
+      setupSince: "0.2.0",
       format: "json",
       configPaths: [claudeGlobalConfigPath()],
       configKey: "mcpServers",
@@ -89,6 +92,7 @@ export const buildAgents = (
     codex: {
       id: "codex",
       displayName: "Codex",
+      setupSince: "0.2.0",
       // config.toml is written by `codex mcp add`, never by us; configPaths is
       // only the display path in reports. Honors CODEX_HOME like codex does.
       format: "codex-cli",
@@ -101,6 +105,7 @@ export const buildAgents = (
     cursor: {
       id: "cursor",
       displayName: "Cursor",
+      setupSince: "0.2.0",
       format: "json",
       configPaths: [join(homedir(), ".cursor", "mcp.json")],
       configKey: "mcpServers",
@@ -111,6 +116,7 @@ export const buildAgents = (
     antigravity: {
       id: "antigravity",
       displayName: "Antigravity",
+      setupSince: "0.7.0",
       format: "json",
       configPaths: [agyConfig],
       configKey: "mcpServers",
@@ -121,6 +127,7 @@ export const buildAgents = (
     opencode: {
       id: "opencode",
       displayName: "OpenCode",
+      setupSince: "0.2.0",
       format: "json",
       // OpenCode accepts several config filenames; write to whichever exists.
       configPaths: [
@@ -142,6 +149,7 @@ export const buildAgents = (
     pi: {
       id: "pi",
       displayName: "Pi",
+      setupSince: "0.7.0",
       format: "json",
       configPaths: [join(piAgentDir(), "mcp.json")],
       configKey: "mcpServers",
@@ -152,6 +160,7 @@ export const buildAgents = (
     copilot: {
       id: "copilot",
       displayName: "GitHub Copilot",
+      setupSince: "0.7.0",
       format: "json",
       configPaths: [join(copilotHome, "mcp-config.json")],
       configKey: "mcpServers",
@@ -165,6 +174,7 @@ export const buildAgents = (
     gemini: {
       id: "gemini",
       displayName: "Gemini CLI",
+      setupSince: "0.2.0",
       format: "json",
       configPaths: [join(homedir(), ".gemini", "settings.json")],
       configKey: "mcpServers",

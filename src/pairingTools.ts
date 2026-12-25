@@ -9,6 +9,7 @@ import {
   type DistributionChannel,
 } from "./distribution.js"
 import { requireBridgeVersion } from "./protocolVersion.js"
+import { buildAgents, SERVER_NAME } from "./setup/agents.js"
 import type {
   MCPPermissions,
   ToolResultPayload,
@@ -202,6 +203,9 @@ const buildUpgradeCommand = (
   }
 }
 
+const isOlderVersion = (version: string, than: string): boolean =>
+  version.localeCompare(than, "en", { numeric: true }) < 0
+
 // The exact version-switch instruction for a target version, rendered per
 // distribution channel. The target bundle is saved beside the current durable
 // install.
@@ -210,11 +214,20 @@ const upgradeInstruction = (
   channel: DistributionChannel = DISTRIBUTION_CHANNEL,
 ): string => {
   const upgrade = buildUpgradeCommand(version, channel)
-  if (channel !== "standalone") return `run \`${upgrade.rendered}\``
-  return (
-    `download ${upgrade.downloadUrl} to ${upgrade.installPath} and in ` +
-    `${commandShellLabel(upgrade.shell)} run \`${upgrade.rendered}\``
-  )
+  const run =
+    channel === "standalone"
+      ? `download ${upgrade.downloadUrl} to ${upgrade.installPath} and in ` +
+        `${commandShellLabel(upgrade.shell)} run \`${upgrade.rendered}\``
+      : `run \`${upgrade.rendered}\``
+  // The command runs the target version, which skips agents added after it.
+  const unknown = Object.values(buildAgents())
+    .filter((agent) => isOlderVersion(version, agent.setupSince))
+    .map((agent) => `${agent.displayName} (${agent.configPaths[0]})`)
+  return unknown.length === 0
+    ? run
+    : `${run}. That command does not update ${unknown.join(", ")}. If this ` +
+        `coding agent is one of them, instead edit the \`${SERVER_NAME}\` ` +
+        `entry to launch \`${upgrade.args[0]}\``
 }
 
 // Pre-rendered text the assistant SHOULD show the user verbatim — same forcing
