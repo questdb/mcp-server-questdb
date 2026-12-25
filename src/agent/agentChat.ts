@@ -99,17 +99,9 @@ type BufferedMessage = {
 const messageBytes = (msg: AgentOutboundMessage): number =>
   Buffer.byteLength(JSON.stringify(msg))
 
-// A part of a turn's reply. That the agent has the message is not one: it
-// stays true when the reply is lost.
-const isReplyPart = (
-  msg: AgentOutboundMessage,
-): msg is Extract<AgentOutboundMessage, { type: "agent_update" }> =>
-  msg.type === "agent_update" && msg.update.kind !== "dispatched"
-
-// Only control frames survive detached grace expiry: question closures dismiss
-// cards that closed offline, a dispatch says that the agent has the message,
-// and turn ends settle completed turns (rewritten to expired unless already
-// failed or cancelled).
+// Only terminal control frames survive detached grace expiry: question
+// closures dismiss cards that closed offline, and turn ends settle completed
+// turns (rewritten to expired unless already failed or cancelled).
 const expireBufferedMessage = (entry: BufferedMessage): BufferedMessage[] => {
   const { msg } = entry
   switch (msg.type) {
@@ -132,7 +124,6 @@ const expireBufferedMessage = (entry: BufferedMessage): BufferedMessage[] => {
       return [{ msg: next, bytes: messageBytes(next) }]
     }
     case "agent_update":
-      return isReplyPart(msg) ? [] : [entry]
     case "agent_status":
     case "agent_question":
       return []
@@ -429,6 +420,8 @@ export class AgentChat implements AgentChannel {
   private freshProcessNeeded = false
   private pendingQuestions = new Map<string, PendingQuestion>()
   private browserAttached = false
+  // Wakes the messages that wait for a console page.
+  private waitingForPage: (() => void)[] = []
   private outbox: BufferedMessage[] = []
   private outboxBytes = 0
   private readonly maxBufferedBytes: number
@@ -540,6 +533,7 @@ export class AgentChat implements AgentChannel {
     for (const pending of this.pendingQuestions.values()) {
       this.config.send(pending.message)
     }
+    this.wakeWaitingForPage()
   }
 
   // A console frame that failed validation still gets an answer, so the
@@ -735,6 +729,7 @@ export class AgentChat implements AgentChannel {
     this.routes.clear()
     this.routeByConversation.clear()
     this.sendStatus()
+    this.wakeWaitingForPage()
   }
 
   private openSessions(): LiveSession[] {
@@ -757,6 +752,7 @@ export class AgentChat implements AgentChannel {
     this.sessions.delete(conversationId)
     this.conversationBySession.delete(sessionKey(session))
     this.sendStatus()
+    this.wakeWaitingForPage()
   }
 
   private handleAgentExit(): void {
@@ -1403,16 +1399,18 @@ export class AgentChat implements AgentChannel {
           text: `<questdb_console_instructions>\n${AGENT_MODE_INSTRUCTIONS}\n</questdb_console_instructions>`,
         })
       }
+      // The console takes a message as not received until it is told, and a new
+      // page is told nothing about earlier turns. So the agent gets the message
+      // only once a page was told.
+      while (!this.sendDispatched(conversationId, turnId)) {
+        await new Promise<void>((resolve) => this.waitingForPage.push(resolve))
+        if (ended()) return
+        if (this.sessions.get(conversationId) !== session) throw agentStopped()
+        this.checkTools(session, this.routeByConversation.get(conversationId))
+      }
       this.config.log("INFO", "sending prompt to agent")
       turn.session = session
       turn.prompting = true
-      this.deliver({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_update",
-        conversationId,
-        turnId,
-        update: { kind: "dispatched" },
-      })
       let response: acp.PromptResponse
       try {
         response = await session.agent.request("session/prompt", {
@@ -1460,6 +1458,23 @@ export class AgentChat implements AgentChannel {
     } finally {
       this.replaceWarmSession()
     }
+  }
+
+  private sendDispatched(conversationId: string, turnId: string): boolean {
+    return (
+      this.browserAttached &&
+      this.config.send({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_update",
+        conversationId,
+        turnId,
+        update: { kind: "dispatched" },
+      })
+    )
+  }
+
+  private wakeWaitingForPage(): void {
+    for (const wake of this.waitingForPage.splice(0)) wake()
   }
 
   // An expired turn is stopped by the bridge, not the user: it ends as
@@ -1526,6 +1541,7 @@ export class AgentChat implements AgentChannel {
       }
     }
     this.sendTurnEnd(conversationId, turn.turnId, result)
+    this.wakeWaitingForPage()
     const session = this.sessions.get(conversationId)
     if (!this.stopped && session) this.updateSettingsOf(session)
   }
@@ -1968,11 +1984,10 @@ export class AgentChat implements AgentChannel {
     if (this.stopped) return
     if (msg.type === "agent_status" || msg.type === "agent_question") return
     const bytes = messageBytes(msg)
-    // Never let a full buffer swallow a turn end, a question closure or that
-    // the agent has the message. If text was lost, discard just that turn's
-    // replay, including its tail.
+    // Never let a full update buffer swallow a turn end or a question closure.
+    // If text was lost, discard just that turn's replay, including its tail.
     if (
-      isReplyPart(msg) &&
+      msg.type === "agent_update" &&
       (this.outbox.length >= MAX_BUFFERED_MESSAGES ||
         this.outboxBytes + bytes > this.maxBufferedBytes)
     ) {
@@ -1981,7 +1996,7 @@ export class AgentChat implements AgentChannel {
         this.replaceOutbox(
           this.outbox.filter(
             ({ msg: entry }) =>
-              !isReplyPart(entry) ||
+              entry.type !== "agent_update" ||
               entry.conversationId !== msg.conversationId ||
               entry.turnId !== msg.turnId,
           ),

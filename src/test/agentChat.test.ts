@@ -69,6 +69,8 @@ type ChatOptions = {
   loadsTools?: boolean
   // Whether the console's socket takes a frame right now.
   writable?: (msg: AgentOutboundMessage) => boolean
+  // Runs as the console learns that the agent has a message.
+  onDispatched?: (chat: AgentChat, turnId: string) => void
   maxBufferedBytes?: number
 }
 
@@ -80,6 +82,7 @@ const startChat = async ({
   onMcpServerOffered,
   loadsTools = true,
   writable = () => true,
+  onDispatched,
   maxBufferedBytes,
 }: ChatOptions = {}): Promise<Harness> => {
   const folder = await mkdtemp(join(tmpdir(), "agent-chat-test-"))
@@ -116,6 +119,7 @@ const startChat = async ({
         return false
       }
       outbox.push(msg)
+      for (const turnId of dispatchedTurns([msg])) onDispatched?.(chat, turnId)
       return true
     },
     log,
@@ -1231,6 +1235,129 @@ describe("AgentChat", () => {
     expect(configOf(outbox.slice(0, dispatched), "c1")).toBeDefined()
   })
 
+  const cancelledUnsent = {
+    outcome: "completed",
+    stopReason: "cancelled",
+    dispatched: false,
+  }
+  const agentStopped = {
+    outcome: "failed",
+    error: "The coding agent stopped.",
+  }
+
+  it.each(
+    [
+      {
+        until: "the same page is back",
+        happens: () => undefined,
+        result: { outcome: "completed", stopReason: "end_turn" },
+        dispatched: ["c1-hello"],
+      },
+      {
+        until: "a new page opens",
+        happens: ({ chat }: Harness) => chat.onBrowserAttached(false),
+        result: cancelledUnsent,
+        dispatched: [],
+      },
+      {
+        until: "the grace period is over",
+        happens: () => vi.advanceTimersByTime(DETACHED_GRACE_MS),
+        result: {
+          outcome: "failed",
+          error: expect.stringMatching(/expired/) as unknown,
+        },
+        dispatched: [],
+      },
+      {
+        until: "it is stopped",
+        happens: ({ chat }: Harness) =>
+          chat.handleBrowserMessage({
+            v: MCP_BRIDGE_VERSION,
+            type: "agent_cancel",
+            conversationId: "c1",
+          }),
+        result: cancelledUnsent,
+        dispatched: [],
+      },
+      {
+        until: "the agent is started again",
+        happens: ({ chat }: Harness) =>
+          chat.handleBrowserMessage({
+            v: MCP_BRIDGE_VERSION,
+            type: "agent_restart",
+          }),
+        result: agentStopped,
+        dispatched: [],
+      },
+      {
+        until: "the agent exits",
+        happens: ({ chat }: Harness) =>
+          pidsIn(join(chat.info.cwd, "pids")).forEach((pid) =>
+            process.kill(pid),
+          ),
+        result: agentStopped,
+        dispatched: [],
+      },
+    ].flatMap((row) => [
+      { ...row, processPerConversation: false },
+      { ...row, processPerConversation: true },
+    ]),
+  )(
+    "keeps a message from the agent while no page is there until $until (process per conversation: $processPerConversation)",
+    async ({ happens, result, dispatched, processPerConversation }) => {
+      // Given a page that leaves before the session for its message is open
+      const log = vi.fn<Log>()
+      const harness = await startChat({
+        log,
+        launch: {
+          processPerConversation,
+          env: { FAKE_AGENT_PID_FILE: "pids" },
+        },
+      })
+      const { chat, outbox, store } = harness
+      const realSetTimeout = setTimeout
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+      onTestFinished(() => void vi.useRealTimers())
+      prompt(chat, "c1", "hello")
+      chat.onBrowserDetached()
+      const saved = await vi.waitFor(async () => {
+        const mapping = await store.get("c1")
+        if (!mapping) throw new Error("no session yet")
+        return mapping
+      })
+      await new Promise((resolve) => realSetTimeout(resolve, 60))
+      const sent = () =>
+        log.mock.calls.filter(([, text]) => text === "sending prompt to agent")
+      expect(sent()).toEqual([])
+
+      // When
+      happens(harness)
+      vi.useRealTimers()
+      if (result === agentStopped)
+        await vi.waitFor(() =>
+          expect(log).toHaveBeenCalledWith(
+            "ERROR",
+            "agent turn failed: The coding agent stopped.",
+          ),
+        )
+      chat.onBrowserAttached(true)
+
+      // Then the console learns whether the agent has it
+      expect((await waitFor(outbox, turnEnd("c1"))).result).toMatchObject(
+        result,
+      )
+      expect(dispatchedTurns(outbox)).toEqual(dispatched)
+      expect(sent()).toHaveLength(dispatched.length)
+
+      // And the next message is answered in the session that was opened
+      outbox.length = 0
+      prompt(chat, "c1", "next")
+      await waitFor(outbox, turnEnd("c1"))
+      expect(replyText(outbox, "c1")).toBe("echo:next")
+      expect((await store.get("c1"))?.sessionId).toBe(saved.sessionId)
+    },
+  )
+
   it("cancels a running turn on request", async () => {
     // Given
     const { chat, outbox } = await startChat()
@@ -1363,12 +1490,14 @@ describe("AgentChat", () => {
   })
 
   it("holds turn updates while the console is away and delivers them on reconnect", async () => {
-    // Given
+    // Given a console that leaves once the agent has the message
     const log = vi.fn<Log>()
-    const { chat, outbox } = await startChat({ log })
+    const { chat, outbox } = await startChat({
+      log,
+      onDispatched: (chat) => chat.onBrowserDetached(),
+    })
     setEffort(chat)
     await waitFor(outbox, isReady)
-    chat.onBrowserDetached()
 
     // When
     prompt(chat, "c1", "hello")
@@ -1948,7 +2077,12 @@ describe("AgentChat", () => {
   it("says once that an agent answered without asking for the QuestDB tools", async () => {
     // Given an agent that does not load them, and a command, which can run
     // without them
-    const { chat, outbox } = await startChat({ loadsTools: false })
+    const { chat, outbox } = await startChat({
+      loadsTools: false,
+      onDispatched: (chat, turnId) => {
+        if (turnId === "away-hello") chat.onBrowserDetached()
+      },
+    })
     prompt(chat, "c1", "/compact")
     await waitFor(outbox, turnEnd("c1"))
     expect(noticesOf(outbox, "c1")).toEqual([])
@@ -1956,7 +2090,6 @@ describe("AgentChat", () => {
 
     // When its first answer ends while the console is away, and it answers
     // more messages for a new page, also after it was started again
-    chat.onBrowserDetached()
     prompt(chat, "away", "hello")
     await vi.waitFor(() => expect(chat.toolsState).toBe("missing"))
     chat.onBrowserAttached(false)
@@ -3881,14 +4014,16 @@ describe("AgentChat while the console is away", () => {
   it("replays an offline reply exactly once after a reconnect closes before hello", async () => {
     // Given a reply that finishes after the paired socket closes
     const log = vi.fn()
-    const { chat, outbox } = await startChat({ log })
+    const { chat, outbox } = await startChat({
+      log,
+      onDispatched: () => disconnect(),
+    })
     const { session, attach, hello } = createBridge()
     session.attachAgentChannel(chat)
     const disconnect = attach()
     const issued = hello()
     await waitFor(outbox, isReady)
     prompt(chat, "c1", "hello")
-    disconnect()
     await vi.waitFor(() =>
       expect(log).toHaveBeenCalledWith("INFO", "agent turn finished: end_turn"),
     )
@@ -3918,7 +4053,9 @@ describe("AgentChat while the console is away", () => {
 
   it("keeps expiry authoritative while saving the finished session", async () => {
     // Given an offline reply whose final mapping write crosses the deadline
-    const { chat, outbox, store } = await startChat()
+    const { chat, outbox, store } = await startChat({
+      onDispatched: (chat) => chat.onBrowserDetached(),
+    })
     await waitFor(outbox, isReady)
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
     const save = store.compareAndSet.bind(store)
@@ -3933,7 +4070,6 @@ describe("AgentChat while the console is away", () => {
 
     // When the console returns before that write finishes
     prompt(chat, "c1", "hello")
-    chat.onBrowserDetached()
     const end = await waitFor(outbox, turnEnd("c1"))
 
     // Then a discarded reply is not reported as complete
@@ -3943,16 +4079,17 @@ describe("AgentChat while the console is away", () => {
       expect(end.result.error).toMatch(/expired/i)
   })
 
-  it.each([4999, 5000])(
+  it.each([5000, 5001])(
     "settles a reply of %i buffered pieces exactly once",
     async (count) => {
-      // Given one full replay buffer, which starts with the dispatch of the
-      // message, with or without a lost piece
+      // Given one full replay buffer, with or without a lost piece
       const log = vi.fn()
-      const { chat, outbox } = await startChat({ log })
+      const { chat, outbox } = await startChat({
+        log,
+        onDispatched: (chat) => chat.onBrowserDetached(),
+      })
       await waitFor(outbox, isReady)
       prompt(chat, "c1", `burst:${count}`)
-      chat.onBrowserDetached()
       await vi.waitFor(
         () =>
           expect(log).toHaveBeenCalledWith(
@@ -3970,26 +4107,35 @@ describe("AgentChat while the console is away", () => {
       // Then it has a complete answer or an explicit failure, never a partial success
       expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
       const { result } = outbox.filter(turnEnd("c1"))[0]
-      expect(result.outcome).toBe(count === 4999 ? "completed" : "failed")
+      expect(result.outcome).toBe(count === 5000 ? "completed" : "failed")
       if (result.outcome === "failed") expect(result.error).toMatch(/retry/i)
       expect(replyText(outbox, "c1")).toBe(
-        count === 4999 ? "x".repeat(count) : "",
+        count === 5000 ? "x".repeat(count) : "",
       )
     },
   )
 
   it("caps detached outbox memory by total bytes and reclaims capacity after overflow", async () => {
-    // Given an agent that emits large chunks and a chat with a tight outbox byte limit
+    // Given an agent that emits large chunks, then a small one for another
+    // conversation, and a chat with a tight outbox byte limit
+    let onLargeSent = () => {}
+    const largeSent = new Promise<void>((resolve) => (onLargeSent = resolve))
+    let onSmallReceived = () => {}
+    const smallReceived = new Promise<void>(
+      (resolve) => (onSmallReceived = resolve),
+    )
+    let opened = 0
     const app = acp
       .agent()
       .onRequest("initialize", () => ({
         protocolVersion: acp.PROTOCOL_VERSION,
       }))
-      .onRequest("session/new", () => ({ sessionId: "s" }))
+      .onRequest("session/new", () => ({ sessionId: `s${++opened}` }))
       .onRequest("session/prompt", async ({ client, params }) => {
         const last = params.prompt.at(-1)
         const text = last?.type === "text" ? last.text : ""
         if (text === "large") {
+          await smallReceived
           for (let i = 0; i < 4; i++) {
             await client.notify("session/update", {
               sessionId: params.sessionId,
@@ -3999,7 +4145,10 @@ describe("AgentChat while the console is away", () => {
               },
             })
           }
+          onLargeSent()
         } else {
+          onSmallReceived()
+          await largeSent
           await client.notify("session/update", {
             sessionId: params.sessionId,
             update: {
@@ -4019,20 +4168,15 @@ describe("AgentChat while the console is away", () => {
     const log = vi.fn<Log>()
     const { chat, outbox } = await startChat({
       log,
-      maxBufferedBytes: 700,
+      maxBufferedBytes: 500,
+      onDispatched: (chat) => {
+        if (dispatchedTurns(outbox).length === 2) chat.onBrowserDetached()
+      },
     })
     await waitFor(outbox, isReady)
 
     // When a large reply overflows the byte budget while detached, followed by a small reply
-    chat.onBrowserDetached()
     prompt(chat, "c1", "large")
-    await vi.waitFor(() =>
-      expect(
-        log.mock.calls.filter(
-          ([, message]) => message === "agent turn finished: end_turn",
-        ),
-      ).toHaveLength(1),
-    )
     prompt(chat, "c2", "small")
     await vi.waitFor(() =>
       expect(
@@ -4044,7 +4188,7 @@ describe("AgentChat while the console is away", () => {
     chat.onBrowserAttached(true)
 
     // Then the overflowing turn fails cleanly without partial text, and reclaimed space fits c2
-    expect(dispatchedTurns(outbox)).toEqual(["c1-large", "c2-small"])
+    expect(dispatchedTurns(outbox).sort()).toEqual(["c1-large", "c2-small"])
     expect(replyText(outbox, "c1")).toBe("")
     const c1Ends = outbox.filter(turnEnd("c1"))
     expect(c1Ends).toHaveLength(1)
@@ -4059,12 +4203,14 @@ describe("AgentChat while the console is away", () => {
   it("reports an expired offline reply to the returning console exactly once", async () => {
     // Given a prompt whose reply finishes while the console is away
     const log = vi.fn()
-    const { chat, outbox } = await startChat({ log })
+    const { chat, outbox } = await startChat({
+      log,
+      onDispatched: (chat) => chat.onBrowserDetached(),
+    })
     setEffort(chat)
     await waitFor(outbox, isReady)
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
     prompt(chat, "c1", "hello")
-    chat.onBrowserDetached()
     await vi.waitFor(() =>
       expect(log).toHaveBeenCalledWith("INFO", "agent turn finished: end_turn"),
     )
@@ -4741,12 +4887,12 @@ describe("AgentChat failures the console waits on", () => {
     let writable = true
     const { chat, outbox, failedSends } = await startChat({
       writable: () => writable,
+      onDispatched: () => (writable = false),
     })
     setEffort(chat)
     await waitFor(outbox, isReady)
 
     // When a turn ends while the socket is closing, then the console is back
-    writable = false
     prompt(chat, "c1", "hello")
     await waitFor(failedSends, turnEnd("c1"))
     const deliveredWhileClosing = outbox.filter(turnEnd("c1")).length
