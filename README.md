@@ -178,8 +178,8 @@ involved), so moving or deleting that exact path will prevent the MCP server
 from starting. To switch versions, put the matching bundle beside the current
 one and run `node /permanent/absolute/path/mcp-server-questdb-<new-version>.mjs upgrade`;
 it re-points your agent configs at the new file while keeping env
-settings. If a configured file was already moved, run `upgrade` from its new
-absolute path. `setup` and `upgrade` always write the install style of the
+settings and the `tools` of GitHub Copilot. If a configured file was already
+moved, run `upgrade` from its new absolute path. `setup` and `upgrade` always write the install style of the
 binary you run: a bundle writes file-path configs; npx writes npx configs.
 
 ### Environment variables

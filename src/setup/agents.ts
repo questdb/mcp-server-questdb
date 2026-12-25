@@ -26,7 +26,11 @@ export type AgentConfig = {
   configPaths: string[]
   configKey: string
   envKey: "env" | "environment"
-  buildEntry: (env: BridgeEnv) => Record<string, unknown>
+  // `existing` is the entry that `upgrade` replaces.
+  buildEntry: (
+    env: BridgeEnv,
+    existing?: Record<string, unknown>,
+  ) => Record<string, unknown>
   detectPaths: string[]
 }
 
@@ -143,9 +147,10 @@ export const buildAgents = (
       configPaths: [join(copilotHome, "mcp-config.json")],
       configKey: "mcpServers",
       envKey: "env",
-      buildEntry: (env) => ({
+      // Users limit `tools` by hand, so an existing value stays.
+      buildEntry: (env, existing) => ({
         type: "local",
-        tools: ["*"],
+        tools: existing?.tools ?? ["*"],
         ...jsonStdioEntry(env),
       }),
       detectPaths: [copilotHome],

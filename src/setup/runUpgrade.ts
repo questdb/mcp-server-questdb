@@ -95,26 +95,6 @@ const bundlePathChange = (
     : {}
 }
 
-type ExistingEntry = { text: string; env?: Record<string, string> }
-
-// The current `questdb` entry of a JSON-format agent, or null when the agent
-// doesn't have one. Throws when the config can't be parsed — a PUT on top of
-// a broken file would emit broken output, so the caller reports a failure
-// instead.
-const readExistingEntry = (
-  raw: string,
-  agent: AgentConfig,
-): ExistingEntry | null => {
-  const entry = getJsonServerEntry(raw, agent.configKey, SERVER_NAME)
-  if (entry === null) return null
-  // Read only the key this agent honors (agents.ts envKey) — a stray inert
-  // `env`/`environment` must not shadow or activate the live one.
-  return {
-    text: JSON.stringify(entry),
-    env: stringEnv(entry[agent.envKey]),
-  }
-}
-
 type AgentOutcome =
   | {
       agent: string
@@ -180,9 +160,9 @@ const upgradeCodexAgent = async (
 // it is replaced with the exact entry setup would write today — pinned to this
 // CLI's version — no matter what launched it before (range pins, corrupted
 // specs, node_modules paths). Only the env block carries over: setup selected
-// it, and users hand-add debug vars there. Everything else in the config file,
-// including bridge references outside the `questdb` entry, is not ours to
-// touch.
+// it, and users hand-add debug vars there. Copilot also keeps its `tools`.
+// Everything else in the config file, including bridge references outside the
+// `questdb` entry, is not ours to touch.
 export const upgradeAgent = async (
   agent: AgentConfig,
   codexExec: ExecFn = execCodex,
@@ -206,9 +186,9 @@ export const upgradeAgent = async (
   }
   if (raw === null) return { agent: agent.displayName, kind: "absent" }
 
-  let existing: ExistingEntry | null
+  let existing: Record<string, unknown> | null
   try {
-    existing = readExistingEntry(raw, agent)
+    existing = getJsonServerEntry(raw, agent.configKey, SERVER_NAME)
   } catch (err) {
     return {
       agent: agent.displayName,
@@ -219,7 +199,10 @@ export const upgradeAgent = async (
   }
   if (existing === null) return { agent: agent.displayName, kind: "absent" }
 
-  const entry = agent.buildEntry(existing.env ?? {})
+  // Read only the key this agent honors (agents.ts envKey) — a stray inert
+  // `env`/`environment` must not shadow or activate the live one.
+  const env = stringEnv(existing[agent.envKey]) ?? {}
+  const entry = agent.buildEntry(env, existing)
   const { content } = upsertJsonServer(raw, agent.configKey, SERVER_NAME, entry)
   if (content === raw)
     return { agent: agent.displayName, kind: "current", path }
@@ -233,12 +216,13 @@ export const upgradeAgent = async (
       error: err instanceof Error ? err.message : String(err),
     }
   }
+  const existingText = JSON.stringify(existing)
   return {
     agent: agent.displayName,
     kind: "updated",
-    from: describeOldPin(existing.text),
+    from: describeOldPin(existingText),
     path,
-    ...bundlePathChange(existing.text, entry),
+    ...bundlePathChange(existingText, entry),
   }
 }
 

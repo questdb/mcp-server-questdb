@@ -141,7 +141,10 @@ describe("upgradeAgent — PUT semantics", () => {
       "config.json",
       JSON.stringify({
         mcpServers: {
-          questdb: { command: "npx", args: ["-y", "@questdb/mcp-bridge@0.0.1"] },
+          questdb: {
+            command: "npx",
+            args: ["-y", "@questdb/mcp-bridge@0.0.1"],
+          },
           other: sibling,
         },
       }),
@@ -204,13 +207,36 @@ describe("upgradeAgent — PUT semantics", () => {
     })
   })
 
+  it("keeps the tools a Copilot user limited the entry to", async () => {
+    const path = tmpPath(
+      "mcp-config.json",
+      JSON.stringify({
+        mcpServers: {
+          questdb: {
+            command: "npx",
+            args: ["-y", "@questdb/mcp-server-questdb@0.5.0"],
+            tools: ["list_notebooks", "run_query"],
+          },
+        },
+      }),
+    )
+    const r = await upgradeAgent(at(agents.copilot, path))
+    expect(r.kind).toBe("updated")
+    const parsed = JSON.parse(readFileSync(path, "utf-8")) as {
+      mcpServers: { questdb: Record<string, unknown> }
+    }
+    expect(parsed.mcpServers.questdb).toEqual({
+      type: "local",
+      tools: ["list_notebooks", "run_query"],
+      command: "npx",
+      args: ["-y", SPEC],
+    })
+  })
+
   // Codex is delegated to its own CLI: `codex mcp get --json` to read,
   // `codex mcp add` to PUT. These tests fake the exec; the real binary is
   // exercised by the integration suite below.
-  const codexGetJson = (
-    args: string[],
-    env?: Record<string, string>,
-  ): string =>
+  const codexGetJson = (args: string[], env?: Record<string, string>): string =>
     JSON.stringify({
       name: "questdb",
       enabled: true,
@@ -502,7 +528,10 @@ describe("upgradeAgent — PUT semantics", () => {
       "config.json",
       JSON.stringify({
         mcpServers: {
-          questdb: { command: "npx", args: ["-y", "@questdb/mcp-bridge@0.0.1"] },
+          questdb: {
+            command: "npx",
+            args: ["-y", "@questdb/mcp-bridge@0.0.1"],
+          },
         },
       }),
     )
