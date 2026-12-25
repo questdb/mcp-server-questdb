@@ -197,7 +197,8 @@ const app = acp
     return {}
   })
   .onRequest("session/new", async ({ params, client }) => {
-    const sessionId = `fake-${++sessionCount}`
+    // Never the id of a session from an earlier process, which can be reopened.
+    const sessionId = `fake-${process.pid}-${++sessionCount}`
     registerMcpServers(sessionId, params.mcpServers)
     if (TOOLS_FAIL === "before") await reportToolsFailure(client, sessionId)
     if (TOOLS_FAIL === "after")

@@ -3078,8 +3078,8 @@ describe("AgentChat restart", () => {
     },
   )
 
-  it("does not spawn a new process when chat.stop() interrupts a turn waiting on stoppedSetup or receives post-stop prompts", async () => {
-    // Given a slow-starting agent with Turn 1 cancelled during setup and Turn 2 parked on stoppedSetup
+  it("does not spawn a new process when chat.stop() interrupts a turn waiting for the agent a stopped one started, or receives post-stop prompts", async () => {
+    // Given a slow-starting agent with Turn 1 cancelled during setup and Turn 2 waiting for the same start
     const folder = mkdtempSync(join(tmpdir(), "agent-chat-stop-fence-"))
     folders.push(folder)
     const pidFile = join(folder, "pids")
@@ -3985,12 +3985,15 @@ describe("AgentChat failures the console waits on", () => {
   })
 
   it.each([
-    "session/new",
-    "session/load",
-    "session/set_config_option",
+    ["session/new", "answers in time", "new-1"],
+    ["session/load", "answers in time", "saved-1"],
+    ["session/set_config_option", "answers in time", "new-1"],
+    ["session/new", "does not answer", "new-2"],
+    ["session/load", "does not answer", "new-2"],
+    ["session/set_config_option", "does not answer", "new-2"],
   ] as const)(
-    "answers the message after Stop while the agent holds %s, and drops its late answer",
-    async (heldMethod) => {
+    "answers the message after Stop while the agent holds %s and %s in session %s",
+    async (heldMethod, answers, expectedSession) => {
       // Given an agent that does not answer one request until it is released
       let reached!: () => void
       const holding = new Promise<void>((resolve) => (reached = resolve))
@@ -4085,6 +4088,11 @@ describe("AgentChat failures the console waits on", () => {
         type: "agent_cancel",
         conversationId: "c1",
       })
+      if (answers === "answers in time") setTimeout(release, 50)
+      else {
+        vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 30_000 })
+        onTestFinished(() => void vi.useRealTimers())
+      }
       for (const text of ["second", "third"]) {
         prompt(chat, "c1", text)
         const end = await waitFor(
@@ -4096,11 +4104,10 @@ describe("AgentChat failures the console waits on", () => {
       }
 
       // Then both are answered in the session that is saved, and nothing of
-      // the late answer shows
+      // a history or a late answer shows
       expect(replyText(outbox, "c1")).toBe("answer.answer.")
-      expect(new Set(prompted)).toEqual(
-        new Set([(await store.get("c1"))?.sessionId]),
-      )
+      expect(prompted).toEqual([expectedSession, expectedSession])
+      expect((await store.get("c1"))?.sessionId).toBe(expectedSession)
     },
   )
 
