@@ -115,14 +115,21 @@ export class AgentProcesses {
     return agentProcess
   }
 
+  // Stops a conversation's own process; its next message starts another.
+  release(conversationId: string): void {
+    const agentProcess = this.byConversation.get(conversationId)
+    if (!agentProcess) return
+    this.byConversation.delete(conversationId)
+    void this.trackStop(agentProcess.dispose())
+    this.config.onRetired(conversationId)
+  }
+
   retireExtra(): void {
     if (this.stopped) return
-    for (const [conversationId, agentProcess] of this.byConversation) {
+    for (const conversationId of this.byConversation.keys()) {
       if (this.byConversation.size <= MAX_CONVERSATION_PROCESSES) return
       if (this.config.isBusy(conversationId)) continue
-      this.byConversation.delete(conversationId)
-      void this.trackStop(agentProcess.dispose())
-      this.config.onRetired(conversationId)
+      this.release(conversationId)
       this.config.log(
         "INFO",
         `stopped the idle agent process of conversation ${conversationId}`,

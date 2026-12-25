@@ -4162,12 +4162,9 @@ describe("AgentChat failures the console waits on", () => {
   })
 
   it.each([
-    ["session/new", "answers in time", "new-1"],
+    ["session/new", "answers in time", "new-2"],
     ["session/load", "answers in time", "saved-1"],
-    ["session/set_config_option", "answers in time", "new-1"],
-    ["initialize", "fails", "new-1"],
-    ["session/new", "fails", "new-2"],
-    ["session/new", "answers late", "new-1"],
+    ["session/set_config_option", "answers in time", "new-2"],
     ["session/load", "answers late", "saved-1"],
     ["session/new", "does not answer", "new-2"],
     ["session/load", "does not answer", "new-2"],
@@ -4186,7 +4183,6 @@ describe("AgentChat failures the console waits on", () => {
         held = true
         reached()
         await released
-        if (answers === "fails") throw new Error("Not ready yet")
       }
       const configOptions = (
         currentValue: string,
@@ -4214,13 +4210,10 @@ describe("AgentChat failures the console waits on", () => {
       const prompted: string[] = []
       const app = acp
         .agent()
-        .onRequest("initialize", async () => {
-          await hold("initialize")
-          return {
-            protocolVersion: acp.PROTOCOL_VERSION,
-            agentCapabilities: { loadSession: true },
-          }
-        })
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+          agentCapabilities: { loadSession: true },
+        }))
         .onRequest("session/new", async () => {
           const sessionId = `new-${++opened}`
           // The first answer is late, but still the first one
@@ -4251,18 +4244,13 @@ describe("AgentChat failures the console waits on", () => {
           )
           return { stopReason: "end_turn" as const }
         })
-      const install = () => {
-        const connect = vi
-          .spyOn(acp.ClientApp.prototype, "connect")
-          .mockImplementation(function (this: acp.ClientApp) {
-            connect.mockRestore()
-            const connection = this.connect(app)
-            install()
-            return connection
-          })
-        onTestFinished(() => connect.mockRestore())
-      }
-      install()
+      const connect = vi
+        .spyOn(acp.ClientApp.prototype, "connect")
+        .mockImplementation(function (this: acp.ClientApp) {
+          connect.mockRestore()
+          return this.connect(app)
+        })
+      onTestFinished(() => connect.mockRestore())
       const { chat, outbox, store } = await startChat()
       if (heldMethod === "session/load")
         await store.compareAndSet("c1", undefined, {
@@ -4300,6 +4288,76 @@ describe("AgentChat failures the console waits on", () => {
       expect(replyText(outbox, "c1")).toBe("answer.answer.")
       expect(prompted).toEqual([expectedSession, expectedSession])
       expect((await store.get("c1"))?.sessionId).toBe(expectedSession)
+    },
+  )
+
+  it.each([
+    ["session/new", false],
+    ["initialize", true],
+  ] as const)(
+    "shows the agent ready after Stop when its first %s never answers (own process: %s)",
+    async (hangs, processPerConversation) => {
+      // Given an agent whose first request hangs
+      let hung = false
+      const hangOnce = async (method: string) => {
+        if (method !== hangs || hung) return
+        hung = true
+        await new Promise(() => {})
+      }
+      let opened = 0
+      const app = acp
+        .agent()
+        .onRequest("initialize", async () => {
+          await hangOnce("initialize")
+          return { protocolVersion: acp.PROTOCOL_VERSION }
+        })
+        .onRequest("session/new", async () => {
+          await hangOnce("session/new")
+          return { sessionId: `new-${++opened}` }
+        })
+        .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
+      const install = () => {
+        const connect = vi
+          .spyOn(acp.ClientApp.prototype, "connect")
+          .mockImplementation(function (this: acp.ClientApp) {
+            connect.mockRestore()
+            const connection = this.connect(app)
+            install()
+            return connection
+          })
+        onTestFinished(() => connect.mockRestore())
+      }
+      install()
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+      onTestFinished(() => void vi.useRealTimers())
+      const { chat, outbox } = await startChat({
+        launch: { processPerConversation },
+      })
+      prompt(chat, "c1", "first")
+      await vi.waitFor(() => expect(hung).toBe(true))
+      // By then the message waits for the request
+      await new Promise((resolve) => setImmediate(resolve))
+
+      // When its first message is stopped, then the agent is ready, and the
+      // next message in the chat is answered
+      chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_cancel",
+        conversationId: "c1",
+      })
+      await waitFor(outbox, isReady)
+      outbox.length = 0
+      prompt(chat, "c1", "second")
+      const end = await waitFor(outbox, turnEnd("c1"))
+      expect(end.result.outcome).toBe("completed")
+
+      // And the stopped request reports no error when its limit is over
+      await vi.advanceTimersByTimeAsync(11 * 60_000)
+      expect(
+        outbox.filter(
+          (msg) => msg.type === "agent_status" && msg.state !== "ready",
+        ),
+      ).toEqual([])
     },
   )
 
