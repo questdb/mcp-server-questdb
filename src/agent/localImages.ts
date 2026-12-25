@@ -278,8 +278,8 @@ const inlineImage = (
   return `![${label}](${image.dataUrl})`
 }
 
-// How much of a reply's tail may wait for the rest of an image, a line or
-// inline code.
+// How much of a reply's tail may stay undecided until the rest of an image, a
+// line or inline code arrives.
 const MAX_HELD_CHARS = 4_000
 
 // Whether the tail of a reply from its last "![" may still become an image;
@@ -419,11 +419,17 @@ export const inlineLocalImages = (
   inlineOutsideCode(text, REPLY_START, cwd, createImageBudget(limits), true)
     .text
 
+// An image that is complete, or may still become one, up to its path.
+const POSSIBLE_IMAGE = /!\[[^\]\n]*(\]?$|\]\()/
+
 // Replies stream in pieces, and an image's markdown, inline code or the line
-// that opens or closes a fenced block can be split between them; the piece
-// that may still read differently waits for the next.
+// that opens or closes a fenced block can be split between them. The piece
+// that may still read differently is read again with the next. Only an image
+// in it waits: all other text goes out as written, however it reads.
 export class LocalImageStream {
-  private held = ""
+  private undecided = ""
+  // How much of the undecided text is out already.
+  private sent = 0
   private position = REPLY_START
   private budget: ImageBudget
 
@@ -434,33 +440,34 @@ export class LocalImageStream {
     this.budget = createImageBudget(limits)
   }
 
-  push(text: string): string {
-    const next = inlineOutsideCode(
-      this.held + text,
+  private read(added: string, final: boolean): string {
+    const { text, rest, position } = inlineOutsideCode(
+      this.undecided + added,
       this.position,
       this.cwd,
       this.budget,
-      false,
+      final,
     )
-    this.held = next.rest
-    this.position = next.position
-    return next.text
+    const image = rest.search(POSSIBLE_IMAGE)
+    const ready = text + (image < 0 ? rest : rest.slice(0, image))
+    const unsent = ready.slice(this.sent)
+    this.sent = Math.max(this.sent, ready.length) - text.length
+    this.undecided = rest
+    this.position = position
+    return unsent
   }
 
-  // The text that waited. The next piece starts a new message, or a new line
-  // of this one when `messageGoesOn`.
+  push(text: string): string {
+    return this.read(text, false)
+  }
+
+  // The image that waited, as far as it came. The next piece starts a new
+  // message, or a new line of this one when `messageGoesOn`.
   flush(messageGoesOn = false): string {
-    const { text, position } = inlineOutsideCode(
-      this.held,
-      this.position,
-      this.cwd,
-      this.budget,
-      true,
-    )
-    this.held = ""
+    const text = this.read("", true)
     this.position = {
       ...REPLY_START,
-      fence: messageGoesOn ? position.fence : null,
+      fence: messageGoesOn ? this.position.fence : null,
     }
     return text
   }

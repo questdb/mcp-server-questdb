@@ -349,7 +349,7 @@ describe("LocalImageStream", () => {
     )
 
     // Then
-    expect(pieces).toEqual(["See ", "", "", `![Chart](${PNG_DATA}) below`])
+    expect(pieces).toEqual(["See !", "", "", `[Chart](${PNG_DATA}) below`])
     expect(stream.flush()).toBe("")
   })
 
@@ -366,6 +366,44 @@ describe("LocalImageStream", () => {
     expect(first).toBe("Plain text, ")
     expect(second).toBe("then ")
     expect(rest).toBe("![half](chart")
+  })
+
+  it.each([
+    [
+      "inline code at the end",
+      ["Wait for `make build`"],
+      ["Wait for `make build`"],
+    ],
+    [
+      "inline code that is not closed yet",
+      ["Run `make", " build` now"],
+      ["Run `make", " build` now"],
+    ],
+    [
+      "an exclamation mark",
+      ["Working on it!", " Done"],
+      ["Working on it!", " Done"],
+    ],
+    [
+      "the line of a code block",
+      ["``", "`md\n", "![a](chart.png)\n``", "`\n"],
+      ["``", "`md\n", "![a](chart.png)\n``", "`\n"],
+    ],
+    [
+      "the text before an image in inline code",
+      ["See `the ![a](chart.png)", " one` now"],
+      ["See `the ", "![a](chart.png) one` now"],
+    ],
+  ])("does not hold %s", (_name, pieces, shown) => {
+    // Given
+    const stream = new LocalImageStream(dir)
+
+    // When a reply arrives in pieces
+    const sent = pieces.map((piece) => stream.push(piece))
+
+    // Then only what may still become an image waits
+    expect(sent).toEqual(shown)
+    expect(stream.flush()).toBe("")
   })
 
   it("leaves a split plain markdown link as written", () => {
@@ -401,6 +439,11 @@ describe("LocalImageStream", () => {
       "an image after a closed fence and inline code",
       "```\n`x\n```\n`![a](b.png)` ![chart](chart.png)",
       `\`\`\`\n\`x\n\`\`\`\n\`![a](b.png)\` ![chart](${PNG_DATA})`,
+    ],
+    [
+      "an image right after an exclamation mark",
+      "Look!![chart](chart.png)!",
+      `Look!![chart](${PNG_DATA})!`,
     ],
     [
       "an image after a backtick that opens no code",

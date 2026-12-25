@@ -2363,6 +2363,18 @@ describe("AgentChat", () => {
       ["See ", "tool_call_update", "![real](DATA)"],
     ],
     [
+      "waits for an image cut after its exclamation mark",
+      undefined,
+      ["See !", toolCallUpdate, "[real](PATH)"],
+      ["See !", "tool_call_update", "[real](DATA)"],
+    ],
+    [
+      "shows the end of a message at once while a command goes on",
+      "m1",
+      ["Done! Next I wait for `make build`", toolCallUpdate],
+      ["Done! Next I wait for `make build`", "tool_call_update"],
+    ],
+    [
       "remembers an open code block when a message goes on after a tool call",
       "m1",
       [fenced, toolCall, afterFence],
@@ -2460,8 +2472,8 @@ describe("AgentChat", () => {
   })
 
   it("flushes a held markdown tail under the previous messageId before dropping a duplicate message", async () => {
-    // Given an agent whose first message ends with a held "!" followed by a duplicate message
-    const finding = "Review findings: check trades.sql!"
+    // Given an agent whose first message ends with an unfinished image followed by a duplicate message
+    const finding = "Review findings: ![chart](trades"
     const app = acp
       .agent()
       .onRequest("initialize", () => ({
@@ -2495,15 +2507,15 @@ describe("AgentChat", () => {
     prompt(chat, "c1", "/review")
     await waitFor(outbox, turnEnd("c1"))
 
-    // Then the held "!" flushes under msg-1, not msg-2
+    // Then the unfinished image flushes under msg-1, not msg-2
     const chunks = outbox.flatMap((msg) =>
       msg.type === "agent_update" && msg.update.kind === "message_chunk"
         ? [{ messageId: msg.update.messageId, text: msg.update.text }]
         : [],
     )
     expect(chunks).toEqual([
-      { messageId: "msg-1", text: "Review findings: check trades.sql" },
-      { messageId: "msg-1", text: "!" },
+      { messageId: "msg-1", text: "Review findings: " },
+      { messageId: "msg-1", text: "![chart](trades" },
       { messageId: "msg-2", text: "\n\nNo other issues." },
     ])
   })
