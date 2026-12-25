@@ -150,7 +150,8 @@ const LOOPBACK_HOSTS = ["127.0.0.1", "localhost"]
 
 // The QuestDB tools are on this computer, where an HTTP proxy cannot reach
 // them. Clients read either spelling, so a value set in one is kept in both.
-// It is also set without a proxy variable: Codex reads the system settings then.
+// It is also set without a proxy variable: Codex reads the system settings then,
+// and Claude Code can have a proxy in its own settings.
 // The spellings differ for a lone `*`: Codex reads NO_PROXY first and applies
 // `*` to host names only, not to 127.0.0.1. Pi, curl and git take `*` only on
 // its own, and Windows has one spelling, so they get no proxy to use instead.
