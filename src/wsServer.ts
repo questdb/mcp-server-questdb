@@ -53,7 +53,10 @@ const extractLastSessionId = (req: IncomingMessage): string | undefined => {
 // ones an agent shows in its reply. Room for a few of the largest, plus text.
 const MAX_IMAGES_BYTES = MAX_PROMPT_IMAGES * MAX_IMAGE_DATA_CHARS
 const WS_MAX_PAYLOAD_BYTES = MAX_IMAGES_BYTES + 4 * 1024 * 1024
-const WS_OUTBOUND_BUFFER_LIMIT_BYTES = MAX_IMAGES_BYTES + 4 * 1024 * 1024
+// What a returning console missed goes out at once, before the socket sends
+// any of it on. There is still room for a message of the largest size.
+export const MAX_REPLAY_BYTES = 32 * 1024 * 1024
+const WS_OUTBOUND_BUFFER_LIMIT_BYTES = MAX_REPLAY_BYTES + WS_MAX_PAYLOAD_BYTES
 
 type SocketLike = {
   readyState: number

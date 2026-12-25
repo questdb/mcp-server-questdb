@@ -17,6 +17,7 @@ import type {
 } from "../agentProtocol.js"
 import { questionAnswerError } from "../agentProtocol.js"
 import type { Log } from "../types.js"
+import { MAX_REPLAY_BYTES } from "../wsServer.js"
 import {
   agentStopped,
   withTimeout,
@@ -76,7 +77,6 @@ const LEFTOVER_REQUEST_MS = 30_000
 // those of this many conversations.
 const MAX_REPORTED_CONVERSATIONS = 10
 const MAX_BUFFERED_MESSAGES = 5_000
-const MAX_BUFFERED_BYTES = 32 * 1024 * 1024
 const EXPIRED_REPLY =
   "The reply expired while the Console was disconnected. Please retry."
 const INCOMPLETE_REPLY =
@@ -445,7 +445,7 @@ export class AgentChat implements AgentChannel {
     this.info = config.info
     this.maxBufferedBytes = Math.max(
       0,
-      config.maxBufferedBytes ?? MAX_BUFFERED_BYTES,
+      config.maxBufferedBytes ?? MAX_REPLAY_BYTES,
     )
     this.processes = new AgentProcesses({
       launch: config.launch,
