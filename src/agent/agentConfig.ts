@@ -146,11 +146,13 @@ export type DesiredAgentConfig = {
   effort: string | null
 }
 
-// Settings inherited from the agent's last known catalog because a reopened
-// session omitted them; their actual value on that session is not confirmed yet.
+// Why the actual value of a setting on a session is not known: guessed from the
+// agent's last known catalog because a reopened session omitted it, or doubted
+// because the agent did not answer a change that can affect it.
+type Unconfirmed = false | "guessed" | "doubted"
 export type UnconfirmedAgentConfig = {
-  model: boolean
-  effort: boolean
+  model: Unconfirmed
+  effort: Unconfirmed
 }
 
 // Combines a newer config snapshot onto an earlier one (e.g., repeated
@@ -193,7 +195,10 @@ export const resolveReopenedConfig = (
     const effort = fallback?.effort ?? null
     return {
       config: { model, effort },
-      unconfirmed: { model: model !== null, effort: effort !== null },
+      unconfirmed: {
+        model: model !== null && "guessed",
+        effort: effort !== null && "guessed",
+      },
     }
   }
 
@@ -207,8 +212,8 @@ export const resolveReopenedConfig = (
   return {
     config: { model, effort },
     unconfirmed: {
-      model: reported.model === null && model !== null,
-      effort: reported.effort === null && effort !== null,
+      model: reported.model === null && model !== null && "guessed",
+      effort: reported.effort === null && effort !== null && "guessed",
     },
   }
 }
@@ -223,8 +228,8 @@ export const configChanges = (
 ): { configId: string; value: string }[] => {
   const changes: { configId: string; value: string }[] = []
   for (const [setting, value, force] of [
-    [config.model, desired.model, unconfirmed?.model === true],
-    [config.effort, desired.effort, unconfirmed?.effort === true],
+    [config.model, desired.model, !!unconfirmed?.model],
+    [config.effort, desired.effort, !!unconfirmed?.effort],
   ] as const) {
     if (!setting || value === null || (!force && setting.current === value))
       continue

@@ -154,12 +154,7 @@ type SharedWork = {
 
 // Moves a session to the settings it was last asked to take. A later pick only
 // changes where it is going, so it never works through earlier ones.
-type SettingsChange = SharedWork & {
-  // Another object each time it is asked for, so that a refusal only fails
-  // those who asked before the request.
-  wanted: DesiredAgentConfig
-  done: Promise<void>
-}
+type SettingsChange = SharedWork & { done: Promise<void> }
 
 type LiveSession = {
   generation: number
@@ -1085,10 +1080,10 @@ export class AgentChat implements AgentChannel {
   ): SettingsChange {
     session.wanted = wanted
     if (session.changing) {
-      session.changing.wanted = { ...wanted }
+      session.changing.askedAgain = true
       return session.changing
     }
-    const change: SettingsChange = { wanted, done: Promise.resolve() }
+    const change: SettingsChange = { done: Promise.resolve() }
     session.changing = change
     change.done = this.applyWanted(session, change)
     return change
@@ -1100,57 +1095,78 @@ export class AgentChat implements AgentChannel {
   ): Promise<void> {
     // One request at a time: a new model can offer other effort levels, so
     // each next one is checked against the config the agent returned.
-    let { wanted } = change
-    const attempted = new Set<string>()
-    let givenUp: { setting: string; answer: Promise<true> } | undefined
-    const startsAsNew = session.asOpened
+    const answered = new Set<string>()
+    const givenUp = new Map<string, Promise<true>>()
+    const opened = session.asOpened ? session.config : null
     try {
       for (;;) {
-        if (change.wanted !== wanted) attempted.clear()
-        wanted = change.wanted
+        if (change.askedAgain) answered.clear()
+        const wanted = session.wanted ?? this.settings
         const next = configChanges(
           session.config,
           wanted,
           session.unconfirmedConfig,
-        ).find(({ configId }) => !attempted.has(configId))
-        if (!next) break
+        ).find(({ configId }) => !answered.has(configId))
+        if (!next) {
+          // The effort can depend on the models a session had before, so
+          // back on the model it opened with, it no longer shows a new one's.
+          if (opened)
+            this.newSessionConfig =
+              wanted.effort === null &&
+              opened.model?.current === session.config.model?.current
+                ? opened
+                : session.config
+          return
+        }
         const { configId, value } = next
         const setting = `${configId} = ${value}`
-        attempted.add(configId)
         session.asOpened = false
-        let answer = this.applyChange(session, next)
         // Asked for again, the agent can still answer the first request first.
-        if (givenUp?.setting === setting)
-          answer = Promise.race([givenUp.answer, answer])
+        const answer = Promise.race([
+          givenUp.get(setting) ?? unanswered(),
+          this.applyChange(session, next),
+        ])
         try {
           if (await answerTo(change, answer, change.stopped)) {
+            answered.add(configId)
+            givenUp.delete(setting)
             this.config.log("INFO", `agent setting: ${setting}`)
-            continue
+          } else {
+            givenUp.set(setting, answer)
+            this.doubt(session, next)
           }
         } catch (err) {
-          if (change.wanted === wanted) throw err
-          continue
-        }
-        givenUp = { setting, answer }
-        const { model, effort } = session.config
-        if (
-          [model, effort].some(
-            (known) => known?.id === configId && known.current === value,
-          )
-        ) {
-          // Only repeats what the agent confirmed last, to undo a change that
-          // it did not answer. The session most likely uses it already.
-          session.unconfirmedConfig = undefined
-        } else {
-          // The agent can still apply it, so what the session uses is unknown.
-          session.unconfirmedConfig = { model: true, effort: true }
-          attempted.delete(configId)
+          if (!change.askedAgain) throw err
         }
       }
-      if (startsAsNew) this.newSessionConfig = session.config
     } finally {
       session.changing = undefined
     }
+  }
+
+  // The agent can still make a change that was given up, so what the session
+  // uses is unknown, also the effort after a new model.
+  private doubt(
+    session: LiveSession,
+    { configId, value }: { configId: string; value: string },
+  ): void {
+    const { model, effort } = session.config
+    const unconfirmed: UnconfirmedAgentConfig = {
+      model: false,
+      effort: false,
+      ...session.unconfirmedConfig,
+    }
+    session.unconfirmedConfig = unconfirmed
+    const setting = model?.id === configId ? "model" : "effort"
+    const current = (setting === "model" ? model : effort)?.current
+    if (current === value && unconfirmed[setting] !== "guessed") {
+      // Only repeated what the agent had confirmed, to undo another change.
+      // The session most likely uses it already.
+      unconfirmed[setting] = false
+      return
+    }
+    unconfirmed[setting] ||= "doubted"
+    if (setting === "model") unconfirmed.effort ||= "doubted"
   }
 
   private async applyChange(

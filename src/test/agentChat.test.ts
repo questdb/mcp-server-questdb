@@ -2409,15 +2409,18 @@ describe("AgentChat", () => {
   })
 
   // An agent whose effort levels depend on the model: Deep, its default, has
-  // two and Lite one. Its sessions have a model each, or all share one.
+  // two and Lite one. Its sessions have a model each, or all share one. They
+  // start on High, and a switch lowers them to Low.
   const installAgentWithLevels = ({
     sharesModel = false,
     startup = Promise.resolve(),
     beforeSwitch = () => Promise.resolve(),
+    reportsReopened = true,
   }: {
     sharesModel?: boolean
     startup?: Promise<void>
     beforeSwitch?: (model: string) => Promise<void>
+    reportsReopened?: boolean
   } = {}) => {
     const levels: Record<string, string[]> = {
       deep: ["low", "high"],
@@ -2433,9 +2436,12 @@ describe("AgentChat", () => {
       currentValue,
       options: values.map((value) => ({ value, name: value })),
     })
-    const configOptions = (model: string): acp.SessionConfigOption[] => [
+    const configOptions = (
+      model: string,
+      effort = "high",
+    ): acp.SessionConfigOption[] => [
       select("model", model, Object.keys(levels)),
-      select("effort", "low", levels[model]),
+      select("effort", effort, levels[model]),
     ]
     let opened = 0
     const answeredOn: string[] = []
@@ -2453,14 +2459,16 @@ describe("AgentChat", () => {
         const model = (models[modelOf(sessionId)] ??= "deep")
         return { sessionId, configOptions: configOptions(model) }
       })
-      .onRequest("session/resume", ({ params }) => ({
-        configOptions: configOptions(models[modelOf(params.sessionId)]),
-      }))
+      .onRequest("session/resume", ({ params }) =>
+        reportsReopened
+          ? { configOptions: configOptions(models[modelOf(params.sessionId)]) }
+          : {},
+      )
       .onRequest("session/set_config_option", async ({ params }) => {
         const model = String(params.value)
         await beforeSwitch(model)
         models[modelOf(params.sessionId)] = model
-        return { configOptions: configOptions(model) }
+        return { configOptions: configOptions(model, "low") }
       })
       .onRequest("session/prompt", ({ params }) => {
         answeredOn.push(models[modelOf(params.sessionId)])
@@ -2584,6 +2592,68 @@ describe("AgentChat", () => {
       expect(answeredOn).toEqual(["deep", "deep", "deep"])
     },
   )
+
+  it("reports what a new conversation starts with after another model was picked and changed back at once", async () => {
+    // Given a conversation on Deep and High
+    installAgentWithLevels()
+    const { chat, outbox } = await startChat()
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // When its session switches to Lite and back, which lowers its effort
+    chooseModel(chat, "lite")
+    chooseModel(chat, "deep")
+    await vi.waitFor(() =>
+      expect(configOf(outbox, "c1")).toMatchObject({
+        model: { current: "deep" },
+        effort: { current: "low" },
+      }),
+    )
+
+    // Then a new conversation still starts on High
+    expect(outbox.filter(isReady).at(-1)?.config).toMatchObject({
+      model: { current: "deep" },
+      effort: { current: "high" },
+    })
+  })
+
+  it("asks again for a model the agent never reported when it does not answer the first request", async () => {
+    // Given a saved conversation on Deep, Lite picked, and an agent that says
+    // nothing about the settings of a session it reopens
+    let switches = 0
+    const { answeredOn, models } = installAgentWithLevels({
+      reportsReopened: false,
+      beforeSwitch: () =>
+        ++switches === 2 ? new Promise(() => {}) : Promise.resolve(),
+    })
+    const { chat, outbox, store } = await startChat()
+    await waitFor(outbox, isReady)
+    models[9] = "deep"
+    await store.compareAndSet("c1", undefined, {
+      sessionId: "s-9",
+      instructionsPending: false,
+    })
+    chooseModel(chat, "lite")
+    await vi.waitFor(() => expect(models[0]).toBe("lite"))
+
+    // When a message is stopped while the agent holds the change, and the next
+    // one is sent once the change is too old
+    prompt(chat, "c1", "stopped")
+    await vi.waitFor(() => expect(switches).toBe(2))
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel",
+      conversationId: "c1",
+    })
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 30_000 })
+    onTestFinished(() => void vi.useRealTimers())
+    outbox.length = 0
+    prompt(chat, "c1", "second")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then
+    expect(answeredOn).toEqual(["lite"])
+  })
 
   it("reports the model a conversation uses once a change that Stop interrupted is done", async () => {
     // Given a saved conversation on Deep, Lite picked, and an agent that
