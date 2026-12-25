@@ -1435,7 +1435,12 @@ describe("AgentChat", () => {
         ],
       },
     ]
-    const state = { model: "fast", effort: "high" }
+    const states = {
+      "warm-1": { model: "fast", effort: "high" },
+      "saved-load-1": { model: "fast", effort: "high" },
+    }
+    const stateOf = (sessionId: string) =>
+      states[sessionId as keyof typeof states]
     const setConfigCalls: {
       sessionId: string
       configId: string
@@ -1452,6 +1457,7 @@ describe("AgentChat", () => {
         configOptions: configOptions("fast", "high"),
       }))
       .onRequest("session/load", async ({ client, params }) => {
+        const state = stateOf(params.sessionId)
         await client.notify("session/update", {
           sessionId: params.sessionId,
           update: {
@@ -1475,6 +1481,7 @@ describe("AgentChat", () => {
           configId: params.configId,
           value,
         })
+        const state = stateOf(params.sessionId)
         if (params.configId === "model") state.model = value
         if (params.configId === "effort") state.effort = value
         return { configOptions: configOptions(state.model, state.effort) }
@@ -1513,7 +1520,9 @@ describe("AgentChat", () => {
     const end = await waitFor(outbox, turnEnd("c1"))
 
     // Then history replay stays suppressed, settings are applied, status.config stays intact, and modelName is populated
-    expect(setConfigCalls).toEqual([
+    expect(
+      setConfigCalls.filter(({ sessionId }) => sessionId === "saved-load-1"),
+    ).toEqual([
       { sessionId: "saved-load-1", configId: "model", value: "deep" },
       { sessionId: "saved-load-1", configId: "effort", value: "low" },
     ])
@@ -2220,6 +2229,125 @@ describe("AgentChat", () => {
     // Then the sent message keeps Auto, and the next one uses Pro
     expect(sentReply).toBe("model:auto")
     expect(replyText(outbox, "c1")).toBe("model:pro")
+  })
+
+  it("applies settings to the open session while it is idle, and reports what the agent uses", async () => {
+    // Given an agent whose effort levels depend on the model, which switches
+    // to Deep slowly and refuses Locked
+    const levels: Record<string, string[]> = {
+      deep: ["low", "high"],
+      lite: ["low"],
+      locked: ["low"],
+    }
+    const used = { model: "deep", effort: "high" }
+    const options = (
+      id: string,
+      currentValue: string,
+      values: string[],
+    ): acp.SessionConfigOption => ({
+      id,
+      name: id,
+      type: "select",
+      currentValue,
+      options: values.map((value) => ({ value, name: value })),
+    })
+    const configOptions = () => [
+      options("model", used.model, Object.keys(levels)),
+      options("effort", used.effort, levels[used.model]),
+    ]
+    const requested: string[] = []
+    const prompted: (typeof used)[] = []
+    let finishTurn = () => {}
+    const app = acp
+      .agent()
+      .onRequest("initialize", () => {
+        requested.push("initialize")
+        return { protocolVersion: acp.PROTOCOL_VERSION }
+      })
+      .onRequest("session/new", () => {
+        requested.push("session/new")
+        return { sessionId: "s", configOptions: configOptions() }
+      })
+      .onRequest("session/set_config_option", async ({ params }) => {
+        const value = String(params.value)
+        requested.push(value)
+        if (value === "locked") throw new Error("Not in your plan")
+        if (value === "deep") await new Promise((r) => setTimeout(r, 50))
+        if (params.configId === "model") {
+          used.model = value
+          if (!levels[value].includes(used.effort))
+            used.effort = levels[value][0]
+        } else used.effort = value
+        return { configOptions: configOptions() }
+      })
+      .onRequest("session/prompt", async ({ params }) => {
+        prompted.push({ ...used })
+        const last = params.prompt.at(-1)
+        if (last?.type === "text" && last.text === "hold")
+          await new Promise<void>((resolve) => (finishTurn = resolve))
+        return { stopReason: "end_turn" }
+      })
+    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+    transport.mockImplementation(function (this: acp.ClientApp) {
+      transport.mockRestore()
+      return this.connect(app)
+    })
+    onTestFinished(() => transport.mockRestore())
+    const { chat, outbox } = await startChat()
+    await waitFor(outbox, isReady)
+    const choose = (model: string, effort: string | null) => {
+      outbox.length = 0
+      chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_settings",
+        model,
+        effort,
+      })
+    }
+    const reported = async () => {
+      const { config } = await waitFor(outbox, isReady)
+      return {
+        model: config?.model?.current,
+        effort: config?.effort?.current,
+        levels: config?.effort?.choices.map(({ value }) => value),
+      }
+    }
+    const onLite = { model: "lite", effort: "low", levels: ["low"] }
+
+    // When the user picks a model without the chosen level, then one the
+    // agent refuses, the console learns what the session uses each time
+    choose("lite", "high")
+    expect(await reported()).toEqual(onLite)
+    choose("locked", null)
+    expect(await reported()).toEqual(onLite)
+
+    // When two changes and a message follow each other at once, the message
+    // uses the last change
+    choose("deep", null)
+    choose("lite", null)
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+    expect(prompted).toEqual([{ model: "lite", effort: "low" }])
+
+    // When the settings change during a turn, they wait for the next message
+    outbox.length = 0
+    prompt(chat, "c1", "hold")
+    await vi.waitFor(() => expect(prompted).toHaveLength(2))
+    choose("deep", "high")
+    finishTurn()
+    await waitFor(outbox, turnEnd("c1"))
+    expect(requested).toEqual([
+      "initialize",
+      "session/new",
+      "lite",
+      "locked",
+      "deep",
+      "lite",
+    ])
+    outbox.length = 0
+    prompt(chat, "c1", "again")
+    await waitFor(outbox, turnEnd("c1"))
+    expect(prompted.at(-1)).toEqual({ model: "deep", effort: "high" })
   })
 
   it("keeps each conversation's QuestDB tools on its own route when the agent shares MCP servers between sessions", async () => {

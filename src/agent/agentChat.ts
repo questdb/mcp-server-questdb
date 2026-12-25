@@ -12,7 +12,6 @@ import type {
   AgentQuestionField,
   AgentQuestionMessage,
   AgentPromptMessage,
-  AgentSettingsMessage,
   AgentState,
   AgentTurnResult,
 } from "../agentProtocol.js"
@@ -124,8 +123,11 @@ type AgentChatConfig = {
 
 type LiveSession = {
   generation: number
+  agent: acp.ClientContext
   sessionId: string
   config: AgentConfig
+  // Settles once the setting changes asked for so far are done.
+  settled?: Promise<void>
   // Settings taken only from the fallback catalog on reopen, whose value on
   // this session has not been confirmed by the agent yet.
   unconfirmedConfig?: UnconfirmedAgentConfig
@@ -147,6 +149,8 @@ type PendingWarmSession = {
   route: string
   process: AcpAgentProcess
   session: Promise<WarmSession | null>
+  // The session once it is open.
+  opened: WarmSession | null
 }
 
 type ActiveTurn = {
@@ -257,7 +261,7 @@ export class AgentChat implements AgentChannel {
     commands: [],
     acceptsImages: false,
   }
-  private settings: AgentSettingsMessage | null = null
+  private settings: DesiredAgentConfig = { model: null, effort: null }
   // The console has one picker. It follows the latest prompt even if an
   // earlier conversation is still opening or answering.
   private configConversationId: string | null = null
@@ -354,7 +358,7 @@ export class AgentChat implements AgentChannel {
         this.resolveQuestion(msg.requestId, msg.answers)
         return
       case "agent_settings":
-        this.settings = msg
+        void this.changeSettings(msg)
         return
       case "agent_restart":
         void this.restart()
@@ -518,7 +522,17 @@ export class AgentChat implements AgentChannel {
         return null
       }
     })()
-    this.warm = { attempt, route, process: agentProcess, session }
+    const warm: PendingWarmSession = {
+      attempt,
+      route,
+      process: agentProcess,
+      session,
+      opened: null,
+    }
+    this.warm = warm
+    void session.then((opened) => {
+      warm.opened = opened
+    })
   }
 
   private async restart(): Promise<void> {
@@ -613,6 +627,7 @@ export class AgentChat implements AgentChannel {
     this.checkGeminiTools(route)
     return {
       generation: connection.generation,
+      agent: connection.agent,
       sessionId: response.sessionId,
       config: toAgentConfig(response),
       instructionsPending: true,
@@ -666,6 +681,7 @@ export class AgentChat implements AgentChannel {
       )
       return {
         generation: connection.generation,
+        agent: connection.agent,
         sessionId,
         config,
         ...(unconfirmed.model || unconfirmed.effort
@@ -774,8 +790,56 @@ export class AgentChat implements AgentChannel {
     return session
   }
 
-  private async applySettings(
-    connection: AcpAgentConnection,
+  // The session the console's pickers describe: the latest prompt's or,
+  // before the first prompt, the warm one.
+  private configSession(): LiveSession | null {
+    return this.configConversationId === null
+      ? (this.warm?.opened ?? null)
+      : (this.sessions.get(this.configConversationId) ?? null)
+  }
+
+  // The effort levels depend on the model, so an open session takes a change
+  // at once and reports what it then uses. Otherwise, and while its turn runs,
+  // the change waits for the next message.
+  private async changeSettings({
+    model,
+    effort,
+  }: DesiredAgentConfig): Promise<void> {
+    if (model === this.settings.model && effort === this.settings.effort) return
+    const settings = (this.settings = { model, effort })
+    const session = this.configSession()
+    if (!session || this.activeTurns.has(this.configConversationId ?? ""))
+      return
+    let refusal: unknown = null
+    try {
+      await this.applySettings(session, settings)
+    } catch (err) {
+      refusal = err
+    }
+    // A later change or another session's prompt reports instead.
+    if (this.settings !== settings || this.configSession() !== session) return
+    if (refusal)
+      this.config.log(
+        "WARN",
+        `agent refused a setting: ${describeAgentError(refusal, this.config.launch)}`,
+      )
+    this.setStatus({ config: session.config })
+  }
+
+  // One request at a time per session, in the order they were asked for, so
+  // the session ends on the last one.
+  private applySettings(
+    session: LiveSession,
+    desired: DesiredAgentConfig,
+  ): Promise<void> {
+    const applied = (session.settled ?? Promise.resolve()).then(() =>
+      this.applyChanges(session, desired),
+    )
+    session.settled = applied.catch(() => undefined)
+    return applied
+  }
+
+  private async applyChanges(
     session: LiveSession,
     desired: DesiredAgentConfig,
   ): Promise<void> {
@@ -790,7 +854,7 @@ export class AgentChat implements AgentChannel {
       ).find(({ configId }) => !attempted.has(configId))
       if (!change) break
       attempted.add(change.configId)
-      session.config = await this.applyChange(connection, session, change)
+      session.config = await this.applyChange(session, change)
       this.config.log(
         "INFO",
         `agent setting: ${change.configId} = ${change.value}`,
@@ -799,12 +863,11 @@ export class AgentChat implements AgentChannel {
   }
 
   private async applyChange(
-    connection: AcpAgentConnection,
     session: LiveSession,
     change: { configId: string; value: string },
   ): Promise<AgentConfig> {
     if (change.configId === SESSION_MODEL_ID) {
-      await connection.agent.request("session/set_model", {
+      await session.agent.request("session/set_model", {
         sessionId: session.sessionId,
         modelId: change.value,
       })
@@ -815,14 +878,11 @@ export class AgentChat implements AgentChannel {
         model: model && { ...model, current: change.value },
       }
     }
-    const response = await connection.agent.request(
-      "session/set_config_option",
-      {
-        sessionId: session.sessionId,
-        configId: change.configId,
-        value: change.value,
-      },
-    )
+    const response = await session.agent.request("session/set_config_option", {
+      sessionId: session.sessionId,
+      configId: change.configId,
+      value: change.value,
+    })
     const next = toAgentConfig({ configOptions: response.configOptions })
     if (session.unconfirmedConfig) {
       if (next.model) {
@@ -848,10 +908,7 @@ export class AgentChat implements AgentChannel {
     const { conversationId, turnId } = msg
     // The model and effort chosen when the message was sent: a later change,
     // like one from another tab, applies to the next message.
-    const desired: DesiredAgentConfig = {
-      model: this.settings?.model ?? null,
-      effort: this.settings?.effort ?? null,
-    }
+    const desired = this.settings
     if (this.activeTurns.has(conversationId)) {
       this.sendTurnEnd(conversationId, turnId, {
         outcome: "failed",
@@ -937,7 +994,7 @@ export class AgentChat implements AgentChannel {
         pendingWarm,
       )
       if (ended() || !session) return
-      await this.applySettings(turn.connection, session, desired)
+      await this.applySettings(session, desired)
       if (this.stopped) return
       const readsImages =
         turn.connection.capabilities.promptCapabilities?.image === true
