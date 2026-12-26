@@ -1,4 +1,5 @@
 import type * as acp from "@agentclientprotocol/sdk"
+import { BUNDLED_CHAT_TOOLS } from "../bundledTools.js"
 import { QUESTDB_MCP_SERVER_NAME } from "./questdbMcpHttpServer.js"
 
 const escapeRegExp = (value: string): string =>
@@ -11,25 +12,29 @@ const SERVER = escapeRegExp(QUESTDB_MCP_SERVER_NAME)
 // Antigravity `mcp_<server>_<8hex>_<tool>` (or `mcp_<server>_<tool>`), and
 // OpenCode `<server>_<tool>`.
 const QUESTDB_TOOL_NAME = new RegExp(
-  `^(?:mcp__${SERVER}__|mcp\\.${SERVER}\\.|mcp_${SERVER}_(?:[0-9a-fA-F]{8}_)?|${SERVER}_)[a-z][a-z_]*$`,
+  `^(?:mcp__${SERVER}__|mcp\\.${SERVER}\\.|mcp_${SERVER}_(?:[0-9a-fA-F]{8}_)?|${SERVER}_)([a-z][a-z_]*)$`,
 )
 
-// Local mutating/execution actions never get session-wide approval even if a
-// tool call carries a QuestDB-shaped name. Read/search/fetch are intentionally
-// excluded because ACP adapters may tag read-only QuestDB MCP tools with those
-// kinds; non-QuestDB read/search/fetch tools are already excluded by name.
+const KNOWN_QUESTDB_TOOLS = new Set(BUNDLED_CHAT_TOOLS.map(({ name }) => name))
+
+// Commands and file changes. The exact name of a known QuestDB tool counts
+// before the kind, as an agent can tag any MCP call as "execute", like Codex.
+// The kind decides only for a QuestDB-shaped name of no known tool. Keep the
+// kinds and this order aligned with the console's `agentToolCalls.ts`.
 const LOCAL_ACTION_KINDS = new Set(["execute", "edit", "delete", "move"])
 
 // Only the structured tool name identifies a QuestDB tool. The title is free
 // text the agent writes (often the command or file path), so it never counts.
 export const isQuestdbToolCall = (toolCall: acp.ToolCallUpdate): boolean => {
-  if (toolCall.kind && LOCAL_ACTION_KINDS.has(toolCall.kind)) return false
+  const isLocalAction = !!toolCall.kind && LOCAL_ACTION_KINDS.has(toolCall.kind)
   const metaToolName = (
     toolCall._meta as { toolName?: unknown } | null | undefined
   )?.toolName
-  return [toolCall.name, metaToolName].some(
-    (name) => typeof name === "string" && QUESTDB_TOOL_NAME.test(name),
-  )
+  return [toolCall.name, metaToolName].some((name) => {
+    const tool =
+      typeof name === "string" ? QUESTDB_TOOL_NAME.exec(name)?.[1] : undefined
+    return !!tool && (KNOWN_QUESTDB_TOOLS.has(tool) || !isLocalAction)
+  })
 }
 
 // Only narrow a preference (allow_always -> allow_once), never widen
@@ -59,6 +64,8 @@ export const autoApprovalOf = (
     isQuestdbToolCall(request.toolCall) ? "allow_always" : "allow_once",
   )
 
-// Whether a call can change the user's machine, as far as its kind tells.
-export const canChangeMachine = ({ kind }: acp.ToolCallUpdate): boolean =>
-  !kind || LOCAL_ACTION_KINDS.has(kind)
+// Whether a call can change the user's machine, as far as its request tells.
+// QuestDB tools run in the console, which shows them itself.
+export const canChangeMachine = (toolCall: acp.ToolCallUpdate): boolean =>
+  !isQuestdbToolCall(toolCall) &&
+  (!toolCall.kind || LOCAL_ACTION_KINDS.has(toolCall.kind))

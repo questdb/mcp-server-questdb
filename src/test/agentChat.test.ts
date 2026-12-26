@@ -6967,6 +6967,12 @@ describe("AgentChat with a tool call that needs permission", () => {
       answer: "allow_always",
       title: null,
     },
+    {
+      label: "a QuestDB tool of kind execute",
+      call: { name: "mcp.questdb_console.get_tables", kind: "execute" },
+      answer: "allow_always",
+      title: null,
+    },
     { label: "a command", call: { kind: "execute" }, title: "Write notes" },
     {
       label: "a call without a title",
@@ -7080,8 +7086,16 @@ describe("agentPermissions", () => {
     },
   )
 
-  it.each(["read", "search", "fetch"] as const)(
-    "keeps allow_always for QuestDB tools tagged with kind %s without widening non-QuestDB tools",
+  it.each([
+    "read",
+    "search",
+    "fetch",
+    "execute",
+    "edit",
+    "delete",
+    "move",
+  ] as const)(
+    "allows QuestDB tools tagged with kind %s for the session without widening non-QuestDB tools",
     (kind) => {
       const questdbCall: acp.ToolCallUpdate = {
         toolCallId: "t-qdb",
@@ -7153,20 +7167,48 @@ describe("agentPermissions", () => {
       },
     },
     {
-      label: "OpenCode execute kind",
+      label: "an unknown tool of execute kind",
       toolCall: {
         toolCallId: "t5",
-        name: "questdb_console_get_tables",
+        name: "questdb_console_backup",
         kind: "execute" as const,
       },
     },
     {
-      label: "Antigravity edit kind",
+      label: "an unknown tool of edit kind",
       toolCall: {
         toolCallId: "t6",
-        name: "mcp_questdb_console_2650da13_run_query",
+        name: "mcp_questdb_console_2650da13_backup",
         kind: "edit" as const,
       },
+    },
+    {
+      label: "a command that starts with a QuestDB tool name",
+      toolCall: {
+        toolCallId: "t7",
+        name: "mcp.questdb_console.get_tables --help",
+        kind: "execute" as const,
+      },
+    },
+    {
+      label: "a command that ends with a QuestDB tool name",
+      toolCall: {
+        toolCallId: "t8",
+        name: "echo mcp.questdb_console.get_tables",
+        kind: "execute" as const,
+      },
+    },
+    {
+      label: "a command titled like a QuestDB tool",
+      toolCall: {
+        toolCallId: "t9",
+        title: "mcp.questdb_console.get_tables",
+        kind: "execute" as const,
+      },
+    },
+    {
+      label: "a Codex request, which names no tool",
+      toolCall: { toolCallId: "t10", kind: "execute" as const },
     },
   ])("rejects allow_always for $label", ({ toolCall }) => {
     expect(isQuestdbToolCall(toolCall)).toBe(false)

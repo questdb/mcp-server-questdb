@@ -1639,7 +1639,8 @@ describe("agent permissions", () => {
     expect(
       isQuestdbToolCall({
         toolCallId: "t",
-        name: "mcp__questdb_console__get_tables",
+        title: "mcp.questdb_console.get_tables",
+        name: "Bash",
         kind: "execute",
       }),
     ).toBe(false)
@@ -1717,7 +1718,7 @@ describe("agent permissions", () => {
         sessionId: "s1",
         toolCall: {
           toolCallId: "t5",
-          name: "mcp__questdb_console__get_tables",
+          name: "mcp__questdb_console__backup",
           kind: "execute",
         },
         options: onlyAlways,
