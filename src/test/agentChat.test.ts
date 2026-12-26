@@ -2184,9 +2184,11 @@ describe("AgentChat", () => {
       prompt(chat, "c1", "hello")
       await waitFor(outbox, turnEnd("c1"))
       await waitFor(outbox, isToolsError)
-      expect(
-        outbox.filter((msg) => msg.type === "agent_status").at(-1)?.state,
-      ).toBe("error")
+      await vi.waitFor(() =>
+        expect(
+          outbox.filter((msg) => msg.type === "agent_status").at(-1)?.state,
+        ).toBe("error"),
+      )
     },
   )
 
