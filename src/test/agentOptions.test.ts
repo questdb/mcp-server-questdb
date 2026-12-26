@@ -1847,6 +1847,17 @@ describe("agent errors", () => {
       [{ error: { message: "The model is not available." } }],
     ],
     [
+      "a message beside its category",
+      { error: "Bad Request", message: "The model is not available." },
+    ],
+    [
+      "a description beside its category",
+      {
+        error: "invalid_request",
+        error_description: "The model is not available.",
+      },
+    ],
+    [
       "a nested protocol error",
       {
         error: {
@@ -1885,6 +1896,11 @@ describe("agent errors", () => {
       internalError({ details: "raw" }, "Internal error: The session ended."),
       "Internal error: The session ended.",
     ],
+    [
+      "is JSON with a category",
+      new Error('{"error":"Bad Request","message":"Pick another model."}'),
+      "Pick another model.",
+    ],
     ["is empty", new Error(""), "Pi failed without an error message."],
   ])("keeps an error's own message when it %s", (_case, error, expected) => {
     // When
@@ -1918,6 +1934,10 @@ describe("agent errors", () => {
       "Proxy http://[redacted]@proxy.test:8080/ refused the connection",
     ],
     [
+      "Invalid proxy http://user:pa/ss@proxy.test, https://a.test/?to=http://u:p@b.test/@c/d",
+      "Invalid proxy http://[redacted]@proxy.test, https://a.test/?to=http://[redacted]@b.test/@c/d",
+    ],
+    [
       "GET https://api.test/v1?key=abc123&alt=sse failed",
       "GET https://api.test/v1?key=[redacted]&alt=sse failed",
     ],
@@ -1930,23 +1950,21 @@ describe("agent errors", () => {
       "Rejected header Authorization: Bearer [redacted]",
     ],
     [
+      "Rejected header Authorization: Basic dXNlcjpwYXNz",
+      "Rejected header Authorization: Basic [redacted]",
+    ],
+    [
       'config.toml:3: experimental_bearer_token = "abc" is not allowed',
       'config.toml:3: experimental_bearer_token = "[redacted]" is not allowed',
     ],
     [
-      'Rejected {"api_key":"abcdef123456"}',
-      'Rejected {"api_key":"[redacted]"}',
-    ],
-    ["API key: check your settings", "API key: check your settings"],
-    ["Unexpected token: }", "Unexpected token: }"],
-    [
-      "Read https://docs.test/setup?lang=en, then run claude again",
-      "Read https://docs.test/setup?lang=en, then run claude again",
+      'Rejected {"api_key":"abcdef123456","password": "hunter"}',
+      'Rejected {"api_key":"[redacted]","password": "[redacted]"}',
     ],
     ["AWS_SECRET_ACCESS_KEY=a/b+c", "AWS_SECRET_ACCESS_KEY=[redacted]"],
     [
-      "Cannot read x\n    at open (node:fs:1:2)\n    at main (/a/b.js:3:4)",
-      "Cannot read x",
+      "Cannot read x\n    at open (node:fs:1:2)\n    at new Promise (<anonymous>)\n    at async file:///a/b.js:3:4\nTry again.",
+      "Cannot read x\nTry again.",
     ],
     ["x".repeat(5_000), `${"x".repeat(1_000)}…`],
   ])("shows no secret, stack trace or endless text: %#", (reason, expected) => {
@@ -1958,6 +1976,28 @@ describe("agent errors", () => {
 
     // Then
     expect(messages).toEqual([expected, expected])
+  })
+
+  it.each([
+    "Install it from https://www.npmjs.com/package/@anthropic-ai/claude-code",
+    "Cannot find module 'file:///opt/lib/node_modules/@google/gemini-cli/x.js'",
+    "GET https://registry.test:4873/@scope%2fpkg 404",
+    "Read https://docs.test/setup?lang=en, then run claude again",
+    "Could not read settings.json:\n  at line 3, column 5: expected ,\n  at settings.json:3:5\nFix the file.",
+    "max_token = 4096 is below thinking budget 8192",
+    "Unexpected token = in JSON at position 4",
+    "Unexpected token: }",
+    "API key: check your settings",
+    "The basic claude-3-haiku tier is not available",
+  ])("shows a reason without secrets as it is: %j", (reason) => {
+    // When
+    const message = describeAgentError(
+      new Error(reason),
+      launch("claude", "Claude Code"),
+    )
+
+    // Then
+    expect(message).toBe(reason)
   })
 
   it("shows the innermost message of an API error passed on as JSON", () => {

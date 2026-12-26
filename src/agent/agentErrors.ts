@@ -1,5 +1,4 @@
 import type * as acp from "@agentclientprotocol/sdk"
-import { redactUrlCredentials } from "../consoleOrigin.js"
 import type { AgentLaunch } from "./agentPresets.js"
 import { QUESTDB_MCP_SERVER_NAME } from "./questdbMcpHttpServer.js"
 
@@ -32,8 +31,15 @@ const reasonIn = (value: unknown, depth = 0): string => {
   }
   if (typeof value !== "object" || value === null) return ""
   if (Array.isArray(value)) return reasonIn(value[0], depth + 1)
-  const { error, message, data, details } = value as Record<string, unknown>
-  const reasons = [error, message, data, details]
+  const { error, message, data, details, error_description } = value as Record<
+    string,
+    unknown
+  >
+  // As text, `error` is only a category, like "Bad Request" or "invalid_grant".
+  const parts = [message, data, details, error_description]
+  const reasons = (
+    typeof error === "string" ? [...parts, error] : [error, ...parts]
+  )
     .map((part) => reasonIn(part, depth + 1))
     .filter(Boolean)
   return reasons.find((text) => !GENERIC_MESSAGE.test(text)) ?? reasons[0] ?? ""
@@ -84,26 +90,36 @@ export const toolsFailureIn = (update: acp.SessionUpdate): string | null => {
 
 const MAX_REASON_CHARS = 1_000
 
+// An indented "at" line with a script's line and column, or a built-in's place.
+const STACK_FRAME =
+  /^[ \t]+at .*(?::\d+:\d+\)|\.[cm]?[jt]sx?:\d+:\d+|node:[\w/]+:\d+:\d+|\((?:<anonymous>|native|index \d+)\))[ \t]*(?:\n|$)/gm
+
+// What comes before the host, not an @ in the path, as npm's addresses have.
+// Text after a colon that is no port is a password with a / in it.
+const URL_CREDENTIALS =
+  /\b([a-z][a-z0-9+.-]{0,20}:\/\/)(?:[^\s/?#"'<>]+|[^\s/?#:[@"'<>]*:(?!\d*[/?#])[^\s"'<>]{0,200})@/gi
+
+const KNOWN_KEYS = /\b(?:sk-|AIza|gh[opsur]_|github_pat_|eyJ)[\w.-]{12,}/g
+
+const AUTHORIZATION =
+  /(\b[Bb]earer\s+(?=\S{0,99}\d)|[Aa]uthorization["']?\s*[:=]\s*["']?(?:[Bb]earer|[Bb]asic)\s+(?=\S{0,99}[A-Z\d=]))[\w.~+/=-]{8,}/g
+
+// name=value, name = "value" and "name": "value" are settings. Anything else
+// can be prose, like "Unexpected token = in JSON", unless the value looks like
+// a secret.
+const NAMED_SECRETS =
+  /((?:token|secret|password|(?:api|access)[-_ ]?key|[?&](?:key|code|sig))(?:=["']?|["']?\s*=\s*["']|["']\s*:\s*["']|["']?\s*[=:]\s*["']?(?=[^\s"'&,;]{8})(?=\S{0,99}\d)))[^\s"'&,;]+/gi
+
 // The reason as the console, the terminal and the log may show it. It can hold
 // what the agent's CLI printed or a line of its settings, so secrets, stack
 // traces and endless output are taken out.
 const showable = (reason: string): string => {
   const safe = reason
-    .replace(/^[ \t]+at .*\n?/gm, "")
-    .replace(/\b[a-z][a-z0-9+.-]{0,20}:\/\/[^\s"'<>]+/gi, redactUrlCredentials)
-    .replace(
-      /\b(?:sk-|AIza|gh[opsur]_|github_pat_|eyJ)[\w.-]{12,}/g,
-      "[redacted]",
-    )
-    .replace(
-      /\b(bearer|basic)\s+(?=\S{0,99}\d)[\w.~+/=-]{8,}/gi,
-      "$1 [redacted]",
-    )
-    // A value after `:` can be prose, so it has to look like a secret.
-    .replace(
-      /((?:token|secret|password|(?:api|access)[-_ ]?key|[?&](?:key|code|sig))["']?\s*)(=\s*["']?|:\s*["']?(?=[^\s"'&,;]{8})(?=\S{0,99}\d))[^\s"'&,;]+/gi,
-      "$1$2[redacted]",
-    )
+    .replace(STACK_FRAME, "")
+    .replace(URL_CREDENTIALS, "$1[redacted]@")
+    .replace(KNOWN_KEYS, "[redacted]")
+    .replace(AUTHORIZATION, "$1[redacted]")
+    .replace(NAMED_SECRETS, "$1[redacted]")
     .trim()
   return safe.length > MAX_REASON_CHARS
     ? `${safe.slice(0, MAX_REASON_CHARS)}…`
