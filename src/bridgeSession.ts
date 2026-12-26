@@ -818,9 +818,6 @@ export class BridgeSession {
             expectedBridgeVersion: msg.expectedBridgeVersion,
           }
 
-    // Kept across a reconnect (resumeSessionOn leaves it set) so the console's
-    // stored value stays valid; minted fresh for a first pairing or a re-pair
-    // after a real detach, where transitionToS0 nulled it.
     // The console that left is back when it echoes the session it was issued:
     // the one it detached from, or the live one it takes over. A reloaded page
     // echoes none.
@@ -829,7 +826,9 @@ export class BridgeSession {
       lastSessionId !== undefined &&
       (lastSessionId === this.detachedSessionId ||
         lastSessionId === this.sessionId)
-    this.sessionId = this.sessionId ?? generateSessionId()
+    // The same console keeps its ID: this answer can get lost, and it then
+    // comes back with the ID it has.
+    this.sessionId = isSameConsole ? lastSessionId : generateSessionId()
     this.browserConsoleOrigin = msg.consoleOrigin
     this.browserTools = msg.tools
     this.rebuildToolValidators()
