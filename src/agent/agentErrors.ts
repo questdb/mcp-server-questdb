@@ -4,7 +4,6 @@ import { QUESTDB_MCP_SERVER_NAME } from "./questdbMcpHttpServer.js"
 
 const AUTH_REQUIRED_CODE = -32000
 
-// The agent picks up the CLI's credentials when the user tries again.
 // Signed in, but the account may not use the agent.
 const NOT_ALLOWED_HINTS: Record<string, string> = {
   copilot:
