@@ -6918,6 +6918,14 @@ describe("AgentChat with a tool call that needs permission", () => {
       shown: ["tool_call", "tool_call_update", "tool_call_update"],
     },
     {
+      label: "that only changes the mode, and so not to the console,",
+      work: async ({ ask, update }) => {
+        await ask({ title: "Implement this plan?", kind: "switch_mode" })
+        await update({ status: "completed" })
+      },
+      shown: ["tool_call_update"],
+    },
+    {
       label: "refused, as it can only be allowed for good",
       work: ({ ask }) => ask({}, ["allow_always", "reject_once"]),
       shown: [],

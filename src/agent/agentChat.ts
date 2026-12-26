@@ -1881,7 +1881,9 @@ export class AgentChat implements AgentChannel {
       turn.requestedToolCalls.delete(toolCallId)
       if (canChangeMachine(request.toolCall))
         this.showRequested(request, generation, turn)
-      else turn.unshownRequests.set(toolCallId, request)
+      // A change of mode, like Codex's approved plan, is no work to show.
+      else if (request.toolCall.kind !== "switch_mode")
+        turn.unshownRequests.set(toolCallId, request)
     }
     // The turn is stopped when what it reports no longer fits the outbox.
     if (turn.cancellation.signal.aborted)
