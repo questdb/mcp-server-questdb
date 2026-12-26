@@ -239,7 +239,8 @@ type ActiveTurn = {
   replayError?: "expired" | "overflow"
   // The reply, with the images it shows from disk written in.
   reply?: { stream: LocalImageStream; messageId: string | null }
-  // The text of the message being sent, and of the one before it.
+  // The text of the message being sent, and of the one before it if the page
+  // shows nothing between them.
   messages?: { current: string; previous: string }
   // The tool calls the console shows as running.
   openToolCalls: Set<string>
@@ -264,8 +265,8 @@ const keepsWorkingWhileAsking = (request: acp.CreateElicitationRequest) => {
 // A repeat shorter than this is as likely a new message that starts the same.
 const MIN_REPEAT_CHARS = 20
 
-// Whether a message's first piece is the whole of the message before it, sent
-// again. Codex sends a /review's findings twice: once as the review's output,
+// Whether a message's first piece is the whole of the message right before it,
+// sent again. Codex sends a /review's findings twice: once as the review's output,
 // once as its own message.
 const repeatsPrevious = (previous: string, text: string): boolean =>
   text === previous && previous.trim().length >= MIN_REPEAT_CHARS
@@ -1806,6 +1807,15 @@ export class AgentChat implements AgentChannel {
       else if (update.kind === "tool_call")
         turn.openToolCalls.add(update.toolCallId)
     }
+    // The page shows these as an entry of their own, unlike the context level or
+    // an update of an earlier step.
+    if (
+      update.kind === "tool_call" ||
+      update.kind === "thought_chunk" ||
+      update.kind === "plan" ||
+      update.kind === "notice"
+    )
+      turn.messages = undefined
     if (update.kind === "message_chunk") {
       if (
         gemini &&
@@ -2066,6 +2076,8 @@ export class AgentChat implements AgentChannel {
     link?: { url: string; elicitationId: string },
   ): Promise<QuestionOutcome> {
     if (signal?.aborted) return Promise.resolve({ kind: "closed" })
+    const turn = this.activeTurns.get(conversationId)
+    if (turn) turn.messages = undefined
     const message: AgentQuestionMessage = {
       v: MCP_BRIDGE_VERSION,
       type: "agent_question",

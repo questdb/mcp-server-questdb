@@ -2557,6 +2557,116 @@ describe("AgentChat", () => {
     ])
   })
 
+  const stillRunning = "The build is still running. I will check it again."
+  const reportBuild = (messageId: string): acp.SessionUpdate => ({
+    sessionUpdate: "agent_message_chunk",
+    messageId,
+    content: { type: "text", text: stillRunning },
+  })
+  it.each<[name: string, between: acp.SessionUpdate[], shown: number]>([
+    ["nothing", [], 1],
+    ["the context level", [usage], 1],
+    ["an update of an earlier step", [toolCallUpdate], 1],
+    ["a tool call", [toolCall], 3],
+    ["a thought", [thought], 3],
+    ["a notice", [notice], 3],
+    ["a plan", [plan], 3],
+  ])(
+    "shows equal messages with %s between them as the page tells them apart",
+    async (_name, between, shown) => {
+      // Given an agent that sends the same message three times
+      const app = acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+        }))
+        .onRequest("session/new", () => ({ sessionId: "s" }))
+        .onRequest("session/prompt", async ({ client, params }) => {
+          for (const update of [
+            reportBuild("m1"),
+            ...between,
+            reportBuild("m2"),
+            ...between,
+            reportBuild("m3"),
+          ])
+            await client.notify("session/update", {
+              sessionId: params.sessionId,
+              update,
+            })
+          return { stopReason: "end_turn" }
+        })
+      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+      transport.mockImplementation(function (this: acp.ClientApp) {
+        transport.mockRestore()
+        return this.connect(app)
+      })
+      onTestFinished(() => transport.mockRestore())
+      const { chat, outbox } = await startChat()
+
+      // When the turn runs
+      prompt(chat, "c1", "watch the build")
+      await waitFor(outbox, turnEnd("c1"))
+
+      // Then only direct repeats are dropped
+      expect(replyText(outbox, "c1")).toBe(stillRunning.repeat(shown))
+    },
+  )
+
+  it("shows a message again that the agent repeats after the user answered a question", async () => {
+    // Given an agent that asks a question between two equal messages
+    const app = acp
+      .agent()
+      .onRequest("initialize", () => ({
+        protocolVersion: acp.PROTOCOL_VERSION,
+      }))
+      .onRequest("session/new", () => ({ sessionId: "s" }))
+      .onRequest("session/prompt", async ({ client, params }) => {
+        const { sessionId } = params
+        await client.notify("session/update", {
+          sessionId,
+          update: reportBuild("m1"),
+        })
+        await client.request("elicitation/create", {
+          mode: "form",
+          sessionId,
+          message: "Go on?",
+          requestedSchema: {
+            type: "object",
+            properties: { reason: { type: "string", title: "Why" } },
+          },
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: reportBuild("m2"),
+        })
+        return { stopReason: "end_turn" }
+      })
+    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+    transport.mockImplementation(function (this: acp.ClientApp) {
+      transport.mockRestore()
+      return this.connect(app)
+    })
+    onTestFinished(() => transport.mockRestore())
+    const { chat, outbox } = await startChat()
+
+    // When the user answers it
+    prompt(chat, "c1", "watch the build")
+    const { requestId } = await waitFor(
+      outbox,
+      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
+    )
+    chat.handleBrowserMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_question_answer",
+      requestId,
+      answers: { reason: "Sure" },
+    })
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then both messages show
+    expect(replyText(outbox, "c1")).toBe(stillRunning.repeat(2))
+  })
+
   it("says why a turn stopped short", async () => {
     // Given
     const { chat, outbox } = await startChat()
