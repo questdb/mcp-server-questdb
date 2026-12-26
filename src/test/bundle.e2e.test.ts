@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, dirname, join, resolve } from "node:path"
+import { basename, delimiter, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
@@ -373,14 +373,33 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     expect(stdout).not.toContain("npx @questdb/mcp-server-questdb setup")
   })
 
+  // Runs the bundle in a working folder that is gone before it starts.
+  const runInDeletedFolder = (
+    args: string[],
+    env: NodeJS.ProcessEnv,
+    input = "",
+  ) =>
+    spawnSync(
+      "/bin/sh",
+      [
+        "-c",
+        'cd "$1" && /bin/rmdir "$1" && shift && exec "$@"',
+        "sh",
+        mkdtempSync(join(dir, "deleted-")),
+        process.execPath,
+        bundlePath,
+        ...args,
+      ],
+      { env, input, encoding: "utf8", timeout: 15_000 },
+    )
+
   it.each([
     [["--version"], MCP_BRIDGE_VERSION],
     [["--help"], "connect [console-url] [options]"],
     [["connect", "--help"], "connect [console-url] [options]"],
     [["start"], `"version":"${MCP_BRIDGE_VERSION}"`],
   ])("runs %j in a folder that was deleted", (args, expected) => {
-    // Given a working folder that is gone before the bundle starts
-    const folder = mkdtempSync(join(dir, "deleted-"))
+    // Given
     const initialize = {
       jsonrpc: "2.0",
       id: 1,
@@ -393,23 +412,10 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     }
 
     // When
-    const { status, stdout, stderr } = spawnSync(
-      "/bin/sh",
-      [
-        "-c",
-        'cd "$1" && /bin/rmdir "$1" && shift && exec "$@"',
-        "sh",
-        folder,
-        process.execPath,
-        bundlePath,
-        ...args,
-      ],
-      {
-        env: isolatedEnv(join(dir, "home-deleted-folder")),
-        input: `${JSON.stringify(initialize)}\n`,
-        encoding: "utf8",
-        timeout: 15_000,
-      },
+    const { status, stdout, stderr } = runInDeletedFolder(
+      args,
+      isolatedEnv(join(dir, "home-deleted-folder")),
+      `${JSON.stringify(initialize)}\n`,
     )
 
     // Then
@@ -417,6 +423,42 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     expect(stdout).toContain(expected)
     expect(status).toBe(0)
   })
+
+  it.each([
+    ["absolute folders", ""],
+    ["a relative folder too", `tools${delimiter}`],
+  ])(
+    "upgrades Codex in a folder that was deleted, with %s on the PATH",
+    (_case, relativeFolder) => {
+      // Given a Codex that has the server at an older version
+      const home = mkdtempSync(join(dir, "home-codex-"))
+      const bin = join(home, "bin")
+      mkdirSync(bin)
+      const entry = {
+        transport: {
+          type: "stdio",
+          command: "npx",
+          args: ["-y", "@questdb/mcp-server-questdb@0.3.0"],
+        },
+      }
+      writeFileSync(join(home, "entry.json"), JSON.stringify(entry))
+      writeFileSync(
+        join(bin, "codex"),
+        `#!/bin/sh\n[ "$2" = get ] && exec /bin/cat "${home}/entry.json"\nexit 0\n`,
+        { mode: 0o755 },
+      )
+      const env = isolatedEnv(home)
+
+      // When
+      const { stdout } = runInDeletedFolder(["upgrade"], {
+        ...env,
+        PATH: `${relativeFolder}${bin}${delimiter}${env.PATH}`,
+      })
+
+      // Then
+      expect(stdout).toContain(`Codex: 0.3.0 → ${MCP_BRIDGE_VERSION}`)
+    },
+  )
 
   it("unknown commands render a standalone help hint", async () => {
     const err = (await execFileP(process.execPath, [

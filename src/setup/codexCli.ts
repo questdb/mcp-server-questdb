@@ -50,7 +50,7 @@ export const isWindowsCommandNotFound = (
 // finds nothing, not even in the user install directories.
 export const findSetupCodex = (
   env: NodeJS.ProcessEnv = process.env,
-  cwd = process.cwd(),
+  cwd = "",
   home?: string,
 ): string | undefined =>
   env.PATH === "" && !env.CODEX_PATH

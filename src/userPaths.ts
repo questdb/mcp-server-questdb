@@ -17,8 +17,9 @@ export const resolveUserPath = (
   )
 
 // The folders of a PATH value. Relative ones count only for a caller that
-// names the folder they start from, and never on Windows, so that a lookup
-// cannot run a file of the current folder there. Windows also allows quotes
+// names the folder they start from, "" for the current one, and never on
+// Windows, so that a lookup cannot run a file of the current folder there. They
+// are skipped when the current folder was deleted. Windows also allows quotes
 // around a folder, which keep a `;` in its name.
 export const pathFolders = (path = "", cwd?: string): string[] => {
   const isWindows = process.platform === "win32"
@@ -27,6 +28,11 @@ export const pathFolders = (path = "", cwd?: string): string[] => {
     : path.split(delimiter)
   return folders.flatMap((folder) => {
     if (isAbsolute(folder)) return [folder]
-    return folder && cwd && !isWindows ? [resolve(cwd, folder)] : []
+    if (!folder || cwd === undefined || isWindows) return []
+    try {
+      return [resolve(cwd, folder)]
+    } catch {
+      return []
+    }
   })
 }
