@@ -25,6 +25,8 @@ type EntryChange =
   | { kind: "absent" }
   | { kind: "added" }
   | { kind: "current" }
+  // Left as it is: Codex's own CLI can only write an entry that is on.
+  | { kind: "off" }
   // `before` is the old entry as JSON.
   | { kind: "updated"; before: string; entry: Record<string, unknown> }
   // Codex's own CLI dropped the user's settings named in `lost`.
@@ -78,6 +80,11 @@ export const resolveConfigPath = async (
   return candidates[0]
 }
 
+// Agents name the field that turns an entry off differently.
+const isOffSwitch = ([key, value]: [string, unknown]): boolean =>
+  (key === "disabled" && value === true) ||
+  (key === "enabled" && value === false)
+
 const writeJsonEntry = async (
   agent: AgentConfig,
   path: string,
@@ -90,7 +97,10 @@ const writeJsonEntry = async (
   // Read only the key this agent honors (agents.ts envKey) — a stray inert
   // `env`/`environment` must not shadow or activate the live one.
   const env = chosenEnv ?? stringEnv(existing?.[agent.envKey]) ?? {}
-  const entry = agent.buildEntry(env, existing ?? undefined)
+  const kept = Object.entries(existing ?? {}).filter(
+    (field) => !chosenEnv || !isOffSwitch(field),
+  )
+  const entry = agent.buildEntry(env, Object.fromEntries(kept))
   // As the file would hold it, without the fields that are undefined.
   const written: unknown = JSON.parse(JSON.stringify(entry))
   if (isDeepStrictEqual(existing, written)) return { kind: "current" }
@@ -118,7 +128,10 @@ const writeCodexEntry = async (
   const existing = await getCodexServer(SERVER_NAME, exec)
   if (!existing && !chosenEnv) return { kind: "absent" }
   const entry = agent.buildEntry(chosenEnv ?? existing?.env ?? {})
-  if (existing && sameCodexEntry(existing, entry)) return { kind: "current" }
+  const isOff = Object.entries(existing ?? {}).some(isOffSwitch)
+  if (existing && sameCodexEntry(existing, entry) && !(chosenEnv && isOff))
+    return { kind: "current" }
+  if (!chosenEnv && isOff) return { kind: "off" }
   await putCodexServer(SERVER_NAME, entry, exec)
   return existing
     ? {
@@ -134,8 +147,9 @@ const writeCodexEntry = async (
 // this CLI's version, no matter what launched it before (range pins, corrupted
 // specs, node_modules paths). Its other fields are the user's. Everything else
 // in the config file, including bridge references outside the `questdb` entry,
-// is not ours to touch. Without `chosenEnv` the entry keeps its own env, where
-// users hand-add debug vars, and a missing entry is not added.
+// is not ours to touch. `setup` passes the `chosenEnv` and turns the entry on.
+// Without it the entry keeps its own env, where users hand-add debug vars, stays
+// on or off, and is not added when it is missing.
 export const writeAgentEntry = async (
   agent: AgentConfig,
   chosenEnv: BridgeEnv | null,

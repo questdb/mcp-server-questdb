@@ -91,6 +91,7 @@ type AgentOutcome =
     }
   | { agent: string; kind: "current"; path: string }
   | { agent: string; kind: "absent" }
+  | { agent: string; kind: "off" }
   | { agent: string; kind: "failed"; path: string; error: string }
 
 // Pins an entry that is there to this CLI's version. A missing codex binary
@@ -111,6 +112,8 @@ export const upgradeAgent = async (
       return { agent, kind: "absent" }
     case "current":
       return { agent, kind: "current", path }
+    case "off":
+      return { agent, kind: "off" }
     case "failed":
       return result.codexNotFound
         ? { agent, kind: "absent" }
@@ -137,6 +140,7 @@ export const runUpgrade = async (): Promise<number> => {
   const reported: string[] = []
   let changed = 0
   let failed = 0
+  const setup = setupCommand(target)
   for (const agent of Object.values(agents)) {
     const r = await upgradeAgent(agent)
     if (r.kind === "updated") {
@@ -150,6 +154,10 @@ export const runUpgrade = async (): Promise<number> => {
       changed++
     } else if (r.kind === "current") {
       reported.push(`  • ${r.agent}: already v${target}`)
+    } else if (r.kind === "off") {
+      reported.push(
+        `  • ${r.agent}: turned off, so it was not changed. Run \`${setup}\`${shellNote(setup)} to turn it on with v${target}.`,
+      )
     } else if (r.kind === "failed") {
       reported.push(`  ✗ ${r.agent}: ${r.error}  (${r.path})`)
       failed++
@@ -158,7 +166,6 @@ export const runUpgrade = async (): Promise<number> => {
   }
 
   if (reported.length === 0) {
-    const setup = setupCommand(target)
     console.log(
       `  No coding agent is set up for the QuestDB Web Console yet.\n` +
         `  Run \`${setup}\`${shellNote(setup)} to set one up.`,

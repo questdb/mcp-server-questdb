@@ -176,11 +176,11 @@ export const buildAgents = (
       configKey: "mcp",
       envKey: "environment",
       buildEntry: (env, existing) => ({
+        enabled: true,
         ...userFieldsOf(existing, ["url", "headers", "oauth", "args", "env"]),
         type: "local",
         command: [spec.command, ...spec.args],
         environment: hasEnv(env) ? env : undefined,
-        enabled: true,
       }),
       detectPaths: [join(homedir(), ".config", "opencode")],
     },

@@ -119,6 +119,7 @@ export type CodexServer = {
   command: string | null
   args: string[]
   env?: Record<string, string>
+  enabled: boolean
   // The names of the user's settings that `codex mcp add` drops, as far as
   // `codex mcp get` lists them.
   settings: string[]
@@ -170,8 +171,8 @@ export const getCodexServer = async (
       ? t.args.filter((a): a is string => typeof a === "string")
       : [],
     env: stringEnv(t.env),
+    enabled: server.enabled !== false,
     settings: [
-      ...(server.enabled === false ? ["enabled"] : []),
       ...DROPPED_SETTINGS.filter((name) => server[name] != null),
       ...(Array.isArray(t.env_vars) && t.env_vars.length ? ["env_vars"] : []),
     ],

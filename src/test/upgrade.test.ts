@@ -9,6 +9,7 @@ import {
 import { tmpdir } from "node:os"
 import { delimiter, join, relative } from "node:path"
 import { describe, expect, it, vi } from "vitest"
+import { ALL_AGENT_IDS } from "../agent/agentPresets.js"
 import { parseCli } from "../cli.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { buildAgents, type AgentConfig } from "../setup/agents.js"
@@ -18,6 +19,7 @@ import {
   type ExecFn,
   type ExecResult,
 } from "../setup/codexCli.js"
+import { setupLabelOf } from "../setup/runSetup.js"
 import { describeOldPin, upgradeAgent } from "../setup/runUpgrade.js"
 
 const SPEC = `@questdb/mcp-server-questdb@${MCP_BRIDGE_VERSION}`
@@ -188,8 +190,6 @@ describe("upgradeAgent — PUT semantics", () => {
             type: "local",
             command: ["npx", "-y", "@questdb/mcp-bridge@0.1.0"],
             environment: { CONSOLE_ORIGIN: "http://x" },
-            // PUT: a hand-disabled entry comes back enabled, like setup wrote it
-            enabled: false,
           },
         },
       }),
@@ -219,7 +219,7 @@ describe("upgradeAgent — PUT semantics", () => {
   it.each([
     ["copilot", oldLaunch, { ...copilotLimit, timeout: 5000 }],
     ["antigravity", oldLaunch, { enabledTools: ["list_notebooks"] }],
-    ["pi", oldLaunch, { excludeTools: ["run_query"], disabled: true }],
+    ["pi", oldLaunch, { excludeTools: ["run_query"], disabled: false }],
     // An entry can't both launch a command and point at a remote server.
     [
       "copilot",
@@ -278,6 +278,58 @@ describe("upgradeAgent — PUT semantics", () => {
     },
   )
 
+  it.each(
+    ALL_AGENT_IDS.filter((id) => id !== "codex").flatMap((id) => [
+      [id, { disabled: true }] as const,
+      [id, { enabled: false }] as const,
+    ]),
+  )("turns a %s entry with %j on in setup, not in upgrade", async (id, off) => {
+    // Given an entry that is turned off, of this version and of another
+    const agent = agents[id]
+    const entryOf = ({ configPaths }: AgentConfig) =>
+      (
+        JSON.parse(readFileSync(configPaths[0], "utf-8")) as Record<
+          string,
+          Record<string, unknown>
+        >
+      )[agent.configKey].questdb
+    const right = agent.buildEntry({}, { timeout: 9 })
+    const old = { ...right, command: "old" }
+    const write = (entry: Record<string, unknown>) =>
+      at(
+        agent,
+        tmpPath(
+          "mcp.json",
+          JSON.stringify({
+            [agent.configKey]: { questdb: { ...entry, ...off } },
+          }),
+        ),
+      )
+
+    // When upgrading each
+    const [upgraded, upgradedOld] = [write(right), write(old)]
+    const kinds = [
+      (await upgradeAgent(upgraded)).kind,
+      (await upgradeAgent(upgradedOld)).kind,
+    ]
+
+    // Then both have this version and stay off
+    expect(kinds).toEqual(["current", "updated"])
+    expect(entryOf(upgraded)).toEqual({ ...right, ...off })
+    expect(entryOf(upgradedOld)).toEqual({ ...right, ...off })
+
+    // And when setup runs on each, twice, it turns them on and says so once
+    for (const target of [write(right), write(old)]) {
+      const first = await writeAgentEntry(target, {})
+      const second = await writeAgentEntry(target, {})
+      expect([first, second].map(setupLabelOf)).toEqual([
+        "configured (updated)",
+        "configured",
+      ])
+      expect(entryOf(target)).toEqual(right)
+    }
+  })
+
   it("keeps the timeout and folder of an OpenCode entry", async () => {
     // Given a remote entry with fields the user added
     const userFields = { timeout: 60_000, cwd: "/a" }
@@ -308,10 +360,14 @@ describe("upgradeAgent — PUT semantics", () => {
   // Codex is delegated to its own CLI: `codex mcp get --json` to read,
   // `codex mcp add` to PUT. These tests fake the exec; the real binary is
   // exercised by the integration suite below.
-  const codexGetJson = (args: string[], env?: Record<string, string>): string =>
+  const codexGetJson = (
+    args: string[],
+    env?: Record<string, string>,
+    enabled = true,
+  ): string =>
     JSON.stringify({
       name: "questdb",
-      enabled: true,
+      enabled,
       transport: {
         type: "stdio",
         command: "npx",
@@ -469,6 +525,30 @@ describe("upgradeAgent — PUT semantics", () => {
     expect(r.kind).toBe("current")
     expect(calls).toHaveLength(1)
   })
+
+  it.each([
+    [SPEC, "current"],
+    ["@questdb/mcp-server-questdb@0.5.0", "off"],
+  ])(
+    "leaves a Codex entry of %s alone that is turned off",
+    async (spec, kind) => {
+      // Given an entry that `codex mcp add` would turn on
+      const { exec, calls } = fakeCodex([
+        {
+          code: 0,
+          stdout: codexGetJson(["-y", spec], undefined, false),
+          stderr: "",
+        },
+      ])
+
+      // When upgrading it
+      const r = await upgradeAgent(agents.codex, exec)
+
+      // Then it is only read
+      expect(r.kind).toBe(kind)
+      expect(calls).toEqual([["mcp", "get", "questdb", "--json"]])
+    },
+  )
 
   it("reports codex absent when no questdb server is configured", async () => {
     const { exec } = fakeCodex([

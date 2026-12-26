@@ -498,7 +498,7 @@ describe("writeAgentEntry — codex CLI delegation", () => {
     ],
     [
       { enabled: false, enabled_tools: ["run_query"], tool_timeout_sec: 120 },
-      "configured (overwritten; removed enabled, enabled_tools, tool_timeout_sec and any other settings you added, like tool approval modes)",
+      "configured (overwritten; removed enabled_tools, tool_timeout_sec and any other settings you added, like tool approval modes)",
     ],
     [
       { transport: { ...stdio("old"), cwd: "/a", env_vars: ["TOKEN"] } },
@@ -530,6 +530,29 @@ describe("writeAgentEntry — codex CLI delegation", () => {
     // Then `codex mcp add`, which would drop the limit, does not run
     expect(setupLabelOf(res)).toBe("configured")
     expect(calls).toEqual([["mcp", "get", "questdb", "--json"]])
+  })
+
+  it("turns on a Codex entry that is right but turned off", async () => {
+    // Given an entry of this version that is turned off
+    const { exec, calls } = fakeCodex([
+      existing(BRIDGE_PACKAGE_SPEC, { enabled: false }),
+      added,
+    ])
+
+    // When applying
+    const res = await writeAgentEntry(buildAgents().codex, {}, exec)
+
+    // Then `codex mcp add`, which turns it on, runs
+    expect(res.kind).toBe("overwritten")
+    expect(calls[1]).toEqual([
+      "mcp",
+      "add",
+      "questdb",
+      "--",
+      "npx",
+      "-y",
+      BRIDGE_PACKAGE_SPEC,
+    ])
   })
 
   it("reports failed when the codex CLI errors", async () => {
