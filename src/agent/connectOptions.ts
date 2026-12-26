@@ -18,7 +18,7 @@ import {
 } from "./agentPresets.js"
 import { defaultAgentWorkspace } from "./bridgeHome.js"
 
-export const DEFAULT_CONSOLE_ORIGIN = "http://127.0.0.1:9000"
+export const DEFAULT_CONSOLE_ORIGIN = "http://localhost:9000"
 export const DEFAULT_AGENT_NAME = "Custom agent"
 
 export type ConnectOptions = {
@@ -27,6 +27,8 @@ export type ConnectOptions = {
   workspace: string
   // The console's address: its origin, and the path it is served under.
   consoleUrl: string
+  // Neither an argument nor CONSOLE_ORIGIN gave the address.
+  isDefaultConsoleUrl: boolean
   // The fixed port, and the option or variable that fixed it.
   pinnedPort: { port: number; by: PortPin } | null
   openBrowser: boolean
@@ -270,6 +272,8 @@ export const parseConnectOptions = (
       agent,
       workspace,
       consoleUrl: consoleUrl.url,
+      isDefaultConsoleUrl:
+        positionals[0] === undefined && env.CONSOLE_ORIGIN === undefined,
       pinnedPort:
         "pinned" in port
           ? {

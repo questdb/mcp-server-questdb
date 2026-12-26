@@ -34,6 +34,11 @@ it.each([
     ["CONSOLE_ORIGIN not set", "MCP_BRIDGE_PORT = 9200"],
     { LOG_LEVEL: "DEBUG", MCP_BRIDGE_PORT: "9200" },
   ],
+  [
+    { CONSOLE_ORIGIN: "http://127.0.0.1:9000" },
+    ["CONSOLE_ORIGIN = http://127.0.0.1:9000", "MCP_BRIDGE_PORT not set"],
+    { LOG_LEVEL: "DEBUG", CONSOLE_ORIGIN: "http://127.0.0.1:9000" },
+  ],
 ])(
   "shows what becomes of an entry's variables before it writes them: %j",
   async (typed, lines, env) => {
@@ -78,6 +83,16 @@ it.each([
     for (const line of lines) expect(review).toContain(line)
     expect(review).toContain("Other variables in an existing entry stay.")
     expect(screen).toContain("Cursor configured (updated)")
+
+    // And the address to give to connect is named when none was typed
+    expect(screen.includes("your browser's address bar")).toBe(
+      !("CONSOLE_ORIGIN" in typed),
+    )
+    expect(screen).toContain(
+      "CONSOLE_ORIGIN" in typed
+        ? `connect ${typed.CONSOLE_ORIGIN} --agent cursor`
+        : "`connect` uses CONSOLE_ORIGIN or http://localhost:9000.",
+    )
 
     // And that is what is written
     const config = JSON.parse(readFileSync(path, "utf8")) as {

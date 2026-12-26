@@ -248,8 +248,8 @@ export const runSetup = async (): Promise<number> => {
       )
       if (!consoleUrl) {
         out(
-          "  For a remote Web Console, insert its URL right after `connect`.\n" +
-            `  Otherwise, \`connect\` uses CONSOLE_ORIGIN or the local default (${DEFAULT_CONSOLE_ORIGIN}) without prompting.\n\n`,
+          "  Add the address from your browser's address bar right after `connect`, because each address has its own tabs, notebooks and chats.\n" +
+            `  Without one, \`connect\` uses CONSOLE_ORIGIN or ${DEFAULT_CONSOLE_ORIGIN}.\n\n`,
         )
       }
       if (DISTRIBUTION_CHANNEL === "standalone") {

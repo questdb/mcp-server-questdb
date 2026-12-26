@@ -91,7 +91,8 @@ describe("parseConnectOptions", () => {
     expect(options.workspace).toMatch(
       /[/\\]\.questdb[/\\]mcp-server[/\\]workspace$/,
     )
-    expect(options.consoleUrl).toBe("http://127.0.0.1:9000")
+    expect(options.consoleUrl).toBe("http://localhost:9000")
+    expect(options.isDefaultConsoleUrl).toBe(true)
     expect(options.openBrowser).toBe(true)
   })
 
@@ -104,10 +105,14 @@ describe("parseConnectOptions", () => {
     const fromEnv = connectOptionsOf([], {
       CONSOLE_ORIGIN: "http://localhost:9000/",
     })
+    const ipv6 = connectOptionsOf(["http://[::1]:9000"])
 
     // Then
     expect(fromArgument.consoleUrl).toBe("https://questdb.acme.io/console")
+    expect(fromArgument.isDefaultConsoleUrl).toBe(false)
     expect(fromEnv.consoleUrl).toBe("http://localhost:9000")
+    expect(fromEnv.isDefaultConsoleUrl).toBe(false)
+    expect(ipv6.consoleUrl).toBe("http://[::1]:9000")
   })
 
   it("rejects a console URL that is not a web address, and a second one", () => {
@@ -782,7 +787,7 @@ describe("connectUsage", () => {
     // Then
     for (const text of [
       "npx @questdb/mcp-server-questdb connect [console-url] [options]",
-      "Default console-url: $CONSOLE_ORIGIN, or http://127.0.0.1:9000",
+      "Default console-url: $CONSOLE_ORIGIN, or http://localhost:9000",
       "--agent <name>",
       "claude, codex, cursor, agy, opencode, pi, copilot, gemini.",
       "Asks when left out.",

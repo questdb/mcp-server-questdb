@@ -671,7 +671,11 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
   })
 
   // `connect` with the scripted fake agent, until it prints its pairing link.
-  const startConnect = async (name: string) => {
+  const startConnect = async (
+    name: string,
+    consoleArgs: string[] = ["http://127.0.0.1:9000"],
+    env: NodeJS.ProcessEnv = {},
+  ) => {
     const home = join(dir, `connect-${name}`)
     mkdirSync(home)
     const pidFile = join(home, "agent-pids")
@@ -680,7 +684,7 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
       [
         bundlePath,
         "connect",
-        "http://127.0.0.1:9000",
+        ...consoleArgs,
         "--agent-command",
         `${process.execPath} ${FAKE_AGENT}`,
         "--no-open",
@@ -693,6 +697,7 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
           ...isolatedEnv(home),
           QUESTDB_MCP_SERVER_HOME: join(home, "mcp-server"),
           FAKE_AGENT_PID_FILE: pidFile,
+          ...env,
         },
         stdio: ["ignore", "ignore", "pipe"],
       },
@@ -732,8 +737,48 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
       )
       return pid > 0 ? pid : null
     })
-    return { child, exited, link, agentPid }
+    return { child, exited, link, agentPid, printed: () => stderr }
   }
+
+  it.each([
+    ["no address", [], {}, "http://localhost:9000", true],
+    [
+      "an argument",
+      ["http://127.0.0.1:9000"],
+      {},
+      "http://127.0.0.1:9000",
+      false,
+    ],
+    [
+      "CONSOLE_ORIGIN",
+      [],
+      { CONSOLE_ORIGIN: "http://localhost:9000" },
+      "http://localhost:9000",
+      false,
+    ],
+  ])(
+    "connect with %s links to the console, and asks for the browser's address only without one",
+    async (name, consoleArgs, env, origin, asks) => {
+      // When
+      const connection = await startConnect(
+        `address-${name.replace(" ", "-")}`,
+        consoleArgs,
+        env,
+      )
+      const text = await waitUntil(() =>
+        connection.printed().includes("Press Ctrl+C to stop.")
+          ? connection.printed()
+          : null,
+      )
+      connection.child.kill("SIGTERM")
+      await connection.exited
+
+      // Then
+      expect(connection.link.origin).toBe(origin)
+      expect(text.includes("your browser's address bar")).toBe(asks)
+    },
+    30_000,
+  )
 
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     it(`connect stops its agent and exits cleanly on ${signal}`, async () => {

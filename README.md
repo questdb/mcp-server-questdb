@@ -24,6 +24,10 @@ build dashboards with it there.
 npx @questdb/mcp-server-questdb connect https://questdb.example.com
 ```
 
+Use the address from your browser's address bar. Each address has its own tabs,
+notebooks and chats, so `http://localhost:9000` and `http://127.0.0.1:9000` show
+different ones.
+
 `connect` needs a QuestDB whose Web Console supports agent chat, newer than
 Web Console 2.0.7. If the agent does not work in the AI Assistant a few
 seconds after the console connects, `connect` tells you what to do: accept the
@@ -98,7 +102,7 @@ session on the next message.
 
 | Argument                  | Description                                                                                                         |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `[console-url]`           | The Web Console's address. Default: `$CONSOLE_ORIGIN`, or `http://127.0.0.1:9000`.                                  |
+| `[console-url]`           | The Web Console's address. Default: `$CONSOLE_ORIGIN`, or `http://localhost:9000`.                                  |
 | `--agent <name>`          | The agent to run, from the table above. Asks when left out.                                                         |
 | `--workspace <dir>`       | The folder the agent works in. Default: `~/.questdb/mcp-server/workspace`.                                          |
 | `--agent-command "<cmd>"` | Advanced: run another ACP agent instead, named with `--agent-name <name>`. A relative path starts at the workspace. |
@@ -209,7 +213,7 @@ binary you run: a bundle writes file-path configs; npx writes npx configs.
 
 | Label                 | Value                                   | Default Value                                   | Description                                                                                                                                                                                                                                                |
 | --------------------- | --------------------------------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CONSOLE_ORIGIN`      | origin URL                              | selected during pairing                         | QuestDB Web Console origin. `127.0.0.1` and `localhost` are interchangeable.                                                                                                                                                                               |
+| `CONSOLE_ORIGIN`      | origin URL                              | selected during pairing                         | QuestDB Web Console origin, from your browser's address bar. The MCP server accepts a console at `localhost` for `127.0.0.1` and the other way round, but each has its own tabs, notebooks and chats.                                                      |
 | `MCP_BRIDGE_PORT`     | `1`–`65535`                             | auto-allocated                                  | Sets a fixed port for the MCP server. It binds the port on the first pairing attempt. If the port is taken, pairing returns a `bridge_bind_failed` error.                                                                                                  |
 | `LOG_PATH`            | file path                               | `~/.questdb/mcp-server/logs/<ISO-ts>-<pid>.log` | Override the log file location. It must be a regular file you own, not a link, and the server makes it private (mode `0600`). Otherwise the server logs to the default folder and prints a warning. `/dev/null` (`NUL` on Windows) turns the log file off. |
 | `LOG_LEVEL`           | `ERROR` / `WARN` / `INFO` / `DEBUG`     | `INFO`                                          | `DEBUG` adds heartbeats and full tool payloads.                                                                                                                                                                                                            |

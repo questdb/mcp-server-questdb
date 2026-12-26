@@ -413,6 +413,12 @@ export const runConnect = async (
     `  Version:   ${BRIDGE_PACKAGE} v${MCP_BRIDGE_VERSION}`,
     `  Log file:  ${logFile ?? "off"}`,
     "",
+    ...(options.isDefaultConsoleUrl
+      ? [
+          "If you use the Web Console at another address, run `connect` with that address from your browser's address bar, because each address has its own tabs, notebooks and chats.",
+          "",
+        ]
+      : []),
     options.openBrowser
       ? "A Web Console tab should open. If it does not, open this link:"
       : `Open this link to connect ${label} to the Web Console:`,

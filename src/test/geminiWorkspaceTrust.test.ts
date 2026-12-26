@@ -231,6 +231,7 @@ describe("Gemini connect preflight", () => {
           agent: { kind: "preset", id: "gemini" },
           workspace,
           consoleUrl: "http://localhost:9000",
+          isDefaultConsoleUrl: false,
           pinnedPort: null,
           openBrowser: true,
         },
