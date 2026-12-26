@@ -2,10 +2,11 @@ import { homedir } from "node:os"
 import { delimiter, isAbsolute, join, resolve, sep } from "node:path"
 
 // A path the user wrote in an option or a variable. A shell keeps a leading ~
-// inside quotes or after `=`, so it is expanded here.
+// inside quotes or after `=`, so it is expanded here. Without `base`, a relative
+// path starts at the current folder, which only then has to exist.
 export const resolveUserPath = (
   path: string,
-  base = process.cwd(),
+  base = "",
   home = homedir(),
 ): string =>
   resolve(

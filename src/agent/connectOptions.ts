@@ -188,7 +188,7 @@ const resolveAgentChoice = (
 export const parseConnectOptions = (
   args: string[],
   env: NodeJS.ProcessEnv,
-  cwd: string,
+  cwd?: string,
 ): ConnectOptionsResult => {
   let parsed
   try {

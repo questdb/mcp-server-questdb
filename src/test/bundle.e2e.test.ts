@@ -1,4 +1,9 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process"
+import {
+  execFile,
+  spawn,
+  spawnSync,
+  type ChildProcess,
+} from "node:child_process"
 import {
   existsSync,
   mkdirSync,
@@ -366,6 +371,51 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     expect(usage).not.toMatch(/\bstart\b|bridge/)
     expect(stdout).not.toContain("UNRELATED SENTINEL README")
     expect(stdout).not.toContain("npx @questdb/mcp-server-questdb setup")
+  })
+
+  it.each([
+    [["--version"], MCP_BRIDGE_VERSION],
+    [["--help"], "connect [console-url] [options]"],
+    [["connect", "--help"], "connect [console-url] [options]"],
+    [["start"], `"version":"${MCP_BRIDGE_VERSION}"`],
+  ])("runs %j in a folder that was deleted", (args, expected) => {
+    // Given a working folder that is gone before the bundle starts
+    const folder = mkdtempSync(join(dir, "deleted-"))
+    const initialize = {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "e2e", version: "0" },
+      },
+    }
+
+    // When
+    const { status, stdout, stderr } = spawnSync(
+      "/bin/sh",
+      [
+        "-c",
+        'cd "$1" && /bin/rmdir "$1" && shift && exec "$@"',
+        "sh",
+        folder,
+        process.execPath,
+        bundlePath,
+        ...args,
+      ],
+      {
+        env: isolatedEnv(join(dir, "home-deleted-folder")),
+        input: `${JSON.stringify(initialize)}\n`,
+        encoding: "utf8",
+        timeout: 15_000,
+      },
+    )
+
+    // Then
+    expect(stderr).not.toContain("uv_cwd")
+    expect(stdout).toContain(expected)
+    expect(status).toBe(0)
   })
 
   it("unknown commands render a standalone help hint", async () => {

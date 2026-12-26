@@ -14,10 +14,7 @@ import { parseCli, parsePort } from "./cli.js"
 import { Logger } from "./logger.js"
 import { writeSync } from "node:fs"
 import { toolDeadlineMs } from "./toolDeadlines.js"
-import {
-  connectUsage,
-  parseConnectOptions,
-} from "./agent/connectOptions.js"
+import { connectUsage, parseConnectOptions } from "./agent/connectOptions.js"
 
 // How the user invokes us, rendered per distribution channel: the npm install
 // goes through npx; the standalone bundle is a file run with node.
@@ -26,7 +23,10 @@ const LAUNCH =
     ? `node ${commandArg(selfPath())}`
     : `npx ${BRIDGE_PACKAGE}`
 
-const USAGE = `Connect your coding agent to the QuestDB Web Console.
+// Built only when it is printed: it reads the user's folders, which the MCP
+// server can start without.
+const helpText =
+  (): string => `Connect your coding agent to the QuestDB Web Console.
 
 ${connectUsage(LAUNCH)}
 Or let your coding agent work from your terminal:
@@ -51,8 +51,6 @@ const writeFd = (fd: number, text: string): void => {
     /* nothing actionable if the output target rejects the write */
   }
 }
-
-const helpText = (): string => USAGE
 
 // Parse argv before any logger/server side effects so --version and --help
 // stay pure (no log file, no port allocation) and exit immediately.
@@ -81,7 +79,7 @@ if (cli.kind === "upgrade") {
 }
 
 if (cli.kind === "connect") {
-  const parsed = parseConnectOptions(cli.args, process.env, process.cwd())
+  const parsed = parseConnectOptions(cli.args, process.env)
   if (parsed.kind === "help") {
     writeFd(process.stdout.fd, connectUsage(LAUNCH))
     process.exit(0)
@@ -196,7 +194,8 @@ const main = async (logger: Logger) => {
 
   log("INFO", `${BRIDGE_PACKAGE} v${MCP_BRIDGE_VERSION}`)
   log("INFO", `ws server: deferred until first pairing`)
-  if (consoleOrigin) log("INFO", `console origin: ${new URL(consoleOrigin).origin}`)
+  if (consoleOrigin)
+    log("INFO", `console origin: ${new URL(consoleOrigin).origin}`)
   log("INFO", `log file: ${logger.getFilePath() ?? "(disabled — stderr only)"}`)
   log("INFO", `log level: ${logger.getLevelName()}`)
 
