@@ -66,10 +66,11 @@ const cursorProblem = (output: string): string | null =>
     : "Your Cursor CLI is too old to work with the QuestDB Web Console. Update it with `cursor-agent update`, then run the connect command again."
 
 // Before 0.68.0, Gemini CLI still sends a reopened session's old history after
-// it answered session/load, so it would show up in the next reply. The nightly
-// builds of 0.67.0 got the fix on 2026-11-04, so a nightly's date tells.
-const GEMINI_MIN_MINOR = 68
-const GEMINI_MIN_NIGHTLY = 20261104
+// it answered session/load, so it would show up in the next reply. 0.68 and
+// 0.69 do not load the QuestDB tools on Node.js 26. A nightly build can be older
+// than the release it is named after, so its date tells.
+const GEMINI_MIN_MINOR = 70
+const GEMINI_MIN_NIGHTLY = 20261120
 
 const geminiProblem = (output: string): string | null => {
   const match =

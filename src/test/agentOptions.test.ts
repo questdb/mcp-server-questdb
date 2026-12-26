@@ -2027,11 +2027,14 @@ describe.skipIf(process.platform === "win32")("the Gemini preset", () => {
   it.each([
     "0.61.0",
     "0.67.0",
-    "0.67.0-preview.0",
-    "0.67.0-nightly.20261103.g0ac57c029",
+    "0.67.0-nightly.20261104.g89e9d25d6",
+    "0.68.0",
+    "0.69.0",
+    "0.69.0-preview.0",
+    "0.71.0-nightly.20261119.g0000000",
     "0.9.0",
   ])("asks to update Gemini CLI %s", async (version) => {
-    // Given a Gemini CLI that replays old history after session/load
+    // Given
     installGemini(`echo ${version}`)
 
     // When
@@ -2039,17 +2042,14 @@ describe.skipIf(process.platform === "win32")("the Gemini preset", () => {
 
     // Then
     await expect(resolving).rejects.toThrow(
-      `Your Gemini CLI is version ${version}, but the QuestDB Web Console needs 0.68.0 or later. Update it, for example with \`npm install -g @google/gemini-cli@latest\`, then run the connect command again.`,
+      `Your Gemini CLI is version ${version}, but the QuestDB Web Console needs 0.70.0 or later. Update it, for example with \`npm install -g @google/gemini-cli@latest\`, then run the connect command again.`,
     )
   })
 
   it.each([
-    ["0.68.0", "echo 0.68.0"],
-    ["0.68.0-preview.0", "echo 0.68.0-preview.0"],
-    [
-      "the first nightly with the fix",
-      "echo 0.67.0-nightly.20261104.g89e9d25d6",
-    ],
+    ["0.70.0", "echo 0.70.0"],
+    ["0.70.0-preview.0", "echo 0.70.0-preview.0"],
+    ["nightly of 2026-11-20", "echo 0.71.0-nightly.20261120.gd4cb1713f"],
     [
       "0.71.1 after a warning",
       "echo 'Warning: node 0.1.2 is old'; echo 0.71.1",
