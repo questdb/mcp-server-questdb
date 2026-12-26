@@ -223,8 +223,6 @@ type ActiveTurn = {
   cancellation: AbortController
   // Ends the turn when the agent does not (see endOverdueTurn).
   stopTimer?: ReturnType<typeof setTimeout>
-  // Waits for the process of an overdue chat to end.
-  isHeld?: boolean
   // Gemini starts a new message when it retries an interrupted stream.
   geminiAttempt?: number
   replayError?: "expired" | "overflow"
@@ -432,7 +430,8 @@ export class AgentChat implements AgentChannel {
   private freshProcessNeeded = false
   private pendingQuestions = new Map<string, PendingQuestion>()
   private browserAttached = false
-  // Wakes the messages that wait for a console page or an overdue chat.
+  // Wakes the messages that wait for a console page, or for the message before
+  // them to end.
   private waiting: (() => void)[] = []
   private outbox: BufferedMessage[] = []
   private outboxBytes = 0
@@ -1374,14 +1373,10 @@ export class AgentChat implements AgentChannel {
     }
     this.activeTurns.set(conversationId, turn)
     try {
-      // Once an overdue chat has a next message, every new message waits, or
-      // the process would never be free to end.
-      while ([...this.overdue].some((id) => this.activeTurns.has(id))) {
-        turn.isHeld = true
+      while (this.overdue.has(conversationId)) {
         await new Promise<void>((resolve) => this.waiting.push(resolve))
         if (ended()) return
       }
-      turn.isHeld = false
       const opening = this.openingFor(conversationId)
       const session = await unlessStopped(opening, opening.session, signal)
       if (ended() || !session) return
@@ -1607,7 +1602,7 @@ export class AgentChat implements AgentChannel {
       this.overdue.size > 0 &&
       this.restartCount === 0 &&
       !this.processes.perConversation &&
-      [...this.activeTurns.values()].every((turn) => turn.isHeld)
+      [...this.activeTurns.keys()].every((id) => this.overdue.has(id))
     )
       void this.restart()
   }

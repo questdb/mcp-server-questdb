@@ -4366,42 +4366,39 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
     },
   )
 
-  it("lets the messages of other chats finish before it ends the process they share", async () => {
+  it("holds only its own chat's next message until the other chats are done", async () => {
     // Given a stopped message that hangs beside one of another chat
     const { chat, outbox, pids, finish } = await startHanging({}, ["busy"])
     stop(chat)
     await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
     expect(endOf(outbox, "c1-hang")).toHaveLength(1)
 
-    // When a new chat, the stopped chat and another new chat send a message
-    prompt(chat, "before", "hello")
-    await isAnswered(outbox, "before-hello")
+    // When the stopped chat and then a new chat send a message
     prompt(chat, "c1", "hello")
-    prompt(chat, "after", "hello")
-    await settle()
+    prompt(chat, "new", "hello")
 
-    // Then nothing runs beside the message that hangs, and the other goes on
+    // Then the new chat has its answer, and only the stopped chat waits
+    await isAnswered(outbox, "new-hello")
     expect(dispatchedTurns(outbox).sort()).toEqual([
-      "before-hello",
       "busy-question",
       "c1-hang",
+      "new-hello",
     ])
     expect(endOf(outbox, "busy-question")).toEqual([])
-    expect(pids().filter(isRunning)).toHaveLength(1)
+    expect(pids().map(isRunning)).toEqual([true])
 
-    // And once that one has its answer, a new process answers those that wait
+    // And once the other chat has its answer, a new process answers it
     finish("busy")
     await isAnswered(outbox, "busy-question")
     await isAnswered(outbox, "c1-hello")
-    await isAnswered(outbox, "after-hello")
     const events = outbox.flatMap((msg) =>
       msg.type === "agent_turn_end"
         ? [`${msg.turnId} ended`]
         : dispatchedTurns([msg]),
     )
-    const busyEnded = events.indexOf("busy-question ended")
-    expect(events.indexOf("c1-hello")).toBeGreaterThan(busyEnded)
-    expect(events.indexOf("after-hello")).toBeGreaterThan(busyEnded)
+    expect(events.indexOf("c1-hello")).toBeGreaterThan(
+      events.indexOf("busy-question ended"),
+    )
     expect(pids()).toHaveLength(2)
     expect(pids().map(isRunning)).toEqual([false, true])
   })
@@ -4429,25 +4426,73 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
     },
   )
 
-  it("ends a waiting message at once when it is stopped, and lets the others go", async () => {
-    // Given messages of two chats that wait for a third
-    const { chat, outbox, finish } = await startHanging({}, ["busy"])
+  it.each(["Stop", "a page reload"])(
+    "ends a waiting message at once on %s, and lets the next one wait",
+    async (how) => {
+      // Given a message that waits for another chat past the limit
+      const { chat, outbox, pids, finish } = await startHanging({}, ["busy"])
+      stop(chat)
+      await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
+      prompt(chat, "c1", "hello")
+      await settle()
+
+      // When it is stopped too, and the chat sends another
+      if (how === "Stop") stop(chat)
+      else chat.onBrowserAttached(false)
+      prompt(chat, "c1", "again")
+      await settle()
+
+      // Then the first never reached the agent, and the next waits as well
+      expect(endOf(outbox, "c1-hello")).toEqual([
+        expect.objectContaining({ stopReason: "cancelled", dispatched: false }),
+      ])
+      if (how === "Stop") {
+        expect(dispatchedTurns(outbox)).not.toContain("c1-again")
+        finish("busy")
+      }
+      await isAnswered(outbox, "c1-again")
+      expect(dispatchedTurns(outbox)).not.toContain("c1-hello")
+      expect(pids().map(isRunning)).toEqual([false, true])
+    },
+  )
+
+  it("answers two chats past the limit once no other chat is busy", async () => {
+    // Given two stopped messages that hang, beside one of another chat
+    const { chat, outbox, pids, finish } = await startHanging({}, ["busy"])
+    prompt(chat, "c2", "hang")
+    await vi.waitFor(() => expect(replyText(outbox, "c2")).toBe("working"))
+    stop(chat)
+    stop(chat, "c2")
+    await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
+
+    // When both chats send a message, and the other chat is answered
+    prompt(chat, "c1", "hello")
+    prompt(chat, "c2", "hello")
+    await settle()
+    expect(pids().map(isRunning)).toEqual([true])
+    finish("busy")
+
+    // Then a new process answers both
+    await isAnswered(outbox, "busy-question")
+    await isAnswered(outbox, "c1-hello")
+    await isAnswered(outbox, "c2-hello")
+    expect(pids().map(isRunning)).toEqual([false, true])
+  })
+
+  it("answers messages sent while the process of a stopped chat ends", async () => {
+    // Given a stopped message past the limit, whose process is being ended
+    const { chat, outbox, pids } = await startHanging()
     stop(chat)
     await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
+
+    // When its chat and a new chat send a message at once
     prompt(chat, "c1", "hello")
-    prompt(chat, "after", "hello")
-    await settle()
+    prompt(chat, "new", "hello")
 
-    // When the one of the stopped chat is stopped too
-    stop(chat)
-
-    // Then it never reached the agent, and the other is answered
-    expect(endOf(outbox, "c1-hello")).toEqual([
-      expect.objectContaining({ stopReason: "cancelled", dispatched: false }),
-    ])
-    await isAnswered(outbox, "after-hello")
-    finish("busy")
-    await isAnswered(outbox, "busy-question")
+    // Then one new process answers both
+    await isAnswered(outbox, "c1-hello")
+    await isAnswered(outbox, "new-hello")
+    expect(pids().map(isRunning)).toEqual([false, true])
   })
 
   it.each(["is started again", "exits", "is shut down"])(
@@ -4486,21 +4531,29 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
     },
   )
 
-  it("answers a waiting message when the shared process exits", async () => {
-    // Given a message that waits for another chat past the limit
-    const { chat, outbox, pids } = await startHanging({}, ["busy"])
-    stop(chat)
-    await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
-    prompt(chat, "c1", "hello")
-    await settle()
+  it.each(["exits", "is started again"])(
+    "answers a waiting message when the shared process %s",
+    async (event) => {
+      // Given a message that waits for another chat past the limit
+      const { chat, outbox, pids } = await startHanging({}, ["busy"])
+      stop(chat)
+      await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
+      prompt(chat, "c1", "hello")
+      await settle()
 
-    // When the process exits
-    process.kill(pids()[0], "SIGKILL")
+      // When the process exits or the user starts the agent again
+      if (event === "exits") process.kill(pids()[0], "SIGKILL")
+      else
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_restart",
+        })
 
-    // Then a new one answers it
-    await isAnswered(outbox, "c1-hello")
-    expect(pids()).toHaveLength(2)
-  })
+      // Then a new one answers it
+      await isAnswered(outbox, "c1-hello")
+      expect(pids()).toHaveLength(2)
+    },
+  )
 })
 
 describe("AcpAgentProcess", () => {
