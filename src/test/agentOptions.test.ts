@@ -861,16 +861,23 @@ describe("connectUsage", () => {
 })
 
 describe("toolDeadlineMs", () => {
-  it("returns extended deadlines only for long-running tools and defaults safely for others and prototype keys", () => {
-    expect(toolDeadlineMs("run_cell")).toBe(300_000)
-    expect(toolDeadlineMs("run_query")).toBe(300_000)
-    expect(toolDeadlineMs("apply_notebook_state")).toBe(300_000)
-    expect(toolDeadlineMs("list_cells")).toBe(15_000)
-    expect(toolDeadlineMs("get_notebook_state")).toBe(15_000)
-    expect(toolDeadlineMs("unknown_tool")).toBe(15_000)
-    expect(toolDeadlineMs("toString")).toBe(15_000)
-    expect(toolDeadlineMs("constructor")).toBe(15_000)
-    expect(toolDeadlineMs("__proto__")).toBe(15_000)
+  it.each(["add_cell", "run_cell", "run_query", "apply_notebook_state"])(
+    "gives %s, which can wait for the user's queries, 300 seconds",
+    (tool) => {
+      expect(toolDeadlineMs(tool)).toBe(300_000)
+    },
+  )
+
+  it.each([
+    "update_cell",
+    "set_cell_mode",
+    "get_cell_image",
+    "get_notebook_state",
+    "unknown_tool",
+    "toString",
+    "__proto__",
+  ])("gives %s 15 seconds", (tool) => {
+    expect(toolDeadlineMs(tool)).toBe(15_000)
   })
 })
 

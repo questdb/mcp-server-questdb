@@ -1,12 +1,11 @@
-const PER_TOOL_TIMEOUT_MS: Record<string, number> = {
-  run_cell: 300_000,
-  run_query: 300_000,
-  apply_notebook_state: 300_000,
-}
-
-const DEFAULT_TOOL_TIMEOUT_MS = 15_000
+// The tools that return only after the queries they run. A chart or an
+// auto-refresh runs its queries after its tool has returned.
+const QUERY_RUNNING_TOOLS = new Set([
+  "add_cell",
+  "apply_notebook_state",
+  "run_cell",
+  "run_query",
+])
 
 export const toolDeadlineMs = (toolName: string): number =>
-  Object.hasOwn(PER_TOOL_TIMEOUT_MS, toolName)
-    ? PER_TOOL_TIMEOUT_MS[toolName]
-    : DEFAULT_TOOL_TIMEOUT_MS
+  QUERY_RUNNING_TOOLS.has(toolName) ? 300_000 : 15_000
