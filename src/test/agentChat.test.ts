@@ -4369,15 +4369,12 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
       if (how === "a page that stays away") chat.onBrowserAttached(false)
       stop(chat)
 
-      // Then it goes on until the limit, and a next message is refused
-      prompt(chat, "c1", "too early")
+      // Then it goes on until the limit, and a next message waits
+      prompt(chat, "c1", "hello")
+      await settle()
       expect(endOf(outbox, "c1-hang")).toEqual([])
-      expect(endOf(outbox, "c1-too early")).toEqual([
-        {
-          outcome: "failed",
-          error: "The agent is still answering the previous message.",
-        },
-      ])
+      expect(endOf(outbox, "c1-hello")).toEqual([])
+      expect(dispatchedTurns(outbox)).not.toContain("c1-hello")
       outbox.length = 0
       await vi.advanceTimersByTimeAsync(1)
       expect(endOf(outbox, "c1-hang")).toEqual([
@@ -4391,7 +4388,6 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
       ])
 
       // And the next message is answered once the old process has ended
-      prompt(chat, "c1", "hello")
       await isAnswered(outbox, "c1-hello")
       expect(replyText(outbox, "c1")).toBe("echo:hello")
       expect(hanging.filter(isRunning)).toHaveLength(
@@ -4400,6 +4396,131 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
       expect(
         outbox.filter((msg) => msg.type === "agent_status").at(-1),
       ).toEqual(expect.objectContaining({ state: "ready", error: null }))
+    },
+  )
+
+  it.each([
+    ["let go", false, 1],
+    ["let go with an error", false, 1],
+    ["exits", false, 2],
+    ["exits", true, 2],
+    ["is started again", false, 2],
+    ["is started again", true, 2],
+  ])(
+    "answers a message sent after Stop once the stopped one ends before the limit: %s (own process: %s)",
+    async (how, processPerConversation, processes) => {
+      // Given a stopped message that the agent did not end yet
+      const { chat, outbox, pids } = await startHanging({
+        processPerConversation,
+      })
+      stop(chat)
+
+      // When the chat sends the next one, and the old one ends
+      prompt(chat, "c1", "hello")
+      await settle()
+      expect(endOf(outbox, "c1-hello")).toEqual([])
+      expect(dispatchedTurns(outbox)).toEqual(["c1-hang"])
+      if (how === "is started again")
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_restart",
+        })
+      else if (how === "exits") process.kill(pids()[0], "SIGKILL")
+      else prompt(chat, "other", how)
+
+      // Then the next message is answered after it, and the limit ends nothing
+      await isAnswered(outbox, "c1-hello")
+      await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
+      expect(
+        outbox.flatMap((msg) =>
+          msg.type === "agent_turn_end" && msg.conversationId === "c1"
+            ? [msg.turnId]
+            : [],
+        ),
+      ).toEqual(["c1-hang", "c1-hello"])
+      expect(replyText(outbox, "c1")).toBe("workingecho:hello")
+      expect(isRunning(pids()[0])).toBe(processes === 1)
+      if (!processPerConversation) expect(pids()).toHaveLength(processes)
+    },
+  )
+
+  it.each([
+    [
+      "Stop",
+      { outcome: "completed", stopReason: "cancelled", dispatched: false },
+    ],
+    [
+      "a page reload",
+      { outcome: "completed", stopReason: "cancelled", dispatched: false },
+    ],
+    [
+      "a page that stays away",
+      {
+        outcome: "failed",
+        error:
+          "The reply expired while the Console was disconnected. Please retry.",
+      },
+    ],
+    ["a shutdown", { outcome: "failed", error: "The coding agent stopped." }],
+  ])(
+    "ends a message that waits for a stopped one at once on %s",
+    async (how, result) => {
+      // Given a message that waits for a stopped one, which refuses another
+      const { chat, outbox } = await startHanging()
+      stop(chat)
+      prompt(chat, "c1", "hello")
+      prompt(chat, "c1", "too many")
+      expect(endOf(outbox, "c1-too many")).toEqual([
+        {
+          outcome: "failed",
+          error: "The agent is still answering the previous message.",
+        },
+      ])
+      // The console repeats a Stop that it cannot be sure arrived
+      chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_cancel",
+        conversationId: "c1",
+        turnId: "c1-hang",
+      })
+      await settle()
+      expect(endOf(outbox, "c1-hang")).toEqual([])
+      expect(endOf(outbox, "c1-hello")).toEqual([])
+
+      // When it is ended too
+      if (how === "Stop") {
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_cancel",
+          conversationId: "c1",
+          turnId: "c1-hello",
+        })
+      } else if (how === "a page reload") chat.onBrowserAttached(false)
+      else if (how === "a shutdown") await chat.stop()
+      else {
+        chat.onBrowserDetached()
+        await vi.advanceTimersByTimeAsync(DETACHED_GRACE_MS)
+        chat.onBrowserAttached(true)
+      }
+
+      // Then it never reached the agent, and only it has ended
+      expect(endOf(outbox, "c1-hello")).toEqual([
+        expect.objectContaining(result),
+      ])
+      if (how === "a shutdown") {
+        expect(endOf(outbox, "c1-hang")).toHaveLength(1)
+        return
+      }
+      expect(endOf(outbox, "c1-hang")).toEqual([])
+
+      // And the next one waits as well, until the agent ends the stopped one
+      prompt(chat, "c1", "again")
+      await settle()
+      expect(endOf(outbox, "c1-again")).toEqual([])
+      prompt(chat, "other", "let go")
+      await isAnswered(outbox, "c1-again")
+      expect(dispatchedTurns(outbox)).not.toContain("c1-hello")
+      expect(endOf(outbox, "c1-hello")).toHaveLength(1)
     },
   )
 
@@ -4760,8 +4881,8 @@ describe("AgentChat while the console is away", () => {
     vi.useRealTimers()
   })
 
-  const startStreaming = async () => {
-    const harness = await startChat()
+  const startStreaming = async (launch: Partial<AgentLaunch> = {}) => {
+    const harness = await startChat({ launch })
     setEffort(harness.chat)
     prompt(harness.chat, "c1", "slow")
     await vi.waitFor(() => {
@@ -5310,6 +5431,38 @@ describe("AgentChat while the console is away", () => {
     )
     expect(next.result).toMatchObject({ outcome: "completed" })
   })
+
+  it.each([false, true])(
+    "answers a message sent right after Stop once the agent has ended the stopped one (own process: %s)",
+    async (processPerConversation) => {
+      // Given a turn that streams until it is stopped
+      const { chat, outbox } = await startStreaming({ processPerConversation })
+
+      // When the user stops it and sends the next message at once
+      chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_cancel",
+        conversationId: "c1",
+        turnId: "c1-slow",
+      })
+      prompt(chat, "c1", "hello")
+
+      // Then it is answered after the stopped one has ended
+      await vi.waitFor(() =>
+        expect(
+          outbox.flatMap((msg) =>
+            msg.type === "agent_turn_end"
+              ? [[msg.turnId, msg.result.outcome]]
+              : [],
+          ),
+        ).toEqual([
+          ["c1-slow", "completed"],
+          ["c1-hello", "completed"],
+        ]),
+      )
+      expect(replyText(outbox, "c1")).toMatch(/^\.+echo:hello$/)
+    },
+  )
 
   it("refuses a second message in a conversation while its turn runs", async () => {
     // Given a turn that streams until it is stopped

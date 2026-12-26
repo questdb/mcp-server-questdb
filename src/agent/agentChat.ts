@@ -84,6 +84,14 @@ const INCOMPLETE_REPLY =
 
 export const MISSING_TOOLS_HINT = `Check its settings for the MCP server ${QUESTDB_MCP_SERVER_NAME}, then run connect again.`
 
+// For a message the agent never got.
+const STOPPED_BEFORE_SENT: AgentTurnResult = {
+  outcome: "completed",
+  stopReason: "cancelled",
+  usage: null,
+  dispatched: false,
+}
+
 const CANCELLED_PERMISSION: acp.RequestPermissionResponse = {
   outcome: { outcome: "cancelled" },
 }
@@ -223,6 +231,9 @@ type ActiveTurn = {
   cancellation: AbortController
   // Ends the turn when the agent does not (see endOverdueTurn).
   stopTimer?: ReturnType<typeof setTimeout>
+  // The chat's next message, sent while the agent still ends this stopped one.
+  // It takes over once this turn has ended (see endTurn).
+  next?: ActiveTurn
   // Gemini starts a new message when it retries an interrupted stream.
   geminiAttempt?: number
   replayError?: "expired" | "overflow"
@@ -599,7 +610,8 @@ export class AgentChat implements AgentChannel {
     this.stopped = true
     if (this.graceTimer) clearTimeout(this.graceTimer)
     this.graceTimer = null
-    for (const [conversationId, turn] of [...this.activeTurns]) {
+    // Not a copy: a next message that takes over is ended here too.
+    for (const [conversationId, turn] of this.activeTurns) {
       turn.cancellation.abort()
       this.endTurn(conversationId, {
         outcome: "failed",
@@ -1362,7 +1374,8 @@ export class AgentChat implements AgentChannel {
     // The model and effort chosen when the message was sent: a later change,
     // like one from another tab, applies to the next message.
     const desired = this.settings
-    if (this.activeTurns.has(conversationId)) {
+    const previous = this.activeTurns.get(conversationId)
+    if (previous && (!previous.cancellation.signal.aborted || previous.next)) {
       this.sendTurnEnd(conversationId, turnId, {
         outcome: "failed",
         error: "The agent is still answering the previous message.",
@@ -1380,15 +1393,21 @@ export class AgentChat implements AgentChannel {
     }
     const { signal } = turn.cancellation
     // Stop ends a turn that is not sent yet at once (see cancelTurn).
-    const ended = () =>
-      this.stopped || this.activeTurns.get(conversationId) !== turn
+    const ended = () => {
+      const active = this.activeTurns.get(conversationId)
+      return this.stopped || (active !== turn && active?.next !== turn)
+    }
     const checkSession = (session: LiveSession) => {
       if (this.sessions.get(conversationId) !== session) throw agentStopped()
       this.checkTools(session, this.routeByConversation.get(conversationId))
     }
-    this.activeTurns.set(conversationId, turn)
+    if (previous) previous.next = turn
+    else this.activeTurns.set(conversationId, turn)
     try {
-      while (this.overdue.has(conversationId)) {
+      while (
+        this.activeTurns.get(conversationId) !== turn ||
+        this.overdue.has(conversationId)
+      ) {
         await new Promise<void>((resolve) => this.waiting.push(resolve))
         if (ended()) return
       }
@@ -1551,14 +1570,22 @@ export class AgentChat implements AgentChannel {
     turnId?: string,
   ): void {
     const turn = this.activeTurns.get(conversationId)
+    const next = turn?.next
+    if (next && (turnId === undefined || turnId === next.turnId)) {
+      turn.next = undefined
+      this.sendTurnEnd(
+        conversationId,
+        next.turnId,
+        reason === "expired"
+          ? { outcome: "failed", error: EXPIRED_REPLY }
+          : STOPPED_BEFORE_SENT,
+      )
+      this.wakeWaiting()
+      return
+    }
     if (!turn || (turnId !== undefined && turn.turnId !== turnId)) {
       if (reason !== "expired" && turnId !== undefined) {
-        this.sendTurnEnd(conversationId, turnId, {
-          outcome: "completed",
-          stopReason: "cancelled",
-          usage: null,
-          dispatched: false,
-        })
+        this.sendTurnEnd(conversationId, turnId, STOPPED_BEFORE_SENT)
       }
       return
     }
@@ -1577,12 +1604,7 @@ export class AgentChat implements AgentChannel {
     }
     // The message has not reached the agent, and starting it or opening its
     // session can take long. The turn ends now; reopening a session goes on.
-    this.endTurn(conversationId, {
-      outcome: "completed",
-      stopReason: "cancelled",
-      usage: null,
-      dispatched: false,
-    })
+    this.endTurn(conversationId, STOPPED_BEFORE_SENT)
     this.abandonNewChat(conversationId)
   }
 
@@ -1627,6 +1649,7 @@ export class AgentChat implements AgentChannel {
     if (turn) this.flushReply(conversationId, turn)
     clearTimeout(turn?.stopTimer)
     this.activeTurns.delete(conversationId)
+    if (turn?.next) this.activeTurns.set(conversationId, turn.next)
     this.cancelQuestionsOf(conversationId)
     // All processes may have been busy when the last one was added.
     if (!this.stopped) this.processes.retireExtra()
@@ -2179,7 +2202,7 @@ export class AgentChat implements AgentChannel {
               entry.turnId !== msg.turnId,
           ),
         )
-        this.cancelTurn(msg.conversationId)
+        this.cancelTurn(msg.conversationId, undefined, turn.turnId)
       }
       return
     }
