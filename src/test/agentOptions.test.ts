@@ -1983,6 +1983,8 @@ describe("agent errors", () => {
     "Cannot find module 'file:///opt/lib/node_modules/@google/gemini-cli/x.js'",
     "GET https://registry.test:4873/@scope%2fpkg 404",
     "Read https://docs.test/setup?lang=en, then run claude again",
+    "Tried http://localhost:4873,http://localhost:4874/@scope/pkg",
+    "Mirrors: https://a.test:443;https://b.test/@x/y",
     "Could not read settings.json:\n  at line 3, column 5: expected ,\n  at settings.json:3:5\nFix the file.",
     "max_token = 4096 is below thinking budget 8192",
     "Unexpected token = in JSON at position 4",

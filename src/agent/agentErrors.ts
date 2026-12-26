@@ -95,9 +95,10 @@ const STACK_FRAME =
   /^[ \t]+at .*(?::\d+:\d+\)|\.[cm]?[jt]sx?:\d+:\d+|node:[\w/]+:\d+:\d+|\((?:<anonymous>|native|index \d+)\))[ \t]*(?:\n|$)/gm
 
 // What comes before the host, not an @ in the path, as npm's addresses have.
-// Text after a colon that is no port is a password with a / in it.
+// Text after a colon that is no port is a password with a / in it, unless
+// another URL starts before the @.
 const URL_CREDENTIALS =
-  /\b([a-z][a-z0-9+.-]{0,20}:\/\/)(?:[^\s/?#"'<>]+|[^\s/?#:[@"'<>]*:(?!\d*[/?#])[^\s"'<>]{0,200})@/gi
+  /\b([a-z][a-z0-9+.-]{0,20}:\/\/)(?:[^\s/?#"'<>]+|[^\s/?#:[@"'<>]*:(?!\d*[/?#])(?:(?!:\/\/)[^\s"'<>]){0,200})@/gi
 
 const KNOWN_KEYS = /\b(?:sk-|AIza|gh[opsur]_|github_pat_|eyJ)[\w.-]{12,}/g
 
