@@ -21,6 +21,7 @@ import { openInBrowser } from "./openBrowser.js"
 import type { BridgeSession } from "./bridgeSession.js"
 import { createSkillCheck } from "./skillVersion.js"
 import { toolResultSummary } from "./toolLog.js"
+import { withProgress } from "./toolProgress.js"
 import type { Log, ToolResultPayload } from "./types.js"
 import { scopedToolContent, toolResultLogContent } from "./toolResults.js"
 
@@ -317,17 +318,19 @@ export const startMcpServer = async ({
   }))
 
   server.setRequestHandler(CallToolRequestSchema, (req, extra) =>
-    dispatchToolCall(
-      {
-        session,
-        pairing: { handleConnectWebConsole, handleWaitForPairing },
-        log,
-        debugEnabled: Boolean(debugEnabled) && !chatGptPlugin,
-        omitErrorReason: chatGptPlugin,
-      },
-      req.params.name,
-      req.params.arguments ?? {},
-      extra.signal,
+    withProgress(extra, log, () =>
+      dispatchToolCall(
+        {
+          session,
+          pairing: { handleConnectWebConsole, handleWaitForPairing },
+          log,
+          debugEnabled: Boolean(debugEnabled) && !chatGptPlugin,
+          omitErrorReason: chatGptPlugin,
+        },
+        req.params.name,
+        req.params.arguments ?? {},
+        extra.signal,
+      ),
     ),
   )
 

@@ -16,6 +16,7 @@ import { CHAT_TOOL_RETRY } from "../bundledTools.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { tokensMatch } from "../sessionStore.js"
 import { toolResultSummary } from "../toolLog.js"
+import { withProgress } from "../toolProgress.js"
 import { scopedToolContent, toolResultLogContent } from "../toolResults.js"
 import type { Log, ToolResultPayload } from "../types.js"
 
@@ -24,9 +25,6 @@ const MCP_PATH_PREFIX = "/mcp/"
 // The name the agent knows the QuestDB tools by (mcp__questdb_console__*).
 export const QUESTDB_MCP_SERVER_NAME = "questdb_console"
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024
-// OpenCode and Pi give up on a call after 60 s. Each progress notification
-// starts that wait again.
-const PROGRESS_INTERVAL_MS = 20_000
 
 export const AGENT_MODE_INSTRUCTIONS = [
   "QuestDB Web Console tools. The user talks to you from the chat panel",
@@ -153,38 +151,21 @@ const createQuestdbMcpServer = (
     const controller = new AbortController()
     const call = { path, requestId: extra.requestId, controller }
     runningCalls.add(call)
-    const progressToken = extra._meta?.progressToken
-    let progress = 0
-    const progressTimer =
-      progressToken === undefined
-        ? undefined
-        : setInterval(() => {
-            progress += 1
-            // Pi shows the message as the output of the call, also after the
-            // call was stopped. Without a message it shows "Progress 1".
-            extra
-              .sendNotification({
-                method: "notifications/progress",
-                params: { progressToken, progress, message: "" },
-              })
-              .catch((err: unknown) =>
-                log("DEBUG", "mcp progress not sent:", err),
-              )
-          }, PROGRESS_INTERVAL_MS)
     let result: ToolResultPayload
     try {
-      result = await session.callBrowserTool(
-        name,
-        args,
-        AbortSignal.any([extra.signal, controller.signal]),
-        conversationId,
+      result = await withProgress(extra, log, () =>
+        session.callBrowserTool(
+          name,
+          args,
+          AbortSignal.any([extra.signal, controller.signal]),
+          conversationId,
+        ),
       )
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err)
       log("ERROR", `agent tool_result: ${name} internal_error ${reason}`)
       throw err
     } finally {
-      clearInterval(progressTimer)
       runningCalls.delete(call)
     }
     // A failed call is the agent's to handle, like a query with a typo: WARN

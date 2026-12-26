@@ -647,3 +647,69 @@ describe("startMcpServer — ChatGPT plugin operational log minimization", () =>
     }
   })
 })
+
+describe("startMcpServer — progress of a running call", () => {
+  it.each([
+    ["tells a client that asks for progress that the call still runs", true],
+    ["sends no progress to a client that did not ask for it", false],
+  ])("%s", async (_case, asks) => {
+    // Given a call that the console has not answered yet
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    const session = new BridgeSession({
+      token: "test-token",
+      getPort: () => 0,
+      getDeadlineMs: () => 5_000,
+    })
+    let answer = (_result: ToolResultPayload): void => undefined
+    const callBrowserTool = vi.spyOn(session, "callBrowserTool")
+    callBrowserTool.mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve
+      }),
+    )
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair()
+    const mcp = await startMcpServer({
+      session,
+      ensureListening: () => Promise.resolve(),
+      transport: serverTransport,
+    })
+    const client = new Client({ name: "test-client", version: "1.0.0" })
+    const sent = vi.spyOn(serverTransport, "send")
+    const progressSent = () =>
+      sent.mock.calls
+        .map(([message]) => message)
+        .filter(
+          (message) =>
+            "method" in message && message.method === "notifications/progress",
+        )
+
+    try {
+      await client.connect(clientTransport)
+      const timersBefore = vi.getTimerCount()
+      const progress: object[] = []
+      const result = client.callTool(
+        { name: "run_query", arguments: { sql: "select 1" } },
+        undefined,
+        asks ? { onprogress: (update) => progress.push(update) } : {},
+      )
+      await vi.waitFor(() => expect(callBrowserTool).toHaveBeenCalled())
+
+      // When a minute passes before the console answers
+      await vi.advanceTimersByTimeAsync(60_000)
+      answer(okText("rows"))
+
+      // Then
+      expect((await result).content).toEqual([{ type: "text", text: "rows" }])
+      expect(progressSent()).toHaveLength(asks ? 3 : 0)
+      expect(progress).toEqual(
+        asks ? [1, 2, 3].map((n) => ({ progress: n, message: "" })) : [],
+      )
+      expect(vi.getTimerCount()).toBe(timersBefore)
+    } finally {
+      vi.useRealTimers()
+      await client.close()
+      await mcp.stop()
+    }
+  })
+})
