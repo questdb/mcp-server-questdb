@@ -14,6 +14,8 @@ Your configured QuestDB instance receives database requests from the Web Console
 
 When Web Console telemetry is enabled, the console can record pairing decisions, permission levels, tool names and outcomes, and notebook or cell identifiers. QuestDB describes its telemetry and configuration controls in its [telemetry documentation](https://questdb.com/docs/configuration/telemetry/).
 
+The MCP server can check GitHub for the latest QuestDB agent skill version when pairing starts. The plugin turns this check off, so it makes no request to GitHub.
+
 The MCP server writes diagnostic logs to the local machine and to the desktop host's standard error stream. Operational logs include tool names, success or failure, the console origin, browser user agent, MCP server versions, local listener and log-file locations, and the session ID on reconnect. A browser launch error may include the pairing URL. The ChatGPT plugin caps logging at INFO. The plugin does not write tool arguments or response payloads to its debug log. The MCP server keeps up to ten log files in its default log directory when pruning at startup. If you configure a custom log path, you control its retention.
 
 ## Your controls

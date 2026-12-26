@@ -10,6 +10,7 @@ import {
 } from "./distribution.js"
 import { requireBridgeVersion } from "./protocolVersion.js"
 import { buildAgents, SERVER_NAME } from "./setup/agents.js"
+import type { SkillCheck } from "./skillVersion.js"
 import type {
   MCPPermissions,
   ToolResultPayload,
@@ -161,6 +162,7 @@ export type PairingToolsContext = {
   waitForPair: (timeoutMs: number) => Promise<WaitForPairResult>
   openBrowser?: (url: string) => Promise<boolean>
   ensureListening: () => Promise<void>
+  skillCheck?: SkillCheck
 }
 
 const DEFAULT_PAIRING_POLL_TIMEOUT_MS = 50_000
@@ -350,6 +352,11 @@ export const createPairingToolHandlers = (
   counters: Counters = { waitRetries: 0 },
   channel: PairingChannel = DISTRIBUTION_CHANNEL,
 ) => {
+  const skillNote = (): Record<string, string> => {
+    const note = ctx.skillCheck?.note()
+    return note ? { skillNote: note } : {}
+  }
+
   const handleConnectWebConsole = async (
     args?: Record<string, unknown>,
   ): Promise<ToolResultPayload> => {
@@ -360,6 +367,7 @@ export const createPairingToolHandlers = (
         isError: true,
       }
     }
+    ctx.skillCheck?.start()
     const state = ctx.getPairingState()
     if (state.paired) {
       const payload: Record<string, unknown> = {
@@ -368,6 +376,7 @@ export const createPairingToolHandlers = (
         permissions: state.permissions,
         message:
           "Already connected to the QuestDB Web Console; notebook tools are available.",
+        ...skillNote(),
       }
       if (state.versionMismatch) {
         Object.assign(
@@ -464,6 +473,7 @@ export const createPairingToolHandlers = (
         paired: true,
         consoleOrigin: initial.consoleOrigin,
         permissions: initial.permissions,
+        ...skillNote(),
       }
       if (initial.versionMismatch) {
         Object.assign(
@@ -484,6 +494,7 @@ export const createPairingToolHandlers = (
         paired: true,
         consoleOrigin: result.consoleOrigin,
         permissions: result.permissions,
+        ...skillNote(),
       }
       if (result.versionMismatch) {
         Object.assign(
