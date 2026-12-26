@@ -594,6 +594,42 @@ const moveIntoPlace = async (staging: string, root: string): Promise<void> => {
   }
 }
 
+type InstallLock = { isLost: () => boolean; release: () => Promise<void> }
+
+// Another connect takes the lock of one that did not refresh it for 10 seconds,
+// as when Ctrl+Z or the computer's sleep paused it.
+const lockInstall = async (root: string, log: Log): Promise<InstallLock> => {
+  let isLost = false
+  try {
+    const release = await lockfile.lock(root, {
+      realpath: false,
+      retries: {
+        forever: true,
+        minTimeout: 50,
+        maxTimeout: 500,
+        maxRetryTime: 5 * 60_000,
+        randomize: true,
+      },
+      onCompromised: (err) => {
+        isLost = true
+        log("INFO", `lost the lock of ${root}: ${err.message}`)
+      },
+    })
+    return {
+      isLost: () => isLost,
+      release: async () => {
+        if (!isLost) await release()
+      },
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ELOCKED") throw err
+    throw new Error(
+      "Another connect command is still installing this agent. Wait until it has finished, then run the connect command again.",
+      { cause: err },
+    )
+  }
+}
+
 // Installs the pinned package once per version and lockfile, returning its
 // folder. Installs of the same key are serialized with a lockfile so
 // concurrent bridges do not race or delete an active adapter underneath one
@@ -613,16 +649,7 @@ export const ensureAgentInstalled = async (
   await mkdir(installsDir, { recursive: true, mode: INSTALL_DIR_MODE })
   await verifyPrivateDir(installsDir)
   await removeAbandonedStaging(log)
-  const release = await lockfile.lock(root, {
-    realpath: false,
-    retries: {
-      forever: true,
-      minTimeout: 50,
-      maxTimeout: 500,
-      maxRetryTime: 5 * 60_000,
-      randomize: true,
-    },
-  })
+  let lock = await lockInstall(root, log)
   try {
     const rootExists = await verifyPrivateDir(root, { allowMissing: true })
     if (replace || !rootExists || !hasInstalledMarker(root)) {
@@ -648,6 +675,9 @@ export const ensureAgentInstalled = async (
           if (id === "codex") await installCodexAdapter(staging, install, log)
           else await runNpmCi(staging, log)
           await writeFile(join(staging, INSTALLED_MARKER), key)
+          // Only the holder of the lock may write `root`. Whoever took it can
+          // have finished the install by the time it is free again.
+          if (lock.isLost()) lock = await lockInstall(root, log)
           const currentRootExists = await verifyPrivateDir(root, {
             allowMissing: true,
           })
@@ -673,7 +703,7 @@ export const ensureAgentInstalled = async (
     }
     await markInUse(root, log)
   } finally {
-    await release()
+    await lock.release()
   }
   await removeOtherVersions(id, key, log)
   return root

@@ -21,6 +21,7 @@ import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { build as esbuild } from "esbuild"
+import lockfile from "proper-lockfile"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 const { realFsPromises } = vi.hoisted(() => ({
@@ -775,6 +776,75 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
     } finally {
       sibling.kill()
     }
+  })
+
+  it("waits for the connect that took its install lock, and uses that install", async () => {
+    // Given two installs of the same version, each held back in npm
+    const gates = tempFolder()
+    const npm = fakeNpm(
+      [
+        `mkdir "${gates}/first" 2>/dev/null && run=first || run=second`,
+        `echo > "${gates}/$run-started"`,
+        `while [ -d "${gates}" ] && [ ! -e "${gates}/$run-go" ]; do sleep 0.05; done`,
+        INSTALLS_CLAUDE,
+      ].join("\n"),
+    )
+    const started = (run: string) =>
+      vi.waitFor(() =>
+        expect(existsSync(join(gates, `${run}-started`))).toBe(true),
+      )
+    const install = agentInstallOf("claude")
+    const agentsDir = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+    const log = vi.fn()
+    const first = ensureAgentInstalled("claude", install, log)
+    await started("first")
+
+    // When the second one takes the lock, as it does while the first is paused
+    const lock = readdirSync(agentsDir).find((name) => name.endsWith(".lock"))!
+    rmSync(join(agentsDir, lock), { recursive: true })
+    const second = ensureAgentInstalled("claude", install, vi.fn())
+    await started("second")
+    await vi.waitFor(
+      () =>
+        expect(log).toHaveBeenCalledWith(
+          "INFO",
+          expect.stringContaining("lost the lock"),
+        ),
+      { timeout: 10_000 },
+    )
+    writeFileSync(join(gates, "first-go"), "")
+    const firstIsDone = vi.fn()
+    void first.then(firstIsDone)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+
+    // Then the first one neither writes the folder nor goes on without it
+    expect(firstIsDone).not.toHaveBeenCalled()
+    expect(isAgentInstalled("claude", install)).toBe(false)
+
+    // And once the second one has finished, both use its install
+    writeFileSync(join(gates, "second-go"), "")
+    expect(await first).toBe(await second)
+    expect(rename).toHaveBeenCalledTimes(1)
+    expect(npm.calls()).toHaveLength(2)
+    expect(readdirSync(agentsDir)).toEqual([basename(await second)])
+  }, 20_000)
+
+  it("says what to do when another connect installs the agent for too long", async () => {
+    // Given
+    fakeNpm(INSTALLS_CLAUDE)
+    vi.spyOn(lockfile, "lock").mockRejectedValueOnce(
+      Object.assign(new Error("Lock file is already being held"), {
+        code: "ELOCKED",
+      }),
+    )
+
+    // When
+    const installing = resolveClaude()
+
+    // Then
+    await expect(installing).rejects.toThrow(
+      "Another connect command is still installing this agent. Wait until it has finished, then run the connect command again.",
+    )
   })
 
   it.each(["claude", "codex"] as const)(
