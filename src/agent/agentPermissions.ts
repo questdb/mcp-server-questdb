@@ -58,3 +58,7 @@ export const autoApprovalOf = (
     request,
     isQuestdbToolCall(request.toolCall) ? "allow_always" : "allow_once",
   )
+
+// Whether a call can change the user's machine, as far as its kind tells.
+export const canChangeMachine = ({ kind }: acp.ToolCallUpdate): boolean =>
+  !kind || LOCAL_ACTION_KINDS.has(kind)

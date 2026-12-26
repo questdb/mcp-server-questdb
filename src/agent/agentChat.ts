@@ -52,7 +52,7 @@ import {
 import type { AgentLaunch } from "./agentPresets.js"
 import type { AgentSessionStore, SessionMapping } from "./agentSessionStore.js"
 import { parseHttpUrl } from "./agentContent.js"
-import { autoApprovalOf } from "./agentPermissions.js"
+import { autoApprovalOf, canChangeMachine } from "./agentPermissions.js"
 import {
   elicitationContentOf,
   questionFieldsOf,
@@ -230,6 +230,13 @@ type ActiveTurn = {
   reply?: { stream: LocalImageStream; messageId: string | null }
   // The text of the message being sent, and of the one before it.
   messages?: { current: string; previous: string }
+  // The tool calls the console shows as running.
+  openToolCalls: Set<string>
+  // Those the console was told of from a permission request. The agent can
+  // still announce them itself.
+  requestedToolCalls: Set<string>
+  // Approved requests about calls that the console was not told of.
+  unshownRequests: Map<string, acp.RequestPermissionRequest>
 }
 
 // Codex asks some questions without stopping: it keeps working and takes an
@@ -1367,6 +1374,9 @@ export class AgentChat implements AgentChannel {
       turnId,
       session: null,
       cancellation: new AbortController(),
+      openToolCalls: new Set(),
+      requestedToolCalls: new Set(),
+      unshownRequests: new Map(),
     }
     const { signal } = turn.cancellation
     // Stop ends a turn that is not sent yet at once (see cancelTurn).
@@ -1748,9 +1758,31 @@ export class AgentChat implements AgentChannel {
     // Session setup notifications aren't evidence of prompt delivery.
     if (turn?.session?.sessionId !== notification.sessionId) return
     const gemini = this.config.launch.id === "gemini"
-    const parsed = toAgentUpdate(notification.update, this.config.launch.id)
+    const sent = notification.update
+    if (
+      sent.sessionUpdate === "tool_call" ||
+      sent.sessionUpdate === "tool_call_update"
+    ) {
+      const request = turn.unshownRequests.get(sent.toolCallId)
+      turn.unshownRequests.delete(sent.toolCallId)
+      if (request && sent.sessionUpdate === "tool_call_update")
+        this.showRequested(request, generation, turn)
+    }
+    const parsed = toAgentUpdate(
+      sent.sessionUpdate === "tool_call" &&
+        turn.requestedToolCalls.has(sent.toolCallId)
+        ? { ...sent, sessionUpdate: "tool_call_update" }
+        : sent,
+      this.config.launch.id,
+    )
     if (!parsed) return
     let update = parsed
+    if (update.kind === "tool_call" || update.kind === "tool_call_update") {
+      if (update.status === "completed" || update.status === "failed")
+        turn.openToolCalls.delete(update.toolCallId)
+      else if (update.kind === "tool_call")
+        turn.openToolCalls.add(update.toolCallId)
+    }
     if (update.kind === "message_chunk") {
       if (
         gemini &&
@@ -1837,13 +1869,53 @@ export class AgentChat implements AgentChannel {
       request.sessionId,
       generation,
     )
-    const approval = conversationId ? autoApprovalOf(request) : null
-    if (!approval) return Promise.resolve(CANCELLED_PERMISSION)
+    const turn = conversationId && this.activeTurns.get(conversationId)
+    const approval = turn ? autoApprovalOf(request) : null
+    if (!turn || !approval) return Promise.resolve(CANCELLED_PERMISSION)
+    // Some agents describe a tool call only in its permission request. Others
+    // also ask under an ID that belongs to no call, like OpenCode about a loop
+    // or Cursor about a web page: that shows once the agent reports on the ID.
+    const { toolCallId } = request.toolCall
+    if (!turn.openToolCalls.has(toolCallId)) {
+      // The ID of an earlier call that ended can be used again.
+      turn.requestedToolCalls.delete(toolCallId)
+      if (canChangeMachine(request.toolCall))
+        this.showRequested(request, generation, turn)
+      else turn.unshownRequests.set(toolCallId, request)
+    }
+    // The turn is stopped when what it reports no longer fits the outbox.
+    if (turn.cancellation.signal.aborted)
+      return Promise.resolve(CANCELLED_PERMISSION)
     const { name, kind, title } = request.toolCall
     this.config.log("INFO", `auto-approved: ${name ?? kind ?? "tool call"}`)
     // Often the whole command.
     this.config.log("DEBUG", `  title: ${title ?? ""}`)
     return Promise.resolve(approval)
+  }
+
+  // Tells the console of a call from its permission request.
+  private showRequested(
+    { sessionId, toolCall }: acp.RequestPermissionRequest,
+    generation: number,
+    turn: ActiveTurn,
+  ): void {
+    const { toolCallId, title, name, kind, status, content } = toolCall
+    this.handleSessionUpdate(
+      {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId,
+          title: title || name || "Tool call",
+          name,
+          kind: kind ?? undefined,
+          status: status ?? undefined,
+          content: content ?? undefined,
+        },
+      },
+      generation,
+    )
+    turn.requestedToolCalls.add(toolCallId)
   }
 
   // A question the agent asks the user, like which of a few options to take.
