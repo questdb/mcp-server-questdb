@@ -125,12 +125,14 @@ const targetOf = (ref: string, cwd: string): LocalTarget | null => {
 }
 
 // The files a markdown image may mean on this machine; none for a web, an
-// inline or a network one. An agent may encode a "%" in a name as "%25" or
-// write the name as it is, so the decoded name comes first, then the written.
+// inline or a network one. An agent may encode a name, or only its spaces, or
+// write it as it is, so the decoded name comes first, then the written.
 const localTargetsOf = (target: string, cwd: string): LocalTarget[] => {
   const ref = target.startsWith("<") ? target.slice(1, -1) : target
+  const decodable = ref.replace(/%(?![\da-f]{2})/gi, "%25")
+  const asWritten = ref.replaceAll("%", "%25")
   const targets: LocalTarget[] = []
-  for (const encoded of new Set([ref, ref.replaceAll("%", "%25")])) {
+  for (const encoded of new Set([decodable, asWritten])) {
     try {
       const found = targetOf(encoded, cwd)
       if (!found) return []

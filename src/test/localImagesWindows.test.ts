@@ -115,6 +115,7 @@ describe("inlineLocalImages on Windows", () => {
       "![b](//attacker.example/share/b.png)",
       "![c](file://attacker.example/share/c.png)",
       "![d](%5C%5Cattacker.example%5Cshare%5Cd.png)",
+      "![j](%5C%5Cattacker.example%5Cshare%5C50%.png)",
       "![e](\\\\attacker.example\\share\\50%.png)",
       "![f](//attacker.example/share/50%.png)",
       "![g](file://attacker.example/share/50%.png)",

@@ -101,7 +101,10 @@ describe("inlineLocalImages", () => {
     ["growth_50%.png", "<growth_50%.png>"],
     ["growth_50%.png", "growth_50%25.png"],
     ["cpu % usage.png", "<cpu % usage.png>"],
+    ["growth in 50%.png", "growth%20in%2050%.png"],
+    ["growth%20in%2050%.png", "growth%20in%2050%.png"],
     ["a%20b.png", "a%20b.png"],
+    ["50%ad.png", "50%ad.png"],
     ["50%00.png", "50%00.png"],
     ["a%2Fb.png", "a%2Fb.png"],
   ])("shows a file named %s that a reply writes as %s", (name, reference) => {
@@ -247,6 +250,7 @@ describe("inlineLocalImages", () => {
       `![outside](${join(outside, "secret.png")})`,
       `![outside-url](${pathToFileURL(join(outside, "secret.png")).href})`,
       "![traverse-percent](../outside/secret_50%.png)",
+      "![traverse-encoded-percent](%2E%2E%2Foutside%2Fsecret_50%.png)",
       `![outside-percent](${join(outside, "secret_50%.png")})`,
       `![outside-percent-url](file://${join(outside, "secret_50%.png")})`,
       "![fake](fake.png)",
