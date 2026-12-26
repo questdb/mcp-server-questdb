@@ -433,7 +433,7 @@ export class BridgeSession {
     lastSessionId?: string,
   ): "accepted" | "superseded" {
     if (this.browser) {
-      if (this.isReconnectOfLiveSession(lastSessionId)) {
+      if (this.isOwnerOfSocket(lastSessionId)) {
         this.connectingLastSessionId = lastSessionId
         this.resumeSessionOn(conn)
         return "accepted"
@@ -453,13 +453,12 @@ export class BridgeSession {
   // A reconnecting console echoes the sessionId we last issued to it; a
   // different console cannot, never having received it. This is what tells a
   // recoverable reconnect — the stale socket is dead but its close still lags
-  // the heartbeat pong-timeout — apart from a genuine second tab.
-  private isReconnectOfLiveSession(lastSessionId?: string): boolean {
-    return (
-      lastSessionId !== undefined &&
-      this.state === "S1" &&
-      lastSessionId === this.sessionId
-    )
+  // the heartbeat pong-timeout — apart from a genuine second tab. The stale
+  // socket can also be an earlier try of that reconnect, before its hello.
+  private isOwnerOfSocket(lastSessionId?: string): boolean {
+    const owner =
+      this.state === "S1" ? this.sessionId : this.connectingLastSessionId
+    return lastSessionId !== undefined && lastSessionId === owner
   }
 
   private armHelloTimer(): void {
@@ -492,7 +491,7 @@ export class BridgeSession {
     this.armHelloTimer()
     this.config.log?.(
       "INFO",
-      `reconnect takeover: stale socket replaced (session ${this.sessionId}), in-flight calls preserved`,
+      `reconnect takeover: stale socket replaced (session ${this.connectingLastSessionId}), in-flight calls preserved`,
     )
   }
 

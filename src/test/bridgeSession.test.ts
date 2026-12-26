@@ -855,7 +855,7 @@ describe("BridgeSession — disconnect", () => {
     vi.advanceTimersByTime(5_000) // t=5s
     const b = makeFakeBrowser()
     session.attachBrowser(b.conn, sessionId1)
-    sendHello(session) // reconnect #1 clears grace and mints a new id
+    sendHello(session) // reconnect #1 clears grace
     const sessionId2 = getSessionId(session)
     vi.advanceTimersByTime(5_000) // t=10s
     // Drop #2: a fresh 30s grace must start now (→ t=40s), not stay anchored to
@@ -2025,6 +2025,76 @@ describe("BridgeSession — agent channel", () => {
     expect(
       channel.onBrowserAttached.mock.calls.map((args): unknown => args[0]),
     ).toEqual([false, true, true, false, false])
+  })
+
+  it.each(
+    ["its hello", "the answer to its hello"].flatMap((lost) => [
+      { lost, isNoticed: true },
+      { lost, isNoticed: false },
+    ]),
+  )(
+    "takes back a console whose first reconnect lost $lost (the server noticed the loss: $isNoticed)",
+    async ({ lost, isNoticed }) => {
+      // Given a tool call of a console whose connection was cut
+      vi.useFakeTimers()
+      const { session } = makeSession({ getDeadlineMs: () => null })
+      const channel = makeAgentChannel()
+      channel.turnSignalFor.mockReturnValue(new AbortController().signal)
+      session.attachAgentChannel(channel)
+      const first = makeFakeBrowser()
+      session.attachBrowser(first.conn)
+      sendHello(session)
+      const issued = getSessionId(session)
+      const result = session.callBrowserTool("list_cells", {}, undefined, "c1")
+      const call = first.sent.find((m) => m.type === "tool_call") as {
+        requestId: string
+      }
+      session.handleSocketClose(first.conn)
+
+      // When its first reconnect dies, so that it still has the ID it was
+      // issued, and it tries again
+      const retry = makeFakeBrowser()
+      session.attachBrowser(retry.conn, issued)
+      if (lost !== "its hello") sendHello(session)
+      if (isNoticed) session.handleSocketClose(retry.conn)
+      const back = makeFakeBrowser()
+      const accepted = session.attachBrowser(back.conn, issued)
+      sendHello(session)
+      session.handleSocketClose(retry.conn)
+
+      // Then it is the same console, which can still answer the call
+      expect(accepted).toBe("accepted")
+      expect(back.sent.find((m) => m.type === "hello_ack")).toMatchObject({
+        resumed: true,
+        sessionId: issued,
+      })
+      expect(channel.onBrowserAttached.mock.lastCall?.[0]).toBe(true)
+      vi.advanceTimersByTime(9_000)
+      session.handleMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "tool_result",
+        requestId: call.requestId,
+        content: [{ type: "text", text: "ok" }],
+      })
+      expect((await result).content[0].text).toBe("ok")
+    },
+  )
+
+  it("does not let a console that comes back replace another one that is connecting", () => {
+    // Given a console that left, and a new page that has not said hello yet
+    const { session } = makeSession()
+    const first = makeFakeBrowser()
+    session.attachBrowser(first.conn)
+    sendHello(session)
+    const issued = getSessionId(session)
+    session.handleSocketClose(first.conn)
+    session.attachBrowser(makeFakeBrowser().conn)
+
+    // When
+    const accepted = session.attachBrowser(makeFakeBrowser().conn, issued)
+
+    // Then
+    expect(accepted).toBe("superseded")
   })
 
   const resume = {
