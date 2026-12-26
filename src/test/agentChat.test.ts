@@ -819,6 +819,43 @@ describe("AgentChat", () => {
     expect(status.acceptsImages).toBe(true)
   })
 
+  it("lists a command only under the full name the agent knows it by", async () => {
+    // Given an agent with commands of any name length
+    const skill =
+      "performance-optimization-advisor:providing-performance-optimization-advice"
+    const longest = "a".repeat(256)
+    const app = acp
+      .agent()
+      .onRequest("initialize", () => ({
+        protocolVersion: acp.PROTOCOL_VERSION,
+      }))
+      .onRequest("session/new", async ({ client }) => {
+        await client.notify("session/update", {
+          sessionId: "s",
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: ["b".repeat(257), skill, longest].map(
+              (name) => ({ name, description: "" }),
+            ),
+          },
+        })
+        return { sessionId: "s" }
+      })
+    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+    transport.mockImplementation(function (this: acp.ClientApp) {
+      transport.mockRestore()
+      return this.connect(app)
+    })
+    onTestFinished(() => transport.mockRestore())
+
+    // When
+    const { outbox } = await startChat()
+    const { commands } = await waitFor(outbox, isReady)
+
+    // Then none is cut, and one that is too long is left out
+    expect(commands?.map(({ name }) => name)).toEqual([skill, longest])
+  })
+
   it("sends the images the user attached to an agent that reads them", async () => {
     // Given
     const { chat, outbox } = await startChat()

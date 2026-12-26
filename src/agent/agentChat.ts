@@ -345,17 +345,22 @@ type AgentStatus = {
 }
 
 // What the console shows of the agent's commands. The bounds keep a long
-// list from an agent within what the console reads.
+// list from an agent within what the console reads. The agent only knows a
+// command by its full name, so one with a longer name is left out, not cut.
 const MAX_COMMANDS = 100
+const MAX_COMMAND_NAME_CHARS = 256
 const commandsOf = (available: acp.AvailableCommand[]): AgentCommand[] =>
-  available.slice(0, MAX_COMMANDS).map((command) => ({
-    name: command.name.slice(0, 64),
-    description: (command.description ?? "").slice(0, 300),
-    hint:
-      command.input && "hint" in command.input && command.input.hint
-        ? String(command.input.hint).slice(0, 80)
-        : null,
-  }))
+  available
+    .filter(({ name }) => name.length <= MAX_COMMAND_NAME_CHARS)
+    .slice(0, MAX_COMMANDS)
+    .map((command) => ({
+      name: command.name,
+      description: (command.description ?? "").slice(0, 300),
+      hint:
+        command.input && "hint" in command.input && command.input.hint
+          ? String(command.input.hint).slice(0, 80)
+          : null,
+    }))
 
 const sessionKey = ({
   generation,
