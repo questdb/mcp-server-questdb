@@ -18,6 +18,7 @@
 //   "steps"   — thinks, runs a shell command and writes a line, many times,
 //               now and then working silently for a moment after the command
 //   "auth"    — fails with the ACP auth_required error
+//   "throw:x" — fails with a plain exception whose text is x
 //   "tool"    — calls the questdb_console get_tables tool over MCP HTTP
 //   "model"   — replies with the session's model, for the session-model mode
 //   "question"— asks the user which database to use, as a form, and replies
@@ -325,6 +326,7 @@ const app = acp
       return { stopReason: "end_turn" }
     }
 
+    if (prompt.startsWith("throw:")) throw new Error(prompt.slice(6))
     if (prompt.includes("auth")) {
       throw acp.RequestError.authRequired()
     }

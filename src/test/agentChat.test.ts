@@ -1567,21 +1567,31 @@ describe("AgentChat", () => {
     expect(sent).toHaveLength(answered)
   })
 
-  it("turns a sign-in failure into instructions instead of a protocol error", async () => {
-    // Given
-    const { chat, outbox } = await startChat()
-    setEffort(chat)
+  const SIGN_IN =
+    "Open Fake Agent in your terminal and sign in, then try again."
 
-    // When
-    prompt(chat, "c1", "auth")
+  it.each([
+    ["auth", SIGN_IN, SIGN_IN],
+    ["throw:Not logged in. Please log in.", SIGN_IN, SIGN_IN],
+    ["throw:The model is not available.", "The model is not available.", null],
+  ])(
+    "says why the agent failed %j instead of a protocol error",
+    async (text, error, statusError) => {
+      // Given
+      const { chat, outbox } = await startChat()
+      setEffort(chat)
+      await waitFor(outbox, isReady)
 
-    // Then
-    const end = await waitFor(outbox, turnEnd("c1"))
-    expect(end.result).toEqual({
-      outcome: "failed",
-      error: "Open Fake Agent in your terminal and sign in, then try again.",
-    })
-  })
+      // When
+      prompt(chat, "c1", text)
+
+      // Then
+      const end = await waitFor(outbox, turnEnd("c1"))
+      expect(end.result).toEqual({ outcome: "failed", error })
+      const status = outbox.filter((msg) => msg.type === "agent_status").at(-1)
+      expect(status?.error).toBe(statusError)
+    },
+  )
 
   it("holds turn updates while the console is away and delivers them on reconnect", async () => {
     // Given a console that leaves once the agent has the message

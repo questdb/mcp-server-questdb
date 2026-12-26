@@ -12,6 +12,7 @@ import {
 } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve, win32 } from "node:path"
+import * as acp from "@agentclientprotocol/sdk"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
   configChanges,
@@ -25,7 +26,7 @@ import {
   SKIPPED_ANSWER,
 } from "../agent/agentQuestions.js"
 import { questionAnswerError } from "../agentProtocol.js"
-import { describeAgentError } from "../agent/agentErrors.js"
+import { describeAgentError, needsFreshProcess } from "../agent/agentErrors.js"
 import {
   agentInstallOf,
   isAgentInstalled,
@@ -1827,6 +1828,136 @@ describe("agent errors", () => {
     expect(keyRejected).toContain(
       "Check your Google AI Studio API key in GEMINI_API_KEY",
     )
+  })
+
+  // What an ACP SDK sends for a thrown exception, and what the adapters add.
+  const internalError = (data: unknown, message = "Internal error") =>
+    new acp.RequestError(-32603, message, data)
+
+  it.each([
+    ["text", "The model is not available."],
+    ["an object with details", { details: "The model is not available." }],
+    ["an object with a message", { message: "The model is not available." }],
+    [
+      "an API error",
+      { error: { code: 404, message: "The model is not available." } },
+    ],
+    [
+      "a list of errors",
+      [{ error: { message: "The model is not available." } }],
+    ],
+    [
+      "a nested protocol error",
+      {
+        error: {
+          message: "Internal error",
+          data: { details: "The model is not available." },
+        },
+      },
+    ],
+    [
+      "JSON in text",
+      { details: '{"error":{"message":"The model is not available."}}' },
+    ],
+  ])(
+    "shows the reason that an internal error carries as %s",
+    (_shape, data) => {
+      // When
+      const message = describeAgentError(
+        internalError(data),
+        launch("claude", "Claude Code"),
+      )
+
+      // Then
+      expect(message).toBe("The model is not available.")
+    },
+  )
+
+  it.each([
+    ["has no reason", internalError(undefined), "Internal error"],
+    [
+      "has only a category",
+      internalError({ errorKind: "rate_limit" }),
+      "Internal error",
+    ],
+    [
+      "already says why",
+      internalError({ details: "raw" }, "Internal error: The session ended."),
+      "Internal error: The session ended.",
+    ],
+    ["is empty", new Error(""), "Pi failed without an error message."],
+  ])("keeps an error's own message when it %s", (_case, error, expected) => {
+    // When
+    const message = describeAgentError(error, launch("pi", "Pi"))
+
+    // Then
+    expect(message).toBe(expected)
+  })
+
+  it.each([
+    "Not logged in. Please log in.",
+    "workspace routing discovery unauthorized (401)",
+    "Please log out and sign in again.\n\nYou have been logged out. Please try again.",
+  ])("recognizes the sign-in failure %j in an internal error", (reason) => {
+    // Given
+    const error = internalError({ details: reason })
+
+    // When
+    const message = describeAgentError(error, launch("codex", "Codex"))
+
+    // Then
+    expect(message).toBe(
+      "Open Codex in your terminal and sign in, then try again.",
+    )
+    expect(needsFreshProcess(error)).toBe(true)
+  })
+
+  it.each([
+    [
+      "Proxy http://user:pass@proxy.test:8080/ refused the connection",
+      "Proxy http://[redacted]@proxy.test:8080/ refused the connection",
+    ],
+    [
+      "GET https://api.test/v1?key=abc123&alt=sse failed",
+      "GET https://api.test/v1?key=[redacted]&alt=sse failed",
+    ],
+    [
+      "Incorrect API key provided: sk-proj-abcdefghijklmnop1234",
+      "Incorrect API key provided: [redacted]",
+    ],
+    [
+      "Rejected header Authorization: Bearer abcdef123456",
+      "Rejected header Authorization: Bearer [redacted]",
+    ],
+    [
+      'config.toml:3: experimental_bearer_token = "abc" is not allowed',
+      'config.toml:3: experimental_bearer_token = "[redacted]" is not allowed',
+    ],
+    [
+      'Rejected {"api_key":"abcdef123456"}',
+      'Rejected {"api_key":"[redacted]"}',
+    ],
+    ["API key: check your settings", "API key: check your settings"],
+    ["Unexpected token: }", "Unexpected token: }"],
+    [
+      "Read https://docs.test/setup?lang=en, then run claude again",
+      "Read https://docs.test/setup?lang=en, then run claude again",
+    ],
+    ["AWS_SECRET_ACCESS_KEY=a/b+c", "AWS_SECRET_ACCESS_KEY=[redacted]"],
+    [
+      "Cannot read x\n    at open (node:fs:1:2)\n    at main (/a/b.js:3:4)",
+      "Cannot read x",
+    ],
+    ["x".repeat(5_000), `${"x".repeat(1_000)}…`],
+  ])("shows no secret, stack trace or endless text: %#", (reason, expected) => {
+    // When
+    const messages = [
+      internalError({ details: reason }),
+      new Error(reason),
+    ].map((error) => describeAgentError(error, launch("claude", "Claude Code")))
+
+    // Then
+    expect(messages).toEqual([expected, expected])
   })
 
   it("shows the innermost message of an API error passed on as JSON", () => {
