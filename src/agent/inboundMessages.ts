@@ -1,5 +1,5 @@
 import { z } from "zod"
-import type { AgentInboundMessage } from "../agentProtocol.js"
+import type { AgentInboundMessage, AgentResume } from "../agentProtocol.js"
 
 const MAX_ID_LENGTH = 200
 const MAX_PROMPT_CHARS = 1_000_000
@@ -109,6 +109,20 @@ export const parseInboundAgentMessage = (
   const parsed = inboundMessage.safeParse(raw)
   return parsed.success ? parsed.data : null
 }
+
+const agentResume = z.object({
+  lastSeq: z.number().int().nonnegative(),
+  turns: z.array(
+    z.object({
+      conversationId: id,
+      turnId: id,
+      cancelled: z.literal(true).optional(),
+    }),
+  ),
+})
+
+export const parseAgentResume = (raw: unknown): AgentResume | undefined =>
+  agentResume.safeParse(raw).data
 
 // A rejected frame the console waits on an answer to: a prompt waits for the
 // end of its turn, an answer for the agent to go on.

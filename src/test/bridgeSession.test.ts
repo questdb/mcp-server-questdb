@@ -7,6 +7,7 @@ import {
 } from "../bridgeSession.js"
 import type {
   AgentPromptMessage,
+  AgentResume,
   AgentState,
   AgentStatusMessage,
 } from "../agentProtocol.js"
@@ -84,6 +85,7 @@ const sendHello = (
   tools = helloTools,
   permissions: MCPPermissions = grantedPermissions,
   expectedBridgeVersion: string = MCP_BRIDGE_VERSION,
+  agentResume?: AgentResume,
 ) => {
   session.handleMessage({
     v: expectedBridgeVersion,
@@ -94,6 +96,7 @@ const sendHello = (
     consoleOrigin: "http://127.0.0.1:9000",
     tools,
     permissions,
+    agentResume,
   })
 }
 
@@ -1316,6 +1319,7 @@ describe("BridgeSession — MCP client name", () => {
       handleRejectedMessage: vi.fn(),
       onBrowserAttached: vi.fn(),
       onBrowserDetached: vi.fn(),
+      onPingSent: vi.fn(),
     })
     const browser = makeFakeBrowser()
 
@@ -1826,6 +1830,7 @@ describe("BridgeSession — agent channel", () => {
     handleRejectedMessage: vi.fn(),
     onBrowserAttached: vi.fn(),
     onBrowserDetached: vi.fn(),
+    onPingSent: vi.fn(),
   })
 
   const agentPrompt: AgentPromptMessage = {
@@ -2017,13 +2022,90 @@ describe("BridgeSession — agent channel", () => {
     sendHello(session)
 
     // Then
-    expect(channel.onBrowserAttached.mock.calls).toEqual([
-      [false],
-      [true],
-      [true],
-      [false],
-      [false],
-    ])
+    expect(
+      channel.onBrowserAttached.mock.calls.map((args): unknown => args[0]),
+    ).toEqual([false, true, true, false, false])
+  })
+
+  const resume = {
+    lastSeq: 7,
+    turns: [
+      { conversationId: "c1", turnId: "t1", cancelled: true as const },
+      { conversationId: "c1", turnId: "t2" },
+    ],
+  }
+
+  it.each<{ sent: string; agentResume: unknown; passedOn?: AgentResume }>([
+    { sent: "what it has", agentResume: resume, passedOn: resume },
+    { sent: "nothing on it", agentResume: undefined },
+    { sent: "no object", agentResume: "7" },
+    { sent: "a wrong number", agentResume: { ...resume, lastSeq: -1 } },
+    { sent: "no number", agentResume: { turns: [] } },
+    {
+      sent: "a turn without an ID",
+      agentResume: { ...resume, turns: [{ conversationId: "c1" }] },
+    },
+  ])(
+    "pairs a returning console that sends $sent, and passes on only what is well formed",
+    ({ agentResume, passedOn }) => {
+      // Given a console that was paired
+      const log = vi.fn()
+      const { session } = makeSession({ log })
+      const channel = makeAgentChannel()
+      session.attachAgentChannel(channel)
+      const first = makeFakeBrowser()
+      session.attachBrowser(first.conn)
+      sendHello(session)
+      const issued = getSessionId(session)
+      session.handleSocketClose(first.conn)
+
+      // When
+      const back = makeFakeBrowser()
+      session.attachBrowser(back.conn, issued)
+      sendHello(
+        session,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        agentResume as AgentResume,
+      )
+
+      // Then
+      expect(back.sent.find((m) => m.type === "hello_ack")).toMatchObject({
+        resumed: true,
+      })
+      expect(channel.onBrowserAttached.mock.lastCall).toEqual([true, passedOn])
+      expect(log.mock.calls.filter(([level]) => level === "WARN")).toHaveLength(
+        passedOn || agentResume === undefined ? 0 : 1,
+      )
+    },
+  )
+
+  it("tells the agent once the console answered a ping", () => {
+    // Given a paired console and a ping
+    vi.useFakeTimers()
+    const { session } = makeSession()
+    const channel = makeAgentChannel()
+    const onAnswered = vi.fn()
+    channel.onPingSent.mockReturnValue(onAnswered)
+    session.attachAgentChannel(channel)
+    const browser = makeFakeBrowser()
+    session.attachBrowser(browser.conn)
+    sendHello(session)
+    vi.advanceTimersByTime(5_000)
+    const ping = browser.sent.find((m) => m.type === "ping")!
+    const pong = { ...ping, type: "pong" as const }
+
+    // When it answers another one, then this one, twice
+    session.handleMessage({ ...pong, nonce: "other" })
+    const answeredTooEarly = onAnswered.mock.calls.length
+    session.handleMessage(pong)
+    session.handleMessage(pong)
+
+    // Then
+    expect(answeredTooEarly).toBe(0)
+    expect(onAnswered).toHaveBeenCalledTimes(1)
   })
 
   it("passes a rejected prompt or answer on to the agent channel, so the console gets an answer", () => {

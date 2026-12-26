@@ -50,6 +50,7 @@ const startServer = async (
     handleRejectedMessage: () => undefined,
     onBrowserAttached: () => undefined,
     onBrowserDetached: () => undefined,
+    onPingSent: () => () => undefined,
   })
   const server = await startQuestdbMcpHttpServer({
     session,

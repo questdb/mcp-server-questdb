@@ -2,6 +2,7 @@ import type {
   AgentInboundMessage,
   AgentInfo,
   AgentOutboundMessage,
+  AgentResume,
 } from "./agentProtocol.js"
 
 export type LogLevel = "ERROR" | "WARN" | "INFO" | "DEBUG"
@@ -56,6 +57,8 @@ export type HelloMessage = {
   consoleOrigin: string
   tools: ToolSchema[]
   permissions: MCPPermissions
+  // Chat mode, from a console that comes back.
+  agentResume?: AgentResume
 }
 
 export type HelloAckMessage = {

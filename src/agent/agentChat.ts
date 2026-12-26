@@ -12,12 +12,12 @@ import type {
   AgentQuestionField,
   AgentQuestionMessage,
   AgentPromptMessage,
+  AgentResume,
   AgentState,
   AgentTurnResult,
 } from "../agentProtocol.js"
 import { questionAnswerError } from "../agentProtocol.js"
 import type { Log } from "../types.js"
-import { MAX_REPLAY_BYTES } from "../wsServer.js"
 import {
   agentStopped,
   withTimeout,
@@ -37,6 +37,7 @@ import {
   type UnconfirmedAgentConfig,
 } from "./agentConfig.js"
 import { AgentProcesses } from "./agentProcesses.js"
+import { EXPIRED_REPLY, INCOMPLETE_REPLY, KeptFrames } from "./keptFrames.js"
 import { LocalImageStream } from "./localImages.js"
 import {
   AGENT_MODE_INSTRUCTIONS,
@@ -76,11 +77,6 @@ const LEFTOVER_REQUEST_MS = 30_000
 // Each configuration lists all of the agent's models, and every status has
 // those of this many conversations.
 const MAX_REPORTED_CONVERSATIONS = 10
-const MAX_BUFFERED_MESSAGES = 5_000
-const EXPIRED_REPLY =
-  "The reply expired while the Console was disconnected. Please retry."
-const INCOMPLETE_REPLY =
-  "The reply was too large to restore after reconnecting. Please retry."
 
 export const MISSING_TOOLS_HINT = `Check its settings for the MCP server ${QUESTDB_MCP_SERVER_NAME}, then run connect again.`
 
@@ -100,45 +96,6 @@ const CLAUDE_SESSION_META = {
   claudeCode: {
     options: { allowedTools: [`mcp__${QUESTDB_MCP_SERVER_NAME}`] },
   },
-}
-
-type BufferedMessage = {
-  msg: AgentOutboundMessage
-  bytes: number
-}
-
-const messageBytes = (msg: AgentOutboundMessage): number =>
-  Buffer.byteLength(JSON.stringify(msg))
-
-// Only terminal control frames survive detached grace expiry: question
-// closures dismiss cards that closed offline, and turn ends settle completed
-// turns (rewritten to expired unless already failed or cancelled).
-const expireBufferedMessage = (entry: BufferedMessage): BufferedMessage[] => {
-  const { msg } = entry
-  switch (msg.type) {
-    case "agent_question_closed":
-      return [entry]
-    case "agent_turn_end": {
-      if (
-        msg.result.outcome === "failed" ||
-        msg.result.stopReason === "cancelled"
-      ) {
-        return [entry]
-      }
-      const next: AgentOutboundMessage = {
-        ...msg,
-        result: {
-          outcome: "failed",
-          error: EXPIRED_REPLY,
-        },
-      }
-      return [{ msg: next, bytes: messageBytes(next) }]
-    }
-    case "agent_update":
-    case "agent_status":
-    case "agent_question":
-      return []
-  }
 }
 
 type AgentChatConfig = {
@@ -457,19 +414,14 @@ export class AgentChat implements AgentChannel {
   // Wakes the messages that wait for a console page, or for the message before
   // them to end.
   private waiting: (() => void)[] = []
-  private outbox: BufferedMessage[] = []
-  private outboxBytes = 0
-  private readonly maxBufferedBytes: number
+  private readonly frames: KeptFrames
   private graceTimer: ReturnType<typeof setTimeout> | null = null
   private stopped = false
   private restartCount = 0
 
   constructor(private config: AgentChatConfig) {
     this.info = config.info
-    this.maxBufferedBytes = Math.max(
-      0,
-      config.maxBufferedBytes ?? MAX_REPLAY_BYTES,
-    )
+    this.frames = new KeptFrames(config.maxBufferedBytes)
     this.processes = new AgentProcesses({
       launch: config.launch,
       cwd: config.info.cwd,
@@ -543,32 +495,64 @@ export class AgentChat implements AgentChannel {
     }
   }
 
-  onBrowserAttached(sameConsole: boolean): void {
+  onBrowserAttached(sameConsole: boolean, resume?: AgentResume): void {
     if (this.stopped) return
-    this.browserAttached = true
     if (this.graceTimer) clearTimeout(this.graceTimer)
     this.graceTimer = null
-    // A fresh console, like a reloaded page, knows none of the running turns:
-    // it would drop their updates, and could neither see nor stop them while
-    // they block their conversations and call its tools. They are stopped.
-    if (!sameConsole) {
-      this.clearOutbox()
-      for (const conversationId of this.activeTurns.keys()) {
-        this.config.log(
-          "INFO",
-          `stopping the turn of conversation ${conversationId}: a new console paired`,
-        )
-        this.cancelTurn(conversationId)
-      }
-    }
+    // What this ends joins the kept frames: the console gets them in order.
+    this.browserAttached = false
+    if (sameConsole) this.resumeTurns(resume)
+    else this.stopTurnsOfOtherConsole()
+    this.browserAttached = true
     this.sendStatus()
-    const buffered = this.outbox
-    this.clearOutbox()
-    for (const { msg } of buffered) this.deliver(msg)
-    for (const pending of this.pendingQuestions.values()) {
-      this.config.send(pending.message)
-    }
+    for (const frame of this.frames.all())
+      if (this.config.send(frame.msg)) frame.written = true
+    for (const pending of this.pendingQuestions.values())
+      this.deliver(pending.message)
     this.wakeWaiting()
+  }
+
+  // A fresh console, like a reloaded page, knows none of the running turns:
+  // it would drop their updates, and could neither see nor stop them while
+  // they block their conversations and call its tools. They are stopped.
+  private stopTurnsOfOtherConsole(): void {
+    this.frames.clear()
+    for (const conversationId of this.activeTurns.keys()) {
+      this.config.log(
+        "INFO",
+        `stopping the turn of conversation ${conversationId}: a new console paired`,
+      )
+      this.cancelTurn(conversationId)
+    }
+  }
+
+  private resumeTurns(resume: AgentResume | undefined): void {
+    this.stopIncomplete(this.frames.leaveMissing(resume?.lastSeq))
+    // What the console wrote to the old connection can be lost: a Stop, or
+    // the message itself.
+    for (const { conversationId, turnId, cancelled } of resume?.turns ?? []) {
+      if (this.frames.hasEnd(turnId)) continue
+      const active = this.activeTurns.get(conversationId)
+      if (cancelled) this.cancelTurn(conversationId, undefined, turnId)
+      else if (active?.turnId !== turnId && active?.next?.turnId !== turnId)
+        this.sendTurnEnd(conversationId, turnId, {
+          outcome: "failed",
+          error: `The connection to ${this.info.label} was lost.`,
+        })
+    }
+  }
+
+  // The end of a reply that finished already is among the kept frames.
+  private stopIncomplete(turnIds: Set<string>): void {
+    for (const [conversationId, turn] of this.activeTurns) {
+      if (!turnIds.has(turn.turnId)) continue
+      turn.replayError = "overflow"
+      this.cancelTurn(conversationId, undefined, turn.turnId)
+    }
+  }
+
+  onPingSent(): () => void {
+    return this.frames.mark()
   }
 
   // A console frame that failed validation still gets an answer, so the
@@ -595,9 +579,7 @@ export class AgentChat implements AgentChannel {
     this.graceTimer = setTimeout(() => {
       this.graceTimer = null
       if (this.stopped) return
-      // Completed turns are no longer in activeTurns. Expire their content,
-      // but keep question closures and turn ends for the returning console.
-      this.replaceOutbox(this.outbox.flatMap(expireBufferedMessage))
+      this.frames.expire()
       for (const [conversationId, turn] of this.activeTurns) {
         // The prompt may have finished and be awaiting its session save.
         turn.replayError ??= "expired"
@@ -623,7 +605,7 @@ export class AgentChat implements AgentChannel {
       this.pendingQuestions.delete(requestId)
       pending.resolve({ kind: "closed" })
     }
-    this.clearOutbox()
+    this.frames.clear()
     this.forgetLiveSessions()
     return this.processes.stopAll()
   }
@@ -915,7 +897,7 @@ export class AgentChat implements AgentChannel {
     if (this.toolsState !== "missing" || this.toldMissingTools) return
     if (!this.browserAttached || turn.replayError) return
     this.flushReply(conversationId, turn)
-    this.toldMissingTools = this.config.send({
+    this.toldMissingTools = this.deliver({
       v: MCP_BRIDGE_VERSION,
       type: "agent_update",
       conversationId,
@@ -1547,16 +1529,14 @@ export class AgentChat implements AgentChannel {
   }
 
   private sendDispatched(conversationId: string, turnId: string): boolean {
-    return (
-      this.browserAttached &&
-      this.config.send({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_update",
-        conversationId,
-        turnId,
-        update: { kind: "dispatched" },
-      })
-    )
+    if (!this.browserAttached) return false
+    return this.deliver({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_update",
+      conversationId,
+      turnId,
+      update: { kind: "dispatched" },
+    })
   }
 
   private wakeWaiting(): void {
@@ -1918,7 +1898,7 @@ export class AgentChat implements AgentChannel {
       else if (request.toolCall.kind !== "switch_mode")
         turn.unshownRequests.set(toolCallId, request)
     }
-    // The turn is stopped when what it reports no longer fits the outbox.
+    // The turn is stopped when what it reports cannot be kept for the console.
     if (turn.cancellation.signal.aborted)
       return Promise.resolve(CANCELLED_PERMISSION)
     const { name, kind, title } = request.toolCall
@@ -2136,7 +2116,7 @@ export class AgentChat implements AgentChannel {
         },
       })
     }
-    this.config.send(pending.message)
+    this.deliver(pending.message)
   }
 
   private resolveQuestion(
@@ -2175,50 +2155,26 @@ export class AgentChat implements AgentChannel {
 
   // ---- Delivery -------------------------------------------------------------
 
-  private clearOutbox(): void {
-    this.outbox = []
-    this.outboxBytes = 0
-  }
-
-  private replaceOutbox(entries: BufferedMessage[]): void {
-    this.outbox = entries
-    this.outboxBytes = entries.reduce((total, entry) => total + entry.bytes, 0)
-  }
-
-  // Only status and pending questions can be rebuilt on reconnect. Replay
-  // closures from the outbox before showing the remaining questions.
-  private deliver(msg: AgentOutboundMessage): void {
+  // The one way out. Returns whether the message was written to a socket. The
+  // status and pending questions are rebuilt on reconnect; all other messages
+  // are kept until the console has them.
+  private deliver(msg: AgentOutboundMessage): boolean {
+    if (msg.type === "agent_status" || msg.type === "agent_question")
+      return this.browserAttached && this.config.send(msg)
     const turn =
       msg.type === "agent_update"
         ? this.activeTurns.get(msg.conversationId)
         : undefined
-    if (turn?.replayError) return
-    if (this.browserAttached && this.config.send(msg)) return
-    if (this.stopped) return
-    if (msg.type === "agent_status" || msg.type === "agent_question") return
-    const bytes = messageBytes(msg)
-    // Never let a full update buffer swallow a turn end or a question closure.
-    // If text was lost, discard just that turn's replay, including its tail.
-    if (
-      msg.type === "agent_update" &&
-      (this.outbox.length >= MAX_BUFFERED_MESSAGES ||
-        this.outboxBytes + bytes > this.maxBufferedBytes)
-    ) {
-      if (turn && turn.turnId === msg.turnId) {
-        turn.replayError = "overflow"
-        this.replaceOutbox(
-          this.outbox.filter(
-            ({ msg: entry }) =>
-              entry.type !== "agent_update" ||
-              entry.conversationId !== msg.conversationId ||
-              entry.turnId !== msg.turnId,
-          ),
-        )
-        this.cancelTurn(msg.conversationId, undefined, turn.turnId)
-      }
-      return
+    if (turn?.replayError) return false
+    const frame = this.frames.add(msg)
+    frame.written = this.browserAttached && this.config.send(frame.msg)
+    if (msg.type !== "agent_update") return frame.written
+    if (msg.update.kind === "dispatched") {
+      // It is sent once a console is there (see runTurn), so never kept for one.
+      if (!frame.written) this.frames.remove(frame)
+    } else {
+      this.stopIncomplete(this.frames.fit())
     }
-    this.outbox.push({ msg, bytes })
-    this.outboxBytes += bytes
+    return frame.written
   }
 }

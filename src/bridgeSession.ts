@@ -23,8 +23,10 @@ import type {
   AgentInboundMessage,
   AgentInfo,
   AgentOutboundMessage,
+  AgentResume,
 } from "./agentProtocol.js"
 import {
+  parseAgentResume,
   parseInboundAgentMessage,
   rejectionOf,
   type InboundRejection,
@@ -170,7 +172,11 @@ export type AgentChannel = {
   handleRejectedMessage: (rejection: InboundRejection) => void
   // `sameConsole`: the console that left is back, with the turns it started.
   // False for a fresh console, like a reloaded page, which knows none of them.
-  onBrowserAttached: (sameConsole: boolean) => void
+  // `resume`: what that console has, if it says.
+  onBrowserAttached: (sameConsole: boolean, resume?: AgentResume) => void
+  // Returns what to call once the console answered the ping: it has handled
+  // everything sent before by then.
+  onPingSent: () => () => void
   onBrowserDetached: () => void
 }
 
@@ -248,7 +254,11 @@ export class BridgeSession {
   private inflight = new Map<string, InflightCall>()
   private pairWaiters: PairWaiter[] = []
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
-  private outstandingPing: { nonce: string; sentAtNs: bigint } | null = null
+  private outstandingPing: {
+    nonce: string
+    sentAtNs: bigint
+    onAnswered?: () => void
+  } | null = null
   private pongTimer: ReturnType<typeof setTimeout> | null = null
   private helloTimer: ReturnType<typeof setTimeout> | null = null
   private closeFallbackTimer: ReturnType<typeof setTimeout> | null = null
@@ -863,7 +873,11 @@ export class BridgeSession {
     }
 
     this.startHeartbeat()
-    this.agentChannel?.onBrowserAttached(isSameConsole)
+    if (!this.agentChannel) return
+    const resume = parseAgentResume(msg.agentResume)
+    if (msg.agentResume !== undefined && !resume)
+      this.config.log?.("WARN", "hello: agentResume ignored: malformed")
+    this.agentChannel.onBrowserAttached(isSameConsole, resume)
   }
 
   private handleToolResult(msg: ToolResultMessage): void {
@@ -905,6 +919,7 @@ export class BridgeSession {
       (monotonicNs() - this.outstandingPing.sentAtNs) / 1_000_000n,
     )
     this.config.log?.("DEBUG", `heartbeat: pong in ${elapsedMs}ms`)
+    this.outstandingPing.onAnswered?.()
     this.outstandingPing = null
     if (this.pongTimer) {
       clearTimeout(this.pongTimer)
@@ -937,7 +952,11 @@ export class BridgeSession {
     if (this.outstandingPing) return
     const nonce = generateNonce()
     const sentAtNs = monotonicNs()
-    this.outstandingPing = { nonce, sentAtNs }
+    this.outstandingPing = {
+      nonce,
+      sentAtNs,
+      onAnswered: this.agentChannel?.onPingSent(),
+    }
     this.browser.send({
       v: MCP_BRIDGE_VERSION,
       type: "ping",

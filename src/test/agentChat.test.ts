@@ -16,6 +16,7 @@ import { WebSocket } from "ws"
 import type {
   AgentOutboundMessage,
   AgentQuestionMessage,
+  AgentResume,
   AgentStatusMessage,
   AgentTurnEndMessage,
 } from "../agentProtocol.js"
@@ -125,6 +126,7 @@ const startChat = async ({
         return false
       }
       outbox.push(msg)
+      if ("seq" in msg && msg.seq) handled.set(chat, msg.seq)
       for (const turnId of dispatchedTurns([msg])) onDispatched?.(chat, turnId)
       return true
     },
@@ -136,6 +138,15 @@ const startChat = async ({
   chat.start()
   return { chat, outbox, failedSends, store, storePath: path }
 }
+
+// The number of the last frame that each chat's console handled.
+const handled = new WeakMap<AgentChat, number>()
+
+// The same console is back, and says what it has.
+const comeBack = (
+  chat: AgentChat,
+  { lastSeq = handled.get(chat) ?? 0, turns = [] }: Partial<AgentResume> = {},
+) => chat.onBrowserAttached(true, { lastSeq, turns })
 
 const createBridge = () => {
   const session = new BridgeSession({
@@ -156,7 +167,7 @@ const createBridge = () => {
     session.attachBrowser(conn, lastSessionId)
     return () => session.handleSocketClose(conn)
   }
-  const hello = () => {
+  const hello = (agentResume?: AgentResume) => {
     session.handleMessage({
       v: MCP_BRIDGE_VERSION,
       type: "hello",
@@ -166,6 +177,7 @@ const createBridge = () => {
       consoleOrigin: "http://127.0.0.1:9000",
       tools: [],
       permissions: { grantSchemaAccess: true, read: true, write: false },
+      agentResume,
     })
     const pairing = session.getPairingSnapshot()
     if (!pairing.paired) throw new Error("expected paired")
@@ -1383,7 +1395,7 @@ describe("AgentChat", () => {
             "agent turn failed: The coding agent stopped.",
           ),
         )
-      chat.onBrowserAttached(true)
+      comeBack(chat)
 
       // Then the console learns whether the agent has it
       expect((await waitFor(outbox, turnEnd("c1"))).result).toMatchObject(
@@ -1616,7 +1628,7 @@ describe("AgentChat", () => {
     const deliveredWhileAway = outbox.filter(turnEnd("c1")).length
     expect(deliveredWhileAway).toBe(0)
     expect(replyText(outbox, "c1")).toBe("")
-    chat.onBrowserAttached(true)
+    comeBack(chat)
 
     // Then
     expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
@@ -4620,7 +4632,7 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
       else {
         chat.onBrowserDetached()
         await vi.advanceTimersByTimeAsync(DETACHED_GRACE_MS)
-        chat.onBrowserAttached(true)
+        comeBack(chat)
       }
 
       // Then it never reached the agent, and only it has ended
@@ -5012,6 +5024,378 @@ describe("AgentChat while the console is away", () => {
     return harness
   }
 
+  const numbered = (outbox: AgentOutboundMessage[]) =>
+    outbox.filter((msg) => "seq" in msg)
+
+  it.each(["edits", "question"])(
+    "sends a returning console all that follows the last frame it handled, once and in order (%s)",
+    async (text) => {
+      // Given replies of two chats that were written to the console's socket
+      const { chat, outbox } = await startChat()
+      prompt(chat, "c1", text)
+      prompt(chat, "c2", "two links")
+      if (text === "question") {
+        await waitFor(
+          outbox,
+          (msg): msg is AgentQuestionMessage =>
+            msg.type === "agent_question" && msg.conversationId === "c1",
+        )
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_cancel",
+          conversationId: "c1",
+        })
+      }
+      await waitFor(outbox, turnEnd("c1"))
+      await vi.waitFor(() =>
+        expect(replyText(outbox, "c2")).toBe("first:accept"),
+      )
+      const written = numbered(outbox)
+      expect(written.length).toBeGreaterThan(3)
+
+      // When the socket had passed on only a part of them, however much
+      for (let has = 0; has <= written.length; has++) {
+        outbox.length = 0
+        comeBack(chat, { lastSeq: has })
+
+        // Then
+        expect(numbered(outbox)).toEqual(written.slice(has))
+      }
+    },
+  )
+
+  it("does not keep what the console handled before it answered a ping", async () => {
+    // Given a reply before a ping, and one between the ping and its answer
+    const { chat, outbox } = await startChat()
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+    const onAnswered = chat.onPingSent()
+    prompt(chat, "c2", "hello")
+    await waitFor(outbox, turnEnd("c2"))
+
+    // When
+    onAnswered()
+    outbox.length = 0
+    comeBack(chat, { lastSeq: 0 })
+
+    // Then
+    expect(replyText(outbox, "c1")).toBe("")
+    expect(outbox.some(turnEnd("c1"))).toBe(false)
+    expect(replyText(outbox, "c2")).toBe("echo:hello")
+    expect(outbox.filter(turnEnd("c2"))).toHaveLength(1)
+  })
+
+  it.each([
+    { has: "all of it", running: true, missing: 0 },
+    { has: "all but its last pieces", running: true, missing: 2 },
+    { has: "all but its last pieces", running: false, missing: 2 },
+    { has: "only its start", running: true, missing: Infinity },
+    { has: "only its start", running: false, missing: Infinity },
+  ])(
+    "lets a reply that is too large to keep go on, for a console that comes back with $has (running: $running)",
+    async ({ running, missing }) => {
+      // Given a console that is there while a reply outgrows what is kept
+      const { chat, outbox } = await startChat({ maxBufferedBytes: 800 })
+      prompt(chat, "c1", running ? "slow" : "burst:40")
+      if (running)
+        await vi.waitFor(() =>
+          expect(replyText(outbox, "c1").length).toBeGreaterThan(10),
+        )
+      else await waitFor(outbox, turnEnd("c1"))
+      expect(outbox.some(turnEnd("c1"))).toBe(!running)
+
+      // When the console comes back
+      const shown = replyText(outbox, "c1").length
+      const last = handled.get(chat)!
+      outbox.length = 0
+      comeBack(chat, { lastSeq: Math.max(1, last - missing) })
+
+      // Then it gets the rest, or is told that a part is missing
+      if (missing === Infinity) {
+        const { result } = await waitFor(outbox, turnEnd("c1"))
+        expect(result).toEqual({
+          outcome: "failed",
+          error: expect.stringMatching(/too large.*retry/i) as unknown,
+        })
+        expect(replyText(outbox, "c1")).toBe("")
+        return
+      }
+      expect(shown).toBeGreaterThan(10)
+      if (running) {
+        expect(replyText(outbox, "c1")).toBe(".".repeat(missing))
+        expect(outbox.some(turnEnd("c1"))).toBe(false)
+        await vi.waitFor(() =>
+          expect(replyText(outbox, "c1").length).toBeGreaterThan(missing + 2),
+        )
+      } else {
+        expect(outbox.filter(turnEnd("c1"))).toMatchObject([
+          { result: { outcome: "completed" } },
+        ])
+      }
+    },
+  )
+
+  it("stops the large reply, not the small one that is sent as they no longer fit", async () => {
+    // Given a large reply that still runs, and then a small one, while the
+    // console is away
+    let onLargeSent = () => {}
+    const largeSent = new Promise<void>((resolve) => (onLargeSent = resolve))
+    let onSmallReceived = () => {}
+    const smallReceived = new Promise<void>(
+      (resolve) => (onSmallReceived = resolve),
+    )
+    let onCancelled = () => {}
+    const cancelled = new Promise<void>((resolve) => (onCancelled = resolve))
+    let opened = 0
+    const app = acp
+      .agent()
+      .onRequest("initialize", () => ({
+        protocolVersion: acp.PROTOCOL_VERSION,
+      }))
+      .onRequest("session/new", () => ({ sessionId: `s${++opened}` }))
+      .onNotification("session/cancel", () => onCancelled())
+      .onRequest("session/prompt", async ({ client, params }) => {
+        const last = params.prompt.at(-1)
+        const isLarge = last?.type === "text" && last.text === "large"
+        if (!isLarge) onSmallReceived()
+        await (isLarge ? smallReceived : largeSent)
+        await client.notify("session/update", {
+          sessionId: params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: isLarge ? "a".repeat(800) : "ok" },
+          },
+        })
+        if (!isLarge) return { stopReason: "end_turn" }
+        onLargeSent()
+        await cancelled
+        return { stopReason: "cancelled" }
+      })
+    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
+    transport.mockImplementation(function (this: acp.ClientApp) {
+      transport.mockRestore()
+      return this.connect(app)
+    })
+    onTestFinished(() => transport.mockRestore())
+    const log = vi.fn<Log>()
+    const { chat, outbox } = await startChat({
+      log,
+      maxBufferedBytes: 1_000,
+      onDispatched: (chat) => {
+        if (dispatchedTurns(outbox).length === 2) chat.onBrowserDetached()
+      },
+    })
+    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "large")
+    prompt(chat, "c2", "small")
+    await vi.waitFor(() =>
+      expect(log).toHaveBeenCalledWith(
+        "INFO",
+        "agent turn finished: cancelled",
+      ),
+    )
+    await vi.waitFor(() =>
+      expect(log).toHaveBeenCalledWith("INFO", "agent turn finished: end_turn"),
+    )
+
+    // When the console is back
+    comeBack(chat)
+
+    // Then
+    const { result } = await waitFor(outbox, turnEnd("c1"))
+    expect(result).toMatchObject({
+      outcome: "failed",
+      error: expect.stringMatching(/too large/) as unknown,
+    })
+    expect(replyText(outbox, "c1")).toBe("")
+    expect(replyText(outbox, "c2")).toBe("ok")
+    expect(outbox.filter(turnEnd("c2"))).toMatchObject([
+      { result: { outcome: "completed" } },
+    ])
+  })
+
+  it("goes on with a small reply after a cut when another chat had a large one before", async () => {
+    // Given a running reply, and a large one that the console has
+    const { chat, outbox } = await startStreaming()
+    prompt(chat, "c2", "burst:5200")
+    await waitFor(outbox, turnEnd("c2"))
+    const shown = replyText(outbox, "c1").length
+
+    // When the running one writes more during a cut than it had before
+    chat.onBrowserDetached()
+    await new Promise((resolve) => setTimeout(resolve, (shown + 5) * 60))
+    comeBack(chat, { turns: [{ conversationId: "c1", turnId: "c1-slow" }] })
+
+    // Then
+    expect(replyText(outbox, "c1").length).toBeGreaterThan(2 * shown)
+    expect(outbox.some(turnEnd("c1"))).toBe(false)
+    expect(outbox.filter(turnEnd("c2"))).toMatchObject([
+      { result: { outcome: "completed" } },
+    ])
+    const numbers = numbered(outbox).map((msg) => ("seq" in msg ? msg.seq : 0))
+    expect(numbers).toEqual(numbers.map((_, i) => i + 1))
+  })
+
+  it.each([
+    ["may miss a part", false, "failed"],
+    ["has it so far", true, "completed"],
+  ] as const)(
+    "ends a reply as incomplete only when a console that does not say what it has %s",
+    async (_, answersPing, outcome) => {
+      // Given a running reply, a finished one, and a console that has them
+      const { chat, outbox } = await startStreaming()
+      prompt(chat, "c2", "hello")
+      await waitFor(outbox, turnEnd("c2"))
+      const onAnswered = chat.onPingSent()
+      if (answersPing) onAnswered()
+      outbox.length = 0
+
+      // When it comes back without a word on it
+      chat.onBrowserAttached(true)
+      if (answersPing)
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_cancel",
+          conversationId: "c1",
+        })
+
+      // Then
+      const { result } = await waitFor(outbox, turnEnd("c1"))
+      expect(result.outcome).toBe(outcome)
+      if (result.outcome === "failed") expect(result.error).toMatch(/too large/)
+      expect(outbox.filter(turnEnd("c2"))).toMatchObject(
+        answersPing ? [] : [{ result: { outcome: "failed" } }],
+      )
+      expect(replyText(outbox, "c2")).toBe("")
+    },
+  )
+
+  describe("with a message or a Stop that the old connection lost", () => {
+    const notReceived = { outcome: "completed", dispatched: false }
+    const lost = {
+      outcome: "failed",
+      error: "The connection to Fake Agent was lost.",
+    }
+
+    it("says that a message was lost, or cancelled if the user stopped it, and stops the running one", async () => {
+      // Given a running reply
+      const { chat, outbox } = await startStreaming()
+
+      // When
+      comeBack(chat, {
+        turns: [
+          { conversationId: "c1", turnId: "c1-slow", cancelled: true },
+          { conversationId: "c1", turnId: "c1-lost" },
+          { conversationId: "c2", turnId: "c2-lost" },
+          { conversationId: "c3", turnId: "c3-lost", cancelled: true },
+        ],
+      })
+
+      // Then
+      await waitFor(outbox, turnEnd("c1"))
+      await vi.waitFor(() =>
+        expect(
+          outbox.flatMap((msg) =>
+            msg.type === "agent_turn_end" ? [[msg.turnId, msg.result]] : [],
+          ),
+        ).toMatchObject([
+          ["c1-lost", lost],
+          ["c2-lost", lost],
+          ["c3-lost", notReceived],
+          ["c1-slow", { outcome: "completed", stopReason: "cancelled" }],
+        ]),
+      )
+    })
+
+    it("leaves a running reply, and gives a finished one its own end", async () => {
+      // Given a running reply, and one that ended unseen
+      const { chat, outbox } = await startStreaming()
+      prompt(chat, "c2", "hello")
+      const end = await waitFor(outbox, turnEnd("c2"))
+      outbox.length = 0
+
+      // When
+      comeBack(chat, {
+        lastSeq: end.seq! - 1,
+        turns: [
+          { conversationId: "c1", turnId: "c1-slow" },
+          { conversationId: "c2", turnId: "c2-hello", cancelled: true },
+        ],
+      })
+
+      // Then
+      expect(outbox.filter(turnEnd("c2"))).toEqual([end])
+      await vi.waitFor(() =>
+        expect(replyText(outbox, "c1").length).toBeGreaterThan(3),
+      )
+      expect(outbox.some(turnEnd("c1"))).toBe(false)
+    })
+
+    it.each([true, false])(
+      "does not send the agent a message withdrawn during the cut (the stopped one ended before: %s)",
+      async (endsBefore) => {
+        // Given a message that waits for a stopped one, and a cut
+        const log = vi.fn<Log>()
+        const { chat, outbox } = await startChat({
+          log,
+          onDispatched: (chat, turnId) => {
+            if (endsBefore && turnId === "c3-let go") chat.onBrowserDetached()
+          },
+        })
+        prompt(chat, "c1", "hang")
+        await vi.waitFor(() => expect(replyText(outbox, "c1")).toBe("working"))
+        chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_cancel",
+          conversationId: "c1",
+        })
+        prompt(chat, "c1", "hello")
+        const letGo = () => prompt(chat, "c3", "let go")
+        const hasEnded = () =>
+          vi.waitFor(() =>
+            expect(log).toHaveBeenCalledWith(
+              "INFO",
+              "agent turn finished: cancelled",
+            ),
+          )
+        if (endsBefore) {
+          letGo()
+          await hasEnded()
+        } else chat.onBrowserDetached()
+
+        // When the console withdraws the waiting message and comes back
+        comeBack(chat, {
+          turns: [
+            { conversationId: "c1", turnId: "c1-hang", cancelled: true },
+            { conversationId: "c1", turnId: "c1-hello", cancelled: true },
+          ],
+        })
+        if (!endsBefore) {
+          letGo()
+          await hasEnded()
+        }
+
+        // Then
+        await vi.waitFor(() =>
+          expect(
+            outbox
+              .filter(turnEnd("c1"))
+              .map(({ turnId }) => turnId)
+              .sort(),
+          ).toEqual(["c1-hang", "c1-hello"]),
+        )
+        expect(outbox.filter(turnEnd("c1"))).toContainEqual(
+          expect.objectContaining({
+            turnId: "c1-hello",
+            result: expect.objectContaining(notReceived) as unknown,
+          }),
+        )
+        expect(dispatchedTurns(outbox)).not.toContain("c1-hello")
+        expect(replyText(outbox, "c1")).toBe("working")
+      },
+    )
+  })
+
   it("tells a returning console when another pairing discarded its replay", async () => {
     // Given a console that leaves and is replaced
     const { chat } = await startChat()
@@ -5059,15 +5443,16 @@ describe("AgentChat while the console is away", () => {
     const failedRetry = attach(issued)
     failedRetry()
     expect(outbox.filter(turnEnd("c1"))).toHaveLength(0)
+    const has = () => ({ lastSeq: handled.get(chat) ?? 0, turns: [] })
     const close = attach(issued)
-    const resumed = hello()
+    const resumed = hello(has())
 
     // Then the same conversation gets its reply, even across another reconnect
     expect(replyText(outbox, "c1")).toBe("echo:hello")
     expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
     close()
     const finish = attach(resumed)
-    hello()
+    hello(has())
     expect(replyText(outbox, "c1")).toBe("echo:hello")
     expect(outbox.filter(turnEnd("c1"))).toMatchObject([
       {
@@ -5090,7 +5475,7 @@ describe("AgentChat while the console is away", () => {
       const writing = save(id, before, next)
       if (before?.instructionsPending && !next?.instructionsPending) {
         vi.advanceTimersByTime(DETACHED_GRACE_MS)
-        chat.onBrowserAttached(true)
+        comeBack(chat)
       }
       return writing
     })
@@ -5127,9 +5512,9 @@ describe("AgentChat while the console is away", () => {
       )
 
       // When the same console returns twice
-      chat.onBrowserAttached(true)
+      comeBack(chat)
       chat.onBrowserDetached()
-      chat.onBrowserAttached(true)
+      comeBack(chat)
 
       // Then it has a complete answer or an explicit failure, never a partial success
       expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
@@ -5203,7 +5588,7 @@ describe("AgentChat while the console is away", () => {
       )
 
       // When the console returns
-      chat.onBrowserAttached(true)
+      comeBack(chat)
 
       // Then the socket takes the whole replay, and only a complete reply ends
       // as completed
@@ -5285,7 +5670,7 @@ describe("AgentChat while the console is away", () => {
         ),
       ).toHaveLength(2),
     )
-    chat.onBrowserAttached(true)
+    comeBack(chat)
 
     // Then the overflowing turn fails cleanly without partial text, and reclaimed space fits c2
     expect(dispatchedTurns(outbox).sort()).toEqual(["c1-large", "c2-small"])
@@ -5317,9 +5702,9 @@ describe("AgentChat while the console is away", () => {
 
     // When the same console returns after replay has expired
     vi.advanceTimersByTime(DETACHED_GRACE_MS + 1)
-    chat.onBrowserAttached(true)
+    comeBack(chat)
     chat.onBrowserDetached()
-    chat.onBrowserAttached(true)
+    comeBack(chat)
 
     // Then it can settle the original turn without showing a partial success,
     // and knows that the agent has the message
@@ -5342,7 +5727,7 @@ describe("AgentChat while the console is away", () => {
     chat.onBrowserDetached()
     vi.advanceTimersByTime(DETACHED_GRACE_MS)
     vi.useRealTimers()
-    chat.onBrowserAttached(true)
+    comeBack(chat)
 
     // Then the agent was told to stop, and the turn ends as expired, not as
     // the user's Stop
@@ -5471,7 +5856,7 @@ describe("AgentChat while the console is away", () => {
       vi.useRealTimers()
       await sessionCancelled
 
-      chat.onBrowserAttached(true)
+      comeBack(chat)
 
       // Then agent_question_closed is delivered immediately on reconnect while expired updates stay dropped
       expect(
@@ -5500,7 +5885,7 @@ describe("AgentChat while the console is away", () => {
 
       outbox.length = 0
       chat.onBrowserDetached()
-      chat.onBrowserAttached(true)
+      comeBack(chat)
       expect(outbox.some((msg) => msg.type === "agent_question_closed")).toBe(
         false,
       )
@@ -5516,7 +5901,7 @@ describe("AgentChat while the console is away", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
     chat.onBrowserDetached()
     vi.advanceTimersByTime(DETACHED_GRACE_MS - 1)
-    chat.onBrowserAttached(true)
+    comeBack(chat)
     vi.advanceTimersByTime(DETACHED_GRACE_MS)
     vi.useRealTimers()
 
@@ -5980,7 +6365,7 @@ describe("AgentChat failures the console waits on", () => {
           msg.type === "agent_question" || msg.type === "agent_question_closed",
       )
     expect(questions()).toEqual([first])
-    chat.onBrowserAttached(true)
+    comeBack(chat)
 
     // Then the same console can show the new link without dismissing the old one
     expect(replyText(outbox, "c1")).toBe("first:accept")
@@ -6003,7 +6388,7 @@ describe("AgentChat failures the console waits on", () => {
 
     // When the console leaves and comes back
     chat.onBrowserDetached()
-    chat.onBrowserAttached(true)
+    comeBack(chat)
 
     // Then it is shown the question again
     expect(
@@ -6035,7 +6420,7 @@ describe("AgentChat failures the console waits on", () => {
     expect(replyText(failedSends, "c1")).toBe("echo:hello")
     writable = true
     chat.onBrowserDetached()
-    chat.onBrowserAttached(true)
+    comeBack(chat)
 
     // Then
     expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
@@ -6068,6 +6453,7 @@ describe("AgentChat failures the console waits on", () => {
       {
         v: MCP_BRIDGE_VERSION,
         type: "agent_turn_end",
+        seq: 1,
         conversationId: "c1",
         turnId: "t-lost",
         result: {
@@ -6504,7 +6890,7 @@ describe("AgentChat with a process per conversation", () => {
       // And reconnecting the same console does not re-emit the cancelled prompt
       outbox.length = 0
       chat.onBrowserDetached()
-      chat.onBrowserAttached(true)
+      comeBack(chat)
       expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
 
       // And a subsequent turn in the same conversation succeeds
@@ -6573,7 +6959,7 @@ describe("AgentChat with a process per conversation", () => {
     })
 
     // Then reconnecting replays the closure and turn end without re-showing the stale card
-    chat.onBrowserAttached(true)
+    comeBack(chat)
     expect(
       outbox.some(
         (msg) =>
@@ -6634,7 +7020,7 @@ describe("AgentChat with a process per conversation", () => {
     expect(results).toEqual([{ action: "cancel" }])
     outbox.length = 0
     chat.onBrowserDetached()
-    chat.onBrowserAttached(true)
+    comeBack(chat)
     expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
   })
 
@@ -7292,7 +7678,7 @@ describe("AgentChat with a tool call that needs permission", () => {
       onDispatched: (chat) => chat.onBrowserDetached(),
       log: (_, message) => {
         if (message === "agent turn finished: end_turn")
-          queueMicrotask(() => chat.onBrowserAttached(true))
+          queueMicrotask(() => comeBack(chat))
       },
     })
 

@@ -162,7 +162,7 @@ export const watchConsoleAgentChat = (
       setAnswered(true)
       channel.handleRejectedMessage(rejection)
     },
-    onBrowserAttached: (sameConsole) => {
+    onBrowserAttached: (sameConsole, resume) => {
       if (stopped) return
       stopWaiting()
       if (!(sameConsole && answered)) {
@@ -170,8 +170,9 @@ export const watchConsoleAgentChat = (
         timer = setTimeout(() => setAnswered(false), CONSOLE_AGENT_CHAT_WAIT_MS)
         timer.unref()
       }
-      channel.onBrowserAttached(sameConsole)
+      channel.onBrowserAttached(sameConsole, resume)
     },
+    onPingSent: () => channel.onPingSent(),
     onBrowserDetached: () => {
       stopWaiting()
       if (stopped) return
