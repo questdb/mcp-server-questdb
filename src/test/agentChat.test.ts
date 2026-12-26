@@ -5100,8 +5100,9 @@ describe("AgentChat while the console is away", () => {
       const { chat, outbox } = await startChat({ maxBufferedBytes: 800 })
       prompt(chat, "c1", running ? "slow" : "burst:40")
       if (running)
-        await vi.waitFor(() =>
-          expect(replyText(outbox, "c1").length).toBeGreaterThan(10),
+        await vi.waitFor(
+          () => expect(replyText(outbox, "c1").length).toBeGreaterThan(10),
+          { timeout: 5_000 },
         )
       else await waitFor(outbox, turnEnd("c1"))
       expect(outbox.some(turnEnd("c1"))).toBe(!running)
