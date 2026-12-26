@@ -11,11 +11,13 @@ import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 
 export type AgentId = AgentPresetId
 
-// LOG_PATH / LOG_LEVEL are deliberately omitted; users add them by hand to debug.
-export type BridgeEnv = {
-  CONSOLE_ORIGIN?: string
-  MCP_BRIDGE_PORT?: string
-}
+// The variables `setup` asks about. LOG_PATH / LOG_LEVEL are deliberately
+// omitted; users add them by hand to debug.
+export const SETUP_VARIABLES = ["CONSOLE_ORIGIN", "MCP_BRIDGE_PORT"] as const
+
+export type BridgeEnv = Partial<
+  Record<(typeof SETUP_VARIABLES)[number], string>
+>
 
 export type AgentConfig = {
   id: AgentId

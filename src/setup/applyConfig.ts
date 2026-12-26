@@ -3,7 +3,7 @@ import { dirname } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { findAgentCli } from "../agent/agentPresets.js"
 import type { AgentConfig, AgentId, BridgeEnv } from "./agents.js"
-import { SERVER_NAME } from "./agents.js"
+import { SERVER_NAME, SETUP_VARIABLES } from "./agents.js"
 import {
   execCodex,
   getCodexServer,
@@ -85,6 +85,18 @@ const isOffSwitch = ([key, value]: [string, unknown]): boolean =>
   (key === "disabled" && value === true) ||
   (key === "enabled" && value === false)
 
+// The env an entry gets: its own, in which `setup` replaces only the variables
+// it asks about. One without an answer is removed.
+const mergeEnv = (
+  ownEnv: Record<string, string> = {},
+  chosenEnv: BridgeEnv | null,
+): Record<string, string> => {
+  if (!chosenEnv) return ownEnv
+  const env = { ...ownEnv }
+  for (const name of SETUP_VARIABLES) delete env[name]
+  return Object.assign(env, chosenEnv)
+}
+
 const writeJsonEntry = async (
   agent: AgentConfig,
   path: string,
@@ -96,7 +108,7 @@ const writeJsonEntry = async (
   if (!existing && !chosenEnv) return { kind: "absent" }
   // Read only the key this agent honors (agents.ts envKey) — a stray inert
   // `env`/`environment` must not shadow or activate the live one.
-  const env = chosenEnv ?? stringEnv(existing?.[agent.envKey]) ?? {}
+  const env = mergeEnv(stringEnv(existing?.[agent.envKey]), chosenEnv)
   const kept = Object.entries(existing ?? {}).filter(
     (field) => !chosenEnv || !isOffSwitch(field),
   )
@@ -127,7 +139,7 @@ const writeCodexEntry = async (
     await mkdir(dirname(path), { recursive: true, mode: 0o700 })
   const existing = await getCodexServer(SERVER_NAME, exec)
   if (!existing && !chosenEnv) return { kind: "absent" }
-  const entry = agent.buildEntry(chosenEnv ?? existing?.env ?? {})
+  const entry = agent.buildEntry(mergeEnv(existing?.env, chosenEnv))
   const isOff = Object.entries(existing ?? {}).some(isOffSwitch)
   if (existing && sameCodexEntry(existing, entry) && !(chosenEnv && isOff))
     return { kind: "current" }
@@ -147,9 +159,9 @@ const writeCodexEntry = async (
 // this CLI's version, no matter what launched it before (range pins, corrupted
 // specs, node_modules paths). Its other fields are the user's. Everything else
 // in the config file, including bridge references outside the `questdb` entry,
-// is not ours to touch. `setup` passes the `chosenEnv` and turns the entry on.
-// Without it the entry keeps its own env, where users hand-add debug vars, stays
-// on or off, and is not added when it is missing.
+// is not ours to touch. The entry keeps its own env, where users hand-add debug
+// vars. `setup` passes its answers as `chosenEnv` and turns the entry on. Without
+// them the entry stays on or off, and is not added when it is missing.
 export const writeAgentEntry = async (
   agent: AgentConfig,
   chosenEnv: BridgeEnv | null,

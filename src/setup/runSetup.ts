@@ -15,7 +15,12 @@ import {
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { brand, gray, green, red, renderBanner } from "./banner.js"
 import { armFastEscape, BACK, confirmBack, text } from "./prompts.js"
-import { buildAgents, type AgentConfig, type AgentId } from "./agents.js"
+import {
+  buildAgents,
+  SETUP_VARIABLES,
+  type AgentConfig,
+  type AgentId,
+} from "./agents.js"
 import {
   detectInstalledAgents,
   writeAgentEntry,
@@ -106,14 +111,11 @@ const printReview = (
   out(
     `    Agents: ${selectedIds.map((id) => agents[id].displayName).join(", ")}\n`,
   )
-  const envEntries = Object.entries(buildBridgeEnv(values))
-  if (envEntries.length === 0) {
-    out("    Env:    all defaults — no env block will be written\n")
-  } else {
-    out("    Env:\n")
-    for (const [k, v] of envEntries) out(`      ${k} = ${v}\n`)
-  }
-  out("\n")
+  const env = buildBridgeEnv(values)
+  out("    Env:\n")
+  for (const name of SETUP_VARIABLES)
+    out(`      ${name} ${env[name] ? `= ${env[name]}` : "not set"}\n`)
+  out("      Other variables in an existing entry stay.\n\n")
 }
 
 // `connect` asks which agent to run; name it when the user set up exactly
@@ -127,7 +129,7 @@ export const setupLabelOf = (result: EntryResult): string => {
   if (result.kind !== "overwritten") return "configured"
   // Codex does not list all of an entry's settings.
   const lost = result.lost.length ? `${result.lost.join(", ")} and ` : ""
-  return `configured (overwritten; removed ${lost}any other settings you added, like tool approval modes)`
+  return `configured (overwritten; removed ${lost}any other settings you added outside env, like tool approval modes)`
 }
 
 export const runSetup = async (): Promise<number> => {

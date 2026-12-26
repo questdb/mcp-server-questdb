@@ -494,15 +494,15 @@ describe("writeAgentEntry — codex CLI delegation", () => {
   it.each([
     [
       { transport: { ...stdio("old"), env_vars: [] } },
-      "configured (overwritten; removed any other settings you added, like tool approval modes)",
+      "configured (overwritten; removed any other settings you added outside env, like tool approval modes)",
     ],
     [
       { enabled: false, enabled_tools: ["run_query"], tool_timeout_sec: 120 },
-      "configured (overwritten; removed enabled_tools, tool_timeout_sec and any other settings you added, like tool approval modes)",
+      "configured (overwritten; removed enabled_tools, tool_timeout_sec and any other settings you added outside env, like tool approval modes)",
     ],
     [
       { transport: { ...stdio("old"), cwd: "/a", env_vars: ["TOKEN"] } },
-      "configured (overwritten; removed cwd, env_vars and any other settings you added, like tool approval modes)",
+      "configured (overwritten; removed cwd, env_vars and any other settings you added outside env, like tool approval modes)",
     ],
   ])(
     "says what Codex's own CLI drops from an entry with %j",
@@ -519,9 +519,15 @@ describe("writeAgentEntry — codex CLI delegation", () => {
   )
 
   it("leaves a Codex entry alone that already starts the same way", async () => {
-    // Given an entry of this version that the user limited
+    // Given an entry of this version that the user limited and gave a variable
     const { exec, calls } = fakeCodex([
-      existing(BRIDGE_PACKAGE_SPEC, { enabled_tools: ["run_query"] }),
+      existing(BRIDGE_PACKAGE_SPEC, {
+        enabled_tools: ["run_query"],
+        transport: {
+          ...stdio(BRIDGE_PACKAGE_SPEC),
+          env: { LOG_LEVEL: "INFO" },
+        },
+      }),
     ])
 
     // When applying
@@ -554,6 +560,43 @@ describe("writeAgentEntry — codex CLI delegation", () => {
       BRIDGE_PACKAGE_SPEC,
     ])
   })
+
+  it.each([
+    [{}, []],
+    [{ CONSOLE_ORIGIN: "http://new" }, ["--env", "CONSOLE_ORIGIN=http://new"]],
+  ])(
+    "passes Codex the variables the user added, next to the answers %j",
+    async (answers, asked) => {
+      // Given an old Codex entry with variables that setup asks about, and one
+      // that it does not
+      const env = {
+        CONSOLE_ORIGIN: "http://old",
+        MCP_BRIDGE_PORT: "9123",
+        LOG_LEVEL: "DEBUG",
+      }
+      const { exec, calls } = fakeCodex([
+        existing("old", { transport: { ...stdio("old"), env } }),
+        added,
+      ])
+
+      // When applying
+      await writeAgentEntry(buildAgents().codex, answers, exec)
+
+      // Then only the variables that setup asks about change
+      expect(calls[1]).toEqual([
+        "mcp",
+        "add",
+        "questdb",
+        "--env",
+        "LOG_LEVEL=DEBUG",
+        ...asked,
+        "--",
+        "npx",
+        "-y",
+        BRIDGE_PACKAGE_SPEC,
+      ])
+    },
+  )
 
   it("reports failed when the codex CLI errors", async () => {
     // Given a codex whose config can't be loaded
@@ -591,6 +634,65 @@ describe("writeAgentEntry — JSON files", () => {
       "configured",
     ])
   })
+
+  const local = { command: "npx", args: ["-y", "old"] }
+  const debug = { LOG_LEVEL: "DEBUG", LOG_PATH: "/tmp/a.log" }
+  const asked = { CONSOLE_ORIGIN: "http://old", MCP_BRIDGE_PORT: "9123" }
+  const port = { MCP_BRIDGE_PORT: "9200" }
+  it.each([
+    ["no environment", local, undefined, {}, undefined],
+    ["only variables setup asks about", local, asked, {}, undefined],
+    ["only the user's variables", local, debug, {}, debug],
+    ["both, all answers default", local, { ...asked, ...debug }, {}, debug],
+    [
+      "both, a new port",
+      local,
+      { ...asked, ...debug },
+      port,
+      { ...debug, ...port },
+    ],
+    [
+      "values that are not strings",
+      local,
+      { MCP_BRIDGE_PORT: 9123, DEBUG: true, LEVEL: 5, NONE: null },
+      {},
+      { DEBUG: "true", LEVEL: "5" },
+    ],
+    [
+      "a remote server",
+      { url: "http://x/mcp" },
+      debug,
+      port,
+      { ...debug, ...port },
+    ],
+  ])(
+    "sets only the variables setup asks about in an entry with %s",
+    async (_name, launch, before, answers, after) => {
+      const jsonAgents = Object.values(buildAgents()).filter(
+        ({ format }) => format === "json",
+      )
+      for (const known of jsonAgents) {
+        // Given each agent's entry with that environment
+        const path = join(makeTempDir(), "mcp.json")
+        const agent = { ...known, configPaths: [path] }
+        const { configKey, envKey } = agent
+        const entry = { ...launch, [envKey]: before }
+        writeFileSync(path, JSON.stringify({ [configKey]: { questdb: entry } }))
+
+        // When setup runs, twice
+        const first = await writeAgentEntry(agent, answers)
+        const second = await writeAgentEntry(agent, answers)
+
+        // Then the user's variables stay, and only the first run changes it
+        const config = JSON.parse(readFileSync(path, "utf8")) as Record<
+          string,
+          { questdb: Record<string, unknown> }
+        >
+        expect(config[configKey].questdb[envKey]).toEqual(after)
+        expect([first.kind, second.kind]).toEqual(["updated", "current"])
+      }
+    },
+  )
 
   it.each([
     ["compact, without a final newline", undefined, ""],

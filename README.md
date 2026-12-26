@@ -144,15 +144,16 @@ For versions earlier than 0.3.0, use the former package name instead:
 
 You can run `setup` again to change these settings. `setup` and `upgrade`
 change only how an existing `questdb` entry starts the MCP server, and keep the
-other fields you added, like tool limits. `setup` also turns on an entry that you
-turned off; `upgrade` leaves it off.
+other fields and environment variables you added, like tool limits and
+`LOG_LEVEL`. `setup` also turns on an entry that you turned off; `upgrade`
+leaves it off.
 
 Codex is the exception: its own `codex mcp add` replaces the whole entry when
 the version or a setting changes, or when `setup` turns it on, which removes tool
-limits, timeouts and any other settings you added. `setup` names those that Codex
-lists. It cannot name others, like tool approval modes, so note them before you
-run it and add them to `config.toml` again. `upgrade` does not change a Codex
-entry that is turned off, as Codex would turn it on.
+limits, timeouts and any other settings you added outside `env`. `setup` names
+those that Codex lists. It cannot name others, like tool approval modes, so note
+them before you run it and add them to `config.toml` again. `upgrade` does not
+change a Codex entry that is turned off, as Codex would turn it on.
 
 ### Manual setup
 
