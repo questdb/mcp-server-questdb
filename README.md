@@ -68,6 +68,10 @@ Antigravity CLI 1.5.0 or later includes ACP. When `GEMINI_API_KEY` is set in
 the terminal running `connect`, the MCP server selects Antigravity's Gemini API
 key sign-in method. Otherwise Antigravity uses its existing sign-in.
 
+Gemini CLI 0.68.0 or later is required. Older versions repeat earlier answers
+in a new reply when a chat is continued. If yours came from npm,
+`npm install -g @google/gemini-cli@latest` updates it.
+
 For Gemini CLI, `connect` checks workspace trust before starting the agent
 or opening the Web Console. Choose **Trust for this connection** for temporary
 access, or **Always trust this folder in Gemini** to save the workspace in

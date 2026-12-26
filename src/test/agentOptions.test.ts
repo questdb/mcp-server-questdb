@@ -1996,6 +1996,98 @@ describe("the Cursor preset", () => {
   })
 })
 
+describe.skipIf(process.platform === "win32")("the Gemini preset", () => {
+  let bin: string
+  beforeEach(() => {
+    bin = mkdtempSync(join(tmpdir(), "gemini-bin-"))
+    vi.stubEnv("PATH", bin)
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    rmSync(bin, { recursive: true, force: true })
+  })
+
+  // A Gemini CLI that answers `--version` with `answer`.
+  const installGemini = (answer: string): string => {
+    const command = join(bin, "gemini")
+    writeFileSync(
+      command,
+      `#!/bin/sh\nif [ "$1" = "--version" ]; then\n${answer}\nfi\n`,
+    )
+    chmodSync(command, 0o755)
+    return command
+  }
+
+  const resolveGemini = (log = vi.fn()) =>
+    resolveAgentLaunch(
+      { kind: "preset", id: "gemini" },
+      { log, notify: vi.fn() },
+    )
+
+  it.each([
+    "0.61.0",
+    "0.67.0",
+    "0.67.0-preview.0",
+    "0.67.0-nightly.20261103.g0ac57c029",
+    "0.9.0",
+  ])("asks to update Gemini CLI %s", async (version) => {
+    // Given a Gemini CLI that replays old history after session/load
+    installGemini(`echo ${version}`)
+
+    // When
+    const resolving = resolveGemini()
+
+    // Then
+    await expect(resolving).rejects.toThrow(
+      `Your Gemini CLI is version ${version}, but the QuestDB Web Console needs 0.68.0 or later. Update it, for example with \`npm install -g @google/gemini-cli@latest\`, then run the connect command again.`,
+    )
+  })
+
+  it.each([
+    ["0.68.0", "echo 0.68.0"],
+    ["0.68.0-preview.0", "echo 0.68.0-preview.0"],
+    [
+      "the first nightly with the fix",
+      "echo 0.67.0-nightly.20261104.g89e9d25d6",
+    ],
+    [
+      "0.71.1 after a warning",
+      "echo 'Warning: node 0.1.2 is old'; echo 0.71.1",
+    ],
+    ["1.0.0", "echo 1.0.0"],
+  ])("starts Gemini CLI %s", async (_, answer) => {
+    // Given
+    const command = installGemini(answer)
+    const log = vi.fn()
+
+    // When
+    const resolved = await resolveGemini(log)
+
+    // Then
+    expect(resolved).toMatchObject({ command, args: ["--acp"] })
+    expect(log).not.toHaveBeenCalledWith("WARN", expect.anything())
+  })
+
+  it.each([
+    ["prints no version", "echo unknown"],
+    ["fails", "echo 0.61.0; exit 3"],
+  ])("starts a Gemini CLI that %s, and logs why", async (_, answer) => {
+    // Given
+    const command = installGemini(answer)
+    const log = vi.fn()
+
+    // When
+    const resolved = await resolveGemini(log)
+
+    // Then
+    expect(resolved.command).toBe(command)
+    expect(log).toHaveBeenCalledWith(
+      "WARN",
+      expect.stringContaining(`could not check ${command}`),
+    )
+  })
+})
+
 describe("the Pi preset", () => {
   const PI_PACKAGE = join("@earendil-works", "pi-coding-agent")
   const originalNodeVersion = Object.getOwnPropertyDescriptor(

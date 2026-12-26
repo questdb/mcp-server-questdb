@@ -10,6 +10,7 @@ import {
 } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join } from "node:path"
+import { promisify } from "node:util"
 import type { Log } from "../types.js"
 import { pathFolders, resolveUserPath } from "../userPaths.js"
 import {
@@ -40,7 +41,12 @@ export type AgentLaunch = {
   shell?: boolean
 }
 
-type CliCheck = { args: string[]; accepts: RegExp; otherwise: string }
+type CliCheck = {
+  args: string[]
+  // Says why the CLI cannot be used, from what it printed, or null when it can.
+  // Throws when the output does not tell.
+  problemIn: (output: string) => string | null
+}
 
 type AgentPreset = {
   label: string
@@ -53,6 +59,32 @@ type AgentPreset = {
 }
 
 const isWindows = process.platform === "win32"
+
+const cursorProblem = (output: string): string | null =>
+  /^Usage: \S+ acp\b/m.test(output)
+    ? null
+    : "Your Cursor CLI is too old to work with the QuestDB Web Console. Update it with `cursor-agent update`, then run the connect command again."
+
+// Before 0.68.0, Gemini CLI still sends a reopened session's old history after
+// it answered session/load, so it would show up in the next reply. The nightly
+// builds of 0.67.0 got the fix on 2026-11-04, so a nightly's date tells.
+const GEMINI_MIN_MINOR = 68
+const GEMINI_MIN_NIGHTLY = 20261104
+
+const geminiProblem = (output: string): string | null => {
+  const match =
+    /^v?((\d+)\.(\d+)\.\d+(?:-nightly\.(\d{8}))?(?:[-+.]\S*)?)\s*$/m.exec(
+      output,
+    )
+  if (!match) throw new Error("it did not print its version")
+  const [, version, major, minor, nightly] = match
+  const isRecent = nightly
+    ? Number(nightly) >= GEMINI_MIN_NIGHTLY
+    : Number(major) > 0 || Number(minor) >= GEMINI_MIN_MINOR
+  return isRecent
+    ? null
+    : `Your Gemini CLI is version ${version}, but the QuestDB Web Console needs 0.${GEMINI_MIN_MINOR}.0 or later. Update it, for example with \`npm install -g @google/gemini-cli@latest\`, then run the connect command again.`
+}
 
 export const AGENT_PRESETS = {
   claude: {
@@ -67,12 +99,7 @@ export const AGENT_PRESETS = {
     cli: "cursor-agent",
     args: ["acp"],
     authMethodId: "cursor_login",
-    check: {
-      args: ["help", "acp"],
-      accepts: /^Usage: \S+ acp\b/m,
-      otherwise:
-        "Your Cursor CLI is too old to work with the QuestDB Web Console. Update it with `cursor-agent update`, then run the connect command again.",
-    },
+    check: { args: ["help", "acp"], problemIn: cursorProblem },
   },
   antigravity: { label: "Antigravity", cli: "agy", args: ["acp"] },
   opencode: {
@@ -83,7 +110,12 @@ export const AGENT_PRESETS = {
   },
   pi: { label: "Pi", cli: "pi", args: [], adapterEnv: "PI_ACP_PI_PACKAGE_DIR" },
   copilot: { label: "GitHub Copilot", cli: "copilot", args: ["--acp"] },
-  gemini: { label: "Gemini CLI", cli: "gemini", args: ["--acp"] },
+  gemini: {
+    label: "Gemini CLI",
+    cli: "gemini",
+    args: ["--acp"],
+    check: { args: ["--version"], problemIn: geminiProblem },
+  },
 } as const satisfies Record<string, AgentPreset>
 
 export type AgentPresetId = keyof typeof AGENT_PRESETS
@@ -275,23 +307,25 @@ const CHECK_TIMEOUT_MS = 15_000
 
 // A check that cannot run does not block the agent: it is logged, and the
 // agent's own start reports a real problem.
-const runCliCheck = (command: string, check: CliCheck, log: Log) =>
-  new Promise<void>((resolve, reject) => {
-    const shell = needsWindowsShell(command)
-    execFile(
+const runCliCheck = async (command: string, check: CliCheck, log: Log) => {
+  const shell = needsWindowsShell(command)
+  let problem: string | null
+  try {
+    const { stdout, stderr } = await promisify(execFile)(
       spawnCommandOf({ command, shell }),
       spawnArgsOf({ args: check.args, shell }),
       { timeout: CHECK_TIMEOUT_MS, shell, windowsHide: true },
-      (err, stdout, stderr) => {
-        if (err) {
-          log("WARN", `could not check ${command}: ${err.message}`)
-          return resolve()
-        }
-        if (check.accepts.test(`${stdout}${stderr}`)) return resolve()
-        reject(new AgentNotRunnable(check.otherwise))
-      },
     )
-  })
+    problem = check.problemIn(`${stdout}${stderr}`)
+  } catch (err) {
+    log(
+      "WARN",
+      `could not check ${command}: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return
+  }
+  if (problem) throw new AgentNotRunnable(problem)
+}
 
 const adapterEntry = async (
   id: AgentPresetId,
