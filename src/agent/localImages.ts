@@ -105,33 +105,41 @@ type LocalTarget = {
   relativeToCwd: boolean
 }
 
-// The file a markdown image points at on this machine; null for a web, an
-// inline or a network one.
-const localPathOf = (target: string, cwd: string): LocalTarget | null => {
-  const ref = target.startsWith("<") ? target.slice(1, -1) : target
-  if (/^(https?|data):/i.test(ref)) return null
+// The file `ref` names, decoded; null when it is not one on this machine.
+// Throws when `ref` cannot be decoded.
+const targetOf = (ref: string, cwd: string): LocalTarget | null => {
   if (/^file:/i.test(ref)) {
-    try {
-      const url = new URL(ref)
-      if (url.hostname !== "" && url.hostname !== "localhost") return null
-      const path = fileURLToPath(url)
-      return isNetworkPath(path) ? null : { path, relativeToCwd: false }
-    } catch {
-      return null
-    }
+    const url = new URL(ref)
+    if (url.hostname !== "" && url.hostname !== "localhost") return null
+    const path = fileURLToPath(url)
+    return isNetworkPath(path) ? null : { path, relativeToCwd: false }
   }
   if (isNetworkPath(ref)) return null
   const isUrl = !isDrivePath(ref) && /^[a-z][\w+.-]*:/i.test(ref)
   if (isUrl || ref.startsWith("#")) return null
-  try {
-    const path = decodeURIComponent(ref)
-    if (isNetworkPath(path)) return null
-    return isAbsolute(path)
-      ? { path, relativeToCwd: false }
-      : { path: resolve(cwd, path), relativeToCwd: true }
-  } catch {
-    return null
+  const path = decodeURIComponent(ref)
+  if (isNetworkPath(path)) return null
+  return isAbsolute(path)
+    ? { path, relativeToCwd: false }
+    : { path: resolve(cwd, path), relativeToCwd: true }
+}
+
+// The files a markdown image may mean on this machine; none for a web, an
+// inline or a network one. An agent may encode a "%" in a name as "%25" or
+// write the name as it is, so the decoded name comes first, then the written.
+const localTargetsOf = (target: string, cwd: string): LocalTarget[] => {
+  const ref = target.startsWith("<") ? target.slice(1, -1) : target
+  const targets: LocalTarget[] = []
+  for (const encoded of new Set([ref, ref.replaceAll("%", "%25")])) {
+    try {
+      const found = targetOf(encoded, cwd)
+      if (!found) return []
+      targets.push(found)
+    } catch {
+      // It cannot be decoded.
+    }
   }
+  return targets
 }
 
 const canonicalRoot = (dir: string): string | null => {
@@ -207,14 +215,22 @@ const matchesImageMagic = (type: string, bytes: Buffer): boolean => {
   }
 }
 
+// A decoded name can hold a NUL, which no file has in its name.
+const isMissingFileError = (err: unknown): boolean =>
+  ["ENOENT", "ENOTDIR", "ERR_INVALID_ARG_VALUE"].includes(
+    (err as NodeJS.ErrnoException).code ?? "",
+  )
+
+type ImageData = { dataUrl: string; bytes: number }
+
 // The image a local file holds, as a data URL; null when it is outside the
-// allowed roots, a symlink, missing, too large, or its bytes do not match its
-// declared image type. Only a regular file is read via a bounded fd read.
+// allowed roots, a symlink, too large, or its bytes do not match its declared
+// image type. Only a regular file is read via a bounded fd read.
 const imageDataOf = (
   target: LocalTarget,
   cwd: string,
   maxBytes: number,
-): { dataUrl: string; bytes: number } | null => {
+): ImageData | "missing" | null => {
   const { path, relativeToCwd } = target
   if (maxBytes <= 0 || /[\\/]$/.test(path)) return null
   const type = IMAGE_TYPES[extname(path).toLowerCase()]
@@ -245,8 +261,8 @@ const imageDataOf = (
       dataUrl: `data:${type};base64,${bytes.toString("base64")}`,
       bytes: bytes.length,
     }
-  } catch {
-    return null
+  } catch (err) {
+    return isMissingFileError(err) ? "missing" : null
   } finally {
     if (fd !== null) {
       try {
@@ -256,6 +272,19 @@ const imageDataOf = (
       }
     }
   }
+}
+
+// The image of the first target that is there, even if it can't be shown.
+const firstImageOf = (
+  targets: LocalTarget[],
+  cwd: string,
+  maxBytes: number,
+): ImageData | null => {
+  for (const target of targets) {
+    const image = imageDataOf(target, cwd, maxBytes)
+    if (image !== "missing") return image
+  }
+  return null
 }
 
 // An image the reply shows, written in as data; one that is outside allowed
@@ -269,9 +298,8 @@ const inlineImage = (
   budget: ImageBudget,
 ): string => {
   if (budget.remainingImages <= 0 || budget.remainingBytes <= 0) return whole
-  const resolved = localPathOf(target, cwd)
   const maxBytes = Math.min(MAX_IMAGE_BYTES, budget.remainingBytes)
-  const image = resolved ? imageDataOf(resolved, cwd, maxBytes) : null
+  const image = firstImageOf(localTargetsOf(target, cwd), cwd, maxBytes)
   if (!image) return whole
   budget.remainingImages -= 1
   budget.remainingBytes -= image.bytes

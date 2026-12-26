@@ -115,6 +115,11 @@ describe("inlineLocalImages on Windows", () => {
       "![b](//attacker.example/share/b.png)",
       "![c](file://attacker.example/share/c.png)",
       "![d](%5C%5Cattacker.example%5Cshare%5Cd.png)",
+      "![e](\\\\attacker.example\\share\\50%.png)",
+      "![f](//attacker.example/share/50%.png)",
+      "![g](file://attacker.example/share/50%.png)",
+      "![h](file:////attacker.example/share/50%.png)",
+      "![i](file:///%5C%5Cattacker.example/share/50%.png)",
     ].join(" ")
 
     // When a reply repeats them
@@ -150,15 +155,19 @@ describe("inlineLocalImages on Windows", () => {
     )
   })
 
-  it("still reads an image in the agent's folder", async () => {
+  it.each([
+    ["out/chart.png", "C:\\work\\out\\chart.png"],
+    ["out/50%.png", "C:\\work\\out\\50%.png"],
+    ["C:\\work\\50%.png", "C:\\work\\50%.png"],
+  ])("still reads an image in the agent's folder: %s", async (ref, path) => {
     // Given
     const { inlineLocalImages } = await import("../agent/localImages.js")
 
     // When
-    const text = inlineLocalImages("![chart](out/chart.png)", "C:\\work")
+    const text = inlineLocalImages(`![chart](${ref})`, "C:\\work")
 
     // Then
-    expect(opened).toContain("C:\\work\\out\\chart.png")
+    expect(opened).toContain(path)
     expect(openFds).toBe(0)
     expect(text).toBe(`![chart](${PNG_DATA})`)
   })

@@ -96,6 +96,46 @@ describe("inlineLocalImages", () => {
     expect(text).toBe(`![a](${PNG_DATA}) ![b](${PNG_DATA}) ![c](${PNG_DATA})`)
   })
 
+  it.each([
+    ["growth_50%.png", "growth_50%.png"],
+    ["growth_50%.png", "<growth_50%.png>"],
+    ["growth_50%.png", "growth_50%25.png"],
+    ["cpu % usage.png", "<cpu % usage.png>"],
+    ["a%20b.png", "a%20b.png"],
+    ["50%00.png", "50%00.png"],
+    ["a%2Fb.png", "a%2Fb.png"],
+  ])("shows a file named %s that a reply writes as %s", (name, reference) => {
+    // Given
+    writeFileSync(join(dir, name), PNG)
+    const path = reference.replace(/^(<?)/, (open) => `${open}${dir}/`)
+    const url = path.replace(dir, pathToFileURL(dir).href)
+
+    // When the reply names it relative to the agent's folder, by its full
+    // path and by its URL
+    const text = inlineLocalImages(
+      `![a](${reference}) ![b](${path}) ![c](${url})`,
+      dir,
+    )
+
+    // Then
+    expect(text).toBe(`![a](${PNG_DATA}) ![b](${PNG_DATA}) ![c](${PNG_DATA})`)
+  })
+
+  it("reads a name as written only when no file has the decoded one", () => {
+    // Given files whose names differ only in how a reply's path is read, where
+    // the decoded one is an image, and where it is not one
+    writeFileSync(join(dir, "a b.png"), PNG)
+    writeFileSync(join(dir, "a%20b.png"), Buffer.concat([PNG, PNG]))
+    writeFileSync(join(dir, "c d.png"), "not an image")
+    writeFileSync(join(dir, "c%20d.png"), PNG)
+
+    // When
+    const text = inlineLocalImages("![a](a%20b.png) ![c](c%20d.png)", dir)
+
+    // Then
+    expect(text).toBe(`![a](${PNG_DATA}) ![c](c%20d.png)`)
+  })
+
   it("leaves plain markdown links to local images as written", () => {
     // Given
     const path = join(dir, "out", "chart.png")
@@ -182,12 +222,14 @@ describe("inlineLocalImages", () => {
     writeFileSync(join(workspace, "e.webp"), WEBP)
     writeFileSync(join(tempRoot, "tmp.png"), PNG)
     writeFileSync(join(outside, "secret.png"), PNG)
+    writeFileSync(join(outside, "secret_50%.png"), PNG)
     writeFileSync(join(workspace, "fake.png"), "SYNTHETIC_NON_IMAGE_DATA")
     writeFileSync(join(workspace, "wrong.png"), JPEG)
     writeFileSync(join(workspace, "audio.webp"), "RIFF\x04\x00\x00\x00WAVE")
     if (process.platform !== "win32") {
       symlinkSync(join(outside, "secret.png"), join(workspace, "link-out.png"))
       symlinkSync(join(workspace, "a.png"), join(workspace, "link-in.png"))
+      symlinkSync(join(workspace, "a.png"), join(workspace, "link_50%.png"))
       symlinkSync(outside, join(workspace, "dir-out"))
     }
 
@@ -204,6 +246,9 @@ describe("inlineLocalImages", () => {
       "![traverse](../outside/secret.png)",
       `![outside](${join(outside, "secret.png")})`,
       `![outside-url](${pathToFileURL(join(outside, "secret.png")).href})`,
+      "![traverse-percent](../outside/secret_50%.png)",
+      `![outside-percent](${join(outside, "secret_50%.png")})`,
+      `![outside-percent-url](file://${join(outside, "secret_50%.png")})`,
       "![fake](fake.png)",
       "![wrong](wrong.png)",
       "![wav](audio.webp)",
@@ -212,6 +257,7 @@ describe("inlineLocalImages", () => {
         : [
             "![link-out](link-out.png)",
             "![link-in](link-in.png)",
+            "![link-percent](link_50%.png)",
             "![dir-out](dir-out/secret.png)",
           ]),
     ].join("\n")
