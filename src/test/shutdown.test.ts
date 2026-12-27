@@ -14,6 +14,7 @@ import { runConnect } from "../agent/connect.js"
 import * as mcpHttpServer from "../agent/questdbMcpHttpServer.js"
 import { BridgeSession, type BrowserConn } from "../bridgeSession.js"
 import { Logger } from "../logger.js"
+import * as openBrowser from "../openBrowser.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import * as sessionStore from "../sessionStore.js"
 import { createShutdownController } from "../shutdown.js"
@@ -235,8 +236,8 @@ describe("createShutdownController", () => {
   })
 })
 
-describe("runConnect shutdown signals", () => {
-  it("closes the WebSocket before stopping the agent so shutdown never triggers queued follow-ups", async () => {
+describe("runConnect", () => {
+  it("remembers its agent, opens the console, and closes the WebSocket before stopping the agent so shutdown never triggers queued follow-ups", async () => {
     // Given runConnect with a paired browser running a streaming turn
     const dir = mkdtempSync(join(tmpdir(), "connect-shutdown-ws-order-"))
     const pidFile = join(dir, "agent.pids")
@@ -304,6 +305,10 @@ describe("runConnect shutdown signals", () => {
             .filter(Boolean)
             .map(Number)
         : []
+    const onAgentResolved = vi.fn(() => Promise.resolve())
+    const openInBrowser = vi
+      .spyOn(openBrowser, "openInBrowser")
+      .mockResolvedValue(true)
 
     try {
       await runConnect(
@@ -322,11 +327,14 @@ describe("runConnect shutdown signals", () => {
           consoleUrl: "http://localhost:9000",
           isDefaultConsoleUrl: false,
           pinnedPort: null,
-          openBrowser: false,
+          openBrowser: true,
         },
         new Logger({ stderrLevel: "ERROR" }),
+        onAgentResolved,
       )
 
+      expect(onAgentResolved).toHaveBeenCalledTimes(1)
+      expect(openInBrowser.mock.calls[0][0]).toContain(capturedToken)
       expect(capturedSession).not.toBeNull()
       const session = capturedSession!
       let followUpTriggered = false

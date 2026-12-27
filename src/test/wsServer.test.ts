@@ -160,8 +160,9 @@ describe("handleServerRuntimeError", () => {
 })
 
 describe("tokensMatch", () => {
-  it("matches identical ASCII tokens and rejects differing lengths", () => {
+  it("matches only the same token", () => {
     expect(tokensMatch("mcp-test-token", "mcp-test-token")).toBe(true)
+    expect(tokensMatch("mcp-test-tokex", "mcp-test-token")).toBe(false)
     expect(tokensMatch("mcp-test-token", "mcp-test-toke")).toBe(false)
     expect(tokensMatch("", "mcp-test-token")).toBe(false)
   })

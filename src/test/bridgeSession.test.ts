@@ -1849,16 +1849,27 @@ describe("BridgeSession — agent channel", () => {
     const browser = makeFakeBrowser()
     session.attachBrowser(browser.conn)
 
-    // When the console sends a prompt before its hello, then a malformed one
-    // and a well formed one after it
+    const agentCancel = {
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel" as const,
+      conversationId: "c1",
+      turnId: "t1",
+    }
+
+    // When the console sends a prompt before its hello, then a malformed one,
+    // a well formed one and a Stop after it
     session.handleMessage(agentPrompt)
     sendHello(session)
     session.handleMessage({ ...agentPrompt, conversationId: "" })
     session.handleMessage(agentPrompt)
+    session.handleMessage(agentCancel)
 
-    // Then only the well formed prompt from the paired console reaches the agent
-    expect(channel.handleBrowserMessage).toHaveBeenCalledTimes(1)
-    expect(channel.handleBrowserMessage).toHaveBeenCalledWith(agentPrompt)
+    // Then only the well formed frames from the paired console reach the agent,
+    // with all they say
+    expect(channel.handleBrowserMessage.mock.calls).toEqual([
+      [agentPrompt],
+      [agentCancel],
+    ])
     expect(log).toHaveBeenCalledWith("WARN", "agent frame rejected: malformed")
   })
 

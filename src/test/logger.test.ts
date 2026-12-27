@@ -170,7 +170,7 @@ describe.skipIf(process.platform === "win32")(
       ])
     })
 
-    it("prunes only owned regular .log files beyond the limit and leaves symlinks untouched", () => {
+    it("prunes only regular .log files beyond the limit and leaves symlinks untouched", () => {
       // Given a verified default log directory with 12 older regular logs, a .log symlink, and a non-log file
       vi.stubEnv("LOG_PATH", "")
       const logsDir = join(dir, "home", "logs")

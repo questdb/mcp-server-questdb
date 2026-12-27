@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
 import { BridgeSession } from "../bridgeSession.js"
 import {
+  AGENT_MODE_INSTRUCTIONS,
   AGENT_MODE_NOT_PAIRED_RECOVERY,
   type QuestdbMcpRoute,
   startQuestdbMcpHttpServer,
@@ -515,7 +516,7 @@ describe("a tool call that takes long", () => {
     },
   )
 
-  it("tells the agent that the call still runs, and stops when it ends", async () => {
+  it("instructs the agent, tells it that the call still runs, and stops when it ends", async () => {
     // Given an agent that waits longer while a call reports progress
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
     try {
@@ -535,6 +536,7 @@ describe("a tool call that takes long", () => {
       answer(0, "rows")
 
       // Then
+      expect(client.getInstructions()).toBe(AGENT_MODE_INSTRUCTIONS)
       expect(await result).toBe("rows")
       // Pi shows the message as the output of the call, and shows a text of its
       // own when there is no message.

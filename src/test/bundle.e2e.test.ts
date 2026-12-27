@@ -709,8 +709,9 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
 
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     it(`connect stops its agent and exits cleanly on ${signal}`, async () => {
-      // Given a running connect with its agent started
+      // Given a running connect with its agent started, for a given address
       const connection = await startConnect(signal)
+      expect(connection.printed()).not.toContain("your browser's address bar")
 
       // When
       connection.child.kill(signal)
