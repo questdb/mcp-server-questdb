@@ -59,19 +59,8 @@ export const getJsonServerEntry = (
     : {}
 }
 
-export const readRawFile = async (filePath: string): Promise<string> => {
-  try {
-    return await readFile(filePath, "utf-8")
-  } catch {
-    return ""
-  }
-}
-
-// Like readRawFile, but distinguishes the two reasons a read can come up empty:
-// a missing file (ENOENT → null; the agent simply isn't configured) versus a
-// real read error (permissions, a directory in the path), which is rethrown so
-// the caller can report a failure instead of silently skipping a config that
-// may still pin the bridge.
+// Only ENOENT means the agent isn't configured. Propagate other read errors
+// so setup and upgrade never overwrite settings they couldn't read.
 export const readRawFileOrNull = async (
   filePath: string,
 ): Promise<string | null> => {

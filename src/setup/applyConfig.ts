@@ -8,7 +8,7 @@ import {
   type ExecFn,
 } from "./codexCli.js"
 import {
-  readRawFile,
+  readRawFileOrNull,
   upsertJsonServer,
   writeRawFile,
 } from "./configWriter.js"
@@ -69,7 +69,7 @@ export const applyAgentConfig = async (
         status: existing !== null ? "reconfigured" : "configured",
       }
     }
-    const raw = await readRawFile(path)
+    const raw = (await readRawFileOrNull(path)) ?? ""
     const { content, alreadyExists } = upsertJsonServer(
       raw,
       agent.configKey,
