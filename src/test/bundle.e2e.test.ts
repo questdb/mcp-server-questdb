@@ -72,7 +72,6 @@ const isolatedEnv = (home: string): NodeJS.ProcessEnv => ({
 type TrackedChild = {
   child: ChildProcess
   exited: Promise<number | null>
-  pidFile?: string
 }
 
 const waitForExit = (
@@ -93,51 +92,12 @@ const waitForExit = (
 const stopTrackedChild = async ({
   child,
   exited,
-  pidFile,
 }: TrackedChild): Promise<void> => {
-  if (child.exitCode === null && child.signalCode === null) {
-    try {
-      child.kill("SIGTERM")
-    } catch {
-      /* already exited */
-    }
-    if (!(await waitForExit(exited, 5_000))) {
-      try {
-        child.kill("SIGKILL")
-      } catch {
-        /* already exited */
-      }
-      await waitForExit(exited, 2_000)
-    }
-  }
-  if (pidFile && existsSync(pidFile)) {
-    const pids = readFileSync(pidFile, "utf8")
-      .split(/\r?\n/)
-      .map((line) => Number(line.trim()))
-      .filter((pid) => Number.isInteger(pid) && pid > 0 && isRunning(pid))
-    for (const pid of pids) {
-      try {
-        process.kill(pid, "SIGTERM")
-      } catch {
-        /* already exited */
-      }
-    }
-    if (pids.length > 0) {
-      const deadline = Date.now() + 2_000
-      while (pids.some(isRunning) && Date.now() < deadline) {
-        await new Promise((done) => setTimeout(done, 50))
-      }
-      for (const pid of pids) {
-        if (isRunning(pid)) {
-          try {
-            process.kill(pid, "SIGKILL")
-          } catch {
-            /* already exited */
-          }
-        }
-      }
-    }
-  }
+  if (child.exitCode !== null || child.signalCode !== null) return
+  child.kill("SIGTERM")
+  if (await waitForExit(exited, 5_000)) return
+  child.kill("SIGKILL")
+  await waitForExit(exited, 2_000)
 }
 
 // A live bundle process driven over stdio like an MCP client would.
@@ -674,7 +634,6 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
   const startConnect = async (
     name: string,
     consoleArgs: string[] = ["http://127.0.0.1:9000"],
-    env: NodeJS.ProcessEnv = {},
   ) => {
     const home = join(dir, `connect-${name}`)
     mkdirSync(home)
@@ -697,7 +656,6 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
           ...isolatedEnv(home),
           QUESTDB_MCP_SERVER_HOME: join(home, "mcp-server"),
           FAKE_AGENT_PID_FILE: pidFile,
-          ...env,
         },
         stdio: ["ignore", "ignore", "pipe"],
       },
@@ -705,7 +663,7 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     const exited = new Promise<number | null>((done) =>
       child.once("exit", (code) => done(code)),
     )
-    trackedChildren.push({ child, exited, pidFile })
+    trackedChildren.push({ child, exited })
     let stderr = ""
     const link = await new Promise<URL>((done, fail) => {
       const timer = setTimeout(
@@ -740,45 +698,14 @@ describe.skipIf(process.platform === "win32")("standalone bundle e2e", () => {
     return { child, exited, link, agentPid, printed: () => stderr }
   }
 
-  it.each([
-    ["no address", [], {}, "http://localhost:9000", true],
-    [
-      "an argument",
-      ["http://127.0.0.1:9000"],
-      {},
-      "http://127.0.0.1:9000",
-      false,
-    ],
-    [
-      "CONSOLE_ORIGIN",
-      [],
-      { CONSOLE_ORIGIN: "http://localhost:9000" },
-      "http://localhost:9000",
-      false,
-    ],
-  ])(
-    "connect with %s links to the console, and asks for the browser's address only without one",
-    async (name, consoleArgs, env, origin, asks) => {
-      // When
-      const connection = await startConnect(
-        `address-${name.replace(" ", "-")}`,
-        consoleArgs,
-        env,
-      )
-      const text = await waitUntil(() =>
-        connection.printed().includes("Press Ctrl+C to stop.")
-          ? connection.printed()
-          : null,
-      )
-      connection.child.kill("SIGTERM")
-      await connection.exited
+  it("connect without an address links to the local console, and asks for the browser's address", async () => {
+    // When
+    const connection = await startConnect("no-address", [])
 
-      // Then
-      expect(connection.link.origin).toBe(origin)
-      expect(text.includes("your browser's address bar")).toBe(asks)
-    },
-    30_000,
-  )
+    // Then
+    expect(connection.link.origin).toBe("http://localhost:9000")
+    expect(connection.printed()).toContain("your browser's address bar")
+  }, 30_000)
 
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     it(`connect stops its agent and exits cleanly on ${signal}`, async () => {

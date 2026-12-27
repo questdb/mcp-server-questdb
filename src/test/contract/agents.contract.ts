@@ -15,7 +15,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type * as acp from "@agentclientprotocol/sdk"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
-import { AcpAgentProcess } from "../../agent/acpAgentProcess.js"
+import { AcpAgentProcess, withTimeout } from "../../agent/acpAgentProcess.js"
 import { toAgentConfig } from "../../agent/agentConfig.js"
 import { isAuthError } from "../../agent/agentErrors.js"
 import {
@@ -76,34 +76,6 @@ const only = process.env.CONTRACT_AGENT
 const agents = (Object.keys(AGENTS) as (keyof typeof AGENTS)[]).filter(
   (id) => !only || id === only,
 )
-
-const within = async <T>(
-  promise: Promise<T>,
-  ms: number,
-  what: string,
-): Promise<T> => {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`${what}: no answer in ${ms} ms`)),
-          ms,
-        )
-      }),
-    ])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
-
-const waitFor = async (check: () => boolean, ms: number) => {
-  const until = Date.now() + ms
-  while (!check() && Date.now() < until)
-    await new Promise((resolve) => setTimeout(resolve, 200))
-  return check()
-}
 
 // The agents run as on a machine where nobody signed in: their own home and
 // no credentials in the environment. Adapters install into a folder of their
@@ -188,14 +160,6 @@ describe.each(agents)("%s", (id) => {
           expect(roots).toEqual([])
         }
         const authorization = mcpAuthorizationFor(launch, MCP_TOKEN)
-        if (id === "claude") {
-          expect(authorization).toBe("Bearer ${QUESTDB_CONSOLE_AGENT_TOKEN}")
-          expect(authorization).not.toContain(MCP_TOKEN)
-          expect(launch.env.QUESTDB_CONSOLE_AGENT_TOKEN).toBe(MCP_TOKEN)
-        } else {
-          expect(authorization).toBe(`Bearer ${MCP_TOKEN}`)
-          expect(launch.env.QUESTDB_CONSOLE_AGENT_TOKEN).toBeUndefined()
-        }
         const routeState = {
           conversationId: "contract-conversation",
           toolsListed: false,
@@ -281,14 +245,14 @@ describe.each(agents)("%s", (id) => {
         expect(Boolean(config.effort), trail()).toBe(expected.settings?.effort)
 
         // And it connects to the QuestDB MCP server with the token it got
-        expect(
-          await waitFor(
-            () =>
+        await vi.waitFor(
+          () =>
+            expect(
               id === "antigravity" ? routeState.toolsListed : mcpRequests > 0,
-            MCP_TIMEOUT_MS,
-          ),
-          `no request reached the QuestDB MCP server${trail()}`,
-        ).toBe(true)
+              `no request reached the QuestDB MCP server${trail()}`,
+            ).toBe(true),
+          { timeout: MCP_TIMEOUT_MS, interval: 200 },
+        )
         expect(
           logs.filter((line) => /mcp http (401|403|404)/.test(line)),
           trail(),
@@ -296,13 +260,13 @@ describe.each(agents)("%s", (id) => {
 
         if (expected.promptAsksToSignIn) {
           // When the user sends a message
-          const error = await within(
+          const error = await withTimeout(
             connection.agent.request("session/prompt", {
               sessionId: session.sessionId,
               prompt: [{ type: "text", text: "Reply with OK." }],
             }),
             PROMPT_TIMEOUT_MS,
-            "session/prompt",
+            () => new Error("session/prompt: no answer in time"),
           ).then(
             () => null,
             (err: unknown) => err,

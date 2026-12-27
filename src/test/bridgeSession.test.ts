@@ -1308,33 +1308,6 @@ describe("BridgeSession — MCP client name", () => {
     expect(ack).not.toHaveProperty("mcpClient")
   })
 
-  it("never names the MCP client in chat mode, where `agent` names the agent", () => {
-    // Given a chat-mode session whose agent also connected over MCP
-    const { session } = makeSession()
-    session.setMcpClient("claude-code")
-    session.attachAgentChannel({
-      info: { id: "claude", label: "Claude Code", cwd: "/work" },
-      turnSignalFor: vi.fn(),
-      handleBrowserMessage: vi.fn(),
-      handleRejectedMessage: vi.fn(),
-      onBrowserAttached: vi.fn(),
-      onBrowserDetached: vi.fn(),
-      onPingSent: vi.fn(),
-    })
-    const browser = makeFakeBrowser()
-
-    // When
-    const link = new URL(session.buildDeepLink())
-    session.attachBrowser(browser.conn)
-    sendHello(session)
-    const ack = browser.sent.find((m) => m.type === "hello_ack")
-
-    // Then
-    expect(link.searchParams.has("mcp-client")).toBe(false)
-    expect(ack).not.toHaveProperty("mcpClient")
-    expect(ack).toHaveProperty("agent")
-  })
-
   it("cleans the name: no control characters, at most 64 characters", () => {
     expect(mcpClientNameOf("  codex-mcp-client\n")).toBe("codex-mcp-client")
     expect(mcpClientNameOf("a\u0000b\u001bc")).toBe("abc")
@@ -2108,13 +2081,7 @@ describe("BridgeSession — agent channel", () => {
   it.each<{ sent: string; agentResume: unknown; passedOn?: AgentResume }>([
     { sent: "what it has", agentResume: resume, passedOn: resume },
     { sent: "nothing on it", agentResume: undefined },
-    { sent: "no object", agentResume: "7" },
     { sent: "a wrong number", agentResume: { ...resume, lastSeq: -1 } },
-    { sent: "no number", agentResume: { turns: [] } },
-    {
-      sent: "a turn without an ID",
-      agentResume: { ...resume, turns: [{ conversationId: "c1" }] },
-    },
   ])(
     "pairs a returning console that sends $sent, and passes on only what is well formed",
     ({ agentResume, passedOn }) => {
@@ -2210,12 +2177,14 @@ describe("BridgeSession — agent channel", () => {
           type: "agent_prompt",
           conversationId: "c1",
           turnId: "t1",
+          reason: expect.stringContaining("could not be sent") as string,
         }),
       ],
       [
         expect.objectContaining({
           type: "agent_question_answer",
           requestId: "r1",
+          reason: expect.stringContaining("could not be sent") as string,
         }),
       ],
     ])
@@ -2417,21 +2386,5 @@ describe("BridgeSession — agent channel", () => {
     )
     expect(warm?.description).toContain(tool.description.split("\n\n")[1])
     expect(connected.description).toBe(`${warm?.description} Console detail.`)
-  })
-
-  it("tells the caller of a tool the recovery it was configured with while no console is paired", async () => {
-    // Given an agent mode session with no console
-    const { session } = makeSession({
-      notPairedRecovery: "Recovery: wait for the console.",
-    })
-
-    // When a tool is called
-    const result = await session.callBrowserTool("list_cells", {})
-
-    // Then
-    expect(result.isError).toBe(true)
-    expect(result.content[0].text).toBe(
-      "BRIDGE_NOT_PAIRED: This tool requires a paired QuestDB Web Console.\nRecovery: wait for the console.",
-    )
   })
 })

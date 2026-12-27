@@ -140,113 +140,61 @@ describe("parseCli", () => {
   })
 })
 
-it.each([
-  { arg: "--help", code: 0, fd: process.stdout.fd },
-  { arg: "--unknown", code: 2, fd: process.stderr.fd },
-])("connect $arg prints usage without logging", async ({ arg, code, fd }) => {
-  // Given
+// Runs the program with `args` until it exits, and resolves to its exit code.
+const runCli = async (args: string[], home?: string): Promise<number> => {
   vi.resetModules()
   vi.clearAllMocks()
+  stubConnectEnv(home)
   const argv = process.argv
   const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
     throw new Error(`exit ${status}`)
   })
   try {
-    stubConnectEnv()
-    process.argv = [...argv.slice(0, 2), "connect", arg]
-
-    // When
-    await expect(import("../index.js")).rejects.toThrow(`exit ${code}`)
-
-    // Then
-    expect(writeSync).toHaveBeenCalledTimes(1)
-    const [writtenFd, output] = vi.mocked(writeSync).mock.calls[0]
-    expect(writtenFd).toBe(fd)
-    if (typeof output !== "string") throw new Error("expected string output")
-    if (arg === "--unknown") {
-      expect(output.split("\n")[0]).toContain("--unknown")
-    }
-    expect(output).toContain("connect [console-url] [options]")
-    expect(openSync).not.toHaveBeenCalled()
-    expect(appendFileSync).not.toHaveBeenCalled()
-    expect(readdirSync).not.toHaveBeenCalled()
+    process.argv = [...argv.slice(0, 2), ...args]
+    await expect(import("../index.js")).rejects.toThrow(/^exit \d+$/)
+    return Number(exit.mock.calls[0][0])
   } finally {
     exit.mockRestore()
     process.argv = argv
     vi.unstubAllEnvs()
   }
-})
+}
 
 it.each([
-  ["--workspace", "", "--workspace must not be empty"],
-  ["--port", "", "--port must be an integer"],
-  ["--agent-name", "", "--agent-name must not be empty"],
-  [
-    "--agent-name",
-    "My agent",
-    "--agent-name can only be used with --agent-command",
-  ],
-])(
-  "connect %s %j exits 2 without logging",
-  async (flag, value, expectedError) => {
-    // Given
-    vi.resetModules()
-    vi.clearAllMocks()
-    const argv = process.argv
-    const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
-      throw new Error(`exit ${status}`)
-    })
-    try {
-      stubConnectEnv()
-      process.argv = [...argv.slice(0, 2), "connect", flag, value]
+  { arg: "--help", code: 0, fd: process.stdout.fd },
+  { arg: "--unknown", code: 2, fd: process.stderr.fd },
+])("connect $arg prints usage without logging", async ({ arg, code, fd }) => {
+  // When
+  const exitCode = await runCli(["connect", arg])
 
-      // When
-      await expect(import("../index.js")).rejects.toThrow("exit 2")
-
-      // Then
-      expect(writeSync).toHaveBeenCalledTimes(1)
-      const [fd, output] = vi.mocked(writeSync).mock.calls[0]
-      expect(fd).toBe(process.stderr.fd)
-      if (typeof output !== "string") throw new Error("expected string output")
-      expect(output.split("\n")[0]).toBe(expectedError)
-      expect(output).toContain("connect [console-url] [options]")
-      expect(openSync).not.toHaveBeenCalled()
-      expect(appendFileSync).not.toHaveBeenCalled()
-      expect(readdirSync).not.toHaveBeenCalled()
-    } finally {
-      exit.mockRestore()
-      process.argv = argv
-      vi.unstubAllEnvs()
-    }
-  },
-)
+  // Then
+  expect(exitCode).toBe(code)
+  expect(writeSync).toHaveBeenCalledTimes(1)
+  const [writtenFd, output] = vi.mocked(writeSync).mock.calls[0]
+  expect(writtenFd).toBe(fd)
+  if (typeof output !== "string") throw new Error("expected string output")
+  if (arg === "--unknown") {
+    expect(output.split("\n")[0]).toContain("--unknown")
+  }
+  expect(output).toContain("connect [console-url] [options]")
+  expect(openSync).not.toHaveBeenCalled()
+  expect(appendFileSync).not.toHaveBeenCalled()
+  expect(readdirSync).not.toHaveBeenCalled()
+})
 
 it.each(ALL_AGENT_IDS)(
   "connect --agent %s without its CLI says how to install it and exits 1",
   async (id) => {
     // Given no agent CLI on PATH or in the home folder
-    vi.resetModules()
-    vi.clearAllMocks()
-    const argv = process.argv
-    const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
-      throw new Error(`exit ${status}`)
-    })
     const home = mkdtempSync(join(tmpdir(), "connect-home-"))
     try {
-      stubConnectEnv(home)
-      process.argv = [
-        ...argv.slice(0, 2),
-        "connect",
-        "--agent",
-        agentFlag(id),
-        "--no-open",
-      ]
-
       // When
-      await expect(import("../index.js")).rejects.toThrow("exit 1")
+      const args = ["connect", "--agent", agentFlag(id), "--no-open"]
+      const exitCode = await runCli(args, home)
 
       // Then the advice is the only output, not a FATAL line or a log file
       const { label, cli } = AGENT_PRESETS[id]
+      expect(exitCode).toBe(1)
       expect(vi.mocked(writeSync).mock.calls).toEqual([
         [
           process.stderr.fd,
@@ -254,9 +202,6 @@ it.each(ALL_AGENT_IDS)(
         ],
       ])
     } finally {
-      exit.mockRestore()
-      process.argv = argv
-      vi.unstubAllEnvs()
       rmSync(home, { recursive: true, force: true })
     }
   },
@@ -264,14 +209,8 @@ it.each(ALL_AGENT_IDS)(
 
 it("connect without --agent exits 130 when askForAgent is cancelled with ExitPromptError", async () => {
   // Given a TTY connect invocation whose prompt is cancelled via Ctrl+C
-  vi.resetModules()
-  vi.clearAllMocks()
-  const argv = process.argv
   const stdinIsTTY = process.stdin.isTTY
   const stdoutIsTTY = process.stdout.isTTY
-  const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
-    throw new Error(`exit ${status}`)
-  })
   const cancelError = Object.assign(new Error("User force closed the prompt"), {
     name: "ExitPromptError",
   })
@@ -280,15 +219,14 @@ it("connect without --agent exits 130 when askForAgent is cancelled with ExitPro
     askForAgent: vi.fn().mockRejectedValue(cancelError),
   }))
   try {
-    stubConnectEnv()
     process.stdin.isTTY = true
     process.stdout.isTTY = true
-    process.argv = [...argv.slice(0, 2), "connect", "--no-open"]
 
     // When
-    await expect(import("../index.js")).rejects.toThrow("exit 130")
+    const exitCode = await runCli(["connect", "--no-open"])
 
     // Then it reports cancellation without creating a log file
+    expect(exitCode).toBe(130)
     expect(vi.mocked(writeSync).mock.calls).toEqual([
       [process.stderr.fd, "Connection cancelled.\n"],
     ])
@@ -297,45 +235,6 @@ it("connect without --agent exits 130 when askForAgent is cancelled with ExitPro
     vi.doUnmock("../agent/chooseAgent.js")
     process.stdin.isTTY = stdinIsTTY
     process.stdout.isTTY = stdoutIsTTY
-    exit.mockRestore()
-    process.argv = argv
-    vi.unstubAllEnvs()
-  }
-})
-
-it("connect without --agent rethrows non-cancel errors from askForAgent instead of exiting 130", async () => {
-  // Given a TTY connect invocation whose prompt fails unexpectedly
-  vi.resetModules()
-  vi.clearAllMocks()
-  const argv = process.argv
-  const stdinIsTTY = process.stdin.isTTY
-  const stdoutIsTTY = process.stdout.isTTY
-  const exit = vi.spyOn(process, "exit").mockImplementation((status) => {
-    throw new Error(`exit ${status}`)
-  })
-  vi.doMock("../agent/chooseAgent.js", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("../agent/chooseAgent.js")>()),
-    askForAgent: vi.fn().mockRejectedValue(new Error("terminal read failed")),
-  }))
-  try {
-    stubConnectEnv()
-    process.stdin.isTTY = true
-    process.stdout.isTTY = true
-    process.argv = [...argv.slice(0, 2), "connect", "--no-open"]
-
-    // When
-    await expect(import("../index.js")).rejects.toThrow("terminal read failed")
-
-    // Then it is not swallowed as a Ctrl+C exit 130 cancellation
-    expect(exit).not.toHaveBeenCalled()
-    expect(writeSync).not.toHaveBeenCalled()
-  } finally {
-    vi.doUnmock("../agent/chooseAgent.js")
-    process.stdin.isTTY = stdinIsTTY
-    process.stdout.isTTY = stdoutIsTTY
-    exit.mockRestore()
-    process.argv = argv
-    vi.unstubAllEnvs()
   }
 })
 

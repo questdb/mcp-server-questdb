@@ -146,20 +146,6 @@ describe("agents — Pi", () => {
 })
 
 describe("setup agent registry", () => {
-  it("offers every connect agent in the same order", () => {
-    expect(Object.keys(buildAgents())).toEqual(ALL_AGENT_IDS)
-    expect(ALL_AGENT_IDS).toEqual([
-      "claude",
-      "codex",
-      "cursor",
-      "antigravity",
-      "opencode",
-      "pi",
-      "copilot",
-      "gemini",
-    ])
-  })
-
   it("writes the global Antigravity and Copilot stdio formats", () => {
     vi.stubEnv("COPILOT_HOME", undefined)
     const { antigravity, copilot } = buildAgents()

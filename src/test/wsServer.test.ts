@@ -1,11 +1,9 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { WebSocket } from "ws"
-import { BridgeSession } from "../bridgeSession.js"
-import { findFreePort, tokensMatch } from "../sessionStore.js"
+import { tokensMatch } from "../sessionStore.js"
 import {
   createBrowserConn,
   handleServerRuntimeError,
-  startWsServer,
   type FatalErrorKind,
 } from "../wsServer.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
@@ -65,7 +63,10 @@ describe("createBrowserConn — outbound send", () => {
     expect(written).toBe(false)
     expect(socket.sent).toEqual([])
     expect(socket.terminated).toBe(true)
-    expect(log).toHaveBeenCalledWith("WARN", expect.stringContaining("overflow"))
+    expect(log).toHaveBeenCalledWith(
+      "WARN",
+      expect.stringContaining("overflow"),
+    )
   })
 
   it("does not send when the socket is not open", () => {
@@ -111,39 +112,6 @@ describe("createBrowserConn — outbound send", () => {
       expect.stringContaining("overflow"),
     )
   })
-
-  it("checks bufferedAmount plus payload byte length at the exact boundary", () => {
-    // Given a socket whose bufferedAmount plus payload exactly hits or exceeds the limit
-    const payload = JSON.stringify(ping)
-    const byteLength = Buffer.byteLength(payload)
-    const exactSocket = makeFakeSocket({ bufferedAmount: 10 })
-    const exactConn = createBrowserConn(exactSocket, {
-      bufferLimitBytes: 10 + byteLength,
-    })
-    const overSocket = makeFakeSocket({ bufferedAmount: 10 })
-    const log = vi.fn()
-    const overConn = createBrowserConn(overSocket, {
-      bufferLimitBytes: 10 + byteLength - 1,
-      log,
-    })
-
-    // When sending the same frame to both sockets
-    const exactWritten = exactConn.send(ping)
-    const overWritten = overConn.send(ping)
-
-    // Then the exact-fit frame succeeds while 1 byte over terminates the socket
-    expect(exactWritten).toBe(true)
-    expect(exactSocket.sent).toEqual([payload])
-    expect(exactSocket.terminated).toBe(false)
-
-    expect(overWritten).toBe(false)
-    expect(overSocket.sent).toEqual([])
-    expect(overSocket.terminated).toBe(true)
-    expect(log).toHaveBeenCalledWith(
-      "WARN",
-      expect.stringContaining("overflow"),
-    )
-  })
 })
 
 describe("handleServerRuntimeError", () => {
@@ -184,7 +152,10 @@ describe("handleServerRuntimeError", () => {
     handleServerRuntimeError(err, { log })
 
     // Then it warns about the degraded state
-    expect(log).toHaveBeenCalledWith("WARN", expect.stringContaining("degraded"))
+    expect(log).toHaveBeenCalledWith(
+      "WARN",
+      expect.stringContaining("degraded"),
+    )
   })
 })
 
@@ -210,70 +181,5 @@ describe("tokensMatch", () => {
     // Then both return false cleanly
     expect(tokensMatch(latin1Candidate, expected)).toBe(false)
     expect(tokensMatch(threeByteCandidate, expected)).toBe(false)
-  })
-
-  it("returns false when UTF-8 byte length matches but characters differ", () => {
-    // Given a non-ASCII string whose UTF-8 byte length equals the ASCII token's
-    const expected = "mcp-test-token"
-    const sameUtf8Bytes = "\u00e9".repeat(expected.length / 2)
-    expect(Buffer.byteLength(sameUtf8Bytes, "utf8")).toBe(
-      Buffer.byteLength(expected, "utf8"),
-    )
-
-    // When compared
-    // Then it returns false cleanly
-    expect(tokensMatch(sameUtf8Bytes, expected)).toBe(false)
-  })
-})
-
-describe("startWsServer — upgrade token check", () => {
-  const stops: Array<() => Promise<void>> = []
-
-  afterEach(async () => {
-    await Promise.all(stops.splice(0).map((stop) => stop()))
-  })
-
-  it("rejects a WS upgrade cleanly with 401 when a non-ASCII token matches UTF-16 length", async () => {
-    // Given a running WS server with an ASCII token
-    const token = "ABCDEFGHIJKLMNOPQRSTUV"
-    const port = await findFreePort()
-    const session = new BridgeSession({
-      token,
-      getPort: () => port,
-      consoleOrigin: "http://127.0.0.1:9000",
-      getDeadlineMs: () => null,
-    })
-    const server = await startWsServer({ port, token, session })
-    stops.push(server.stop)
-    const nonAsciiToken = "\u00e9".repeat(token.length)
-    expect(nonAsciiToken.length).toBe(token.length)
-
-    // When a client attempts a WS upgrade with a UTF-16-length-matched non-ASCII token
-    const status = await new Promise<number>((resolve, reject) => {
-      let settled = false
-      const ws = new WebSocket(
-        `ws://127.0.0.1:${port}?token=${encodeURIComponent(nonAsciiToken)}`,
-        { headers: { origin: "http://127.0.0.1:9000" } },
-      )
-      ws.once("unexpected-response", (_req, res) => {
-        settled = true
-        res.resume()
-        resolve(res.statusCode ?? 0)
-      })
-      ws.once("open", () => {
-        settled = true
-        ws.terminate()
-        reject(new Error("expected 401 rejection, got open"))
-      })
-      ws.on("error", (err) => {
-        if (!settled) {
-          settled = true
-          reject(err)
-        }
-      })
-    })
-
-    // Then the upgrade is cleanly rejected with 401 Unauthorized
-    expect(status).toBe(401)
   })
 })

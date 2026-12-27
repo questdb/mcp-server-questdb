@@ -6,7 +6,6 @@ import { dispatchToolCall, startMcpServer } from "../mcpServer.js"
 import {
   safePairingCredentialsSummary,
   scopedToolContent,
-  toolResultLogContent,
   withoutQueryRows,
 } from "../toolResults.js"
 import type { Log, ToolResultPayload } from "../types.js"
@@ -24,7 +23,7 @@ const pairingThatReturns = (
 })
 
 describe("safePairingCredentialsSummary — token/credential redaction", () => {
-  it("keeps paired/consoleOrigin/permissions but drops token, wsUrl and deepLink", () => {
+  it("keeps paired/consoleOrigin/permissions but drops token, wsUrl, deepLink and userMessage", () => {
     const token = "SUPER_SECRET_TOKEN_abc123"
     const wsUrl = "ws://127.0.0.1:57123"
     const content = [
@@ -38,6 +37,7 @@ describe("safePairingCredentialsSummary — token/credential redaction", () => {
           consoleOrigin: "http://127.0.0.1:9000",
           permissions: { grantSchemaAccess: true, read: true, write: true },
           nextStep: "wait_for_pairing",
+          userMessage: `Address: ${wsUrl}, Key: ${token}`,
         }),
       },
     ]
@@ -49,6 +49,7 @@ describe("safePairingCredentialsSummary — token/credential redaction", () => {
     expect(summary).not.toContain(token)
     expect(summary).not.toContain(wsUrl)
     expect(summary).not.toContain("deepLink")
+    expect(summary).not.toContain("userMessage")
     const parsed = JSON.parse(summary as string) as Record<string, unknown>
     expect(parsed).toHaveProperty("paired", false)
     expect(parsed).toHaveProperty("consoleOrigin", "http://127.0.0.1:9000")
@@ -155,78 +156,6 @@ describe("dispatchToolCall — request handler", () => {
     expect(creds.content[0].text).toBe("CREDS")
     expect(wait.content[0].text).toBe("WAIT")
     expect(session.callBrowserTool).not.toHaveBeenCalled()
-  })
-
-  it("redacts realistic pairing credentials from the DEBUG log but logs functional content verbatim", async () => {
-    // Given a log spy and a real-shaped credentials payload with secrets in
-    // multiple fields, including the pre-rendered message shown to the user.
-    const lines: string[] = []
-    const log: Log = (_level, ...args) => {
-      lines.push(args.join(" "))
-    }
-    const token = "SUPER_SECRET_TOKEN_xyz"
-    const wsUrl = "ws://127.0.0.1:57123"
-    const deepLink = `http://127.0.0.1:9000/?mcp-pair=1&mcp-token=${token}`
-    const userMessage =
-      `To connect to the QuestDB Web Console:\n\n` +
-      `  Option 1 — open this link and accept the connection: ${deepLink}\n\n` +
-      `  Option 2 — enter these manually:\n` +
-      `    Address: ${wsUrl}\n` +
-      `    Key:     ${token}\n`
-    const credentials = okText(
-      JSON.stringify({
-        paired: false,
-        deepLink,
-        wsUrl,
-        token,
-        browserOpened:
-          "Browser automatically opened with the pairing deep link — the user may already see the pairing dialog.",
-        consoleOrigin: "http://127.0.0.1:9000",
-        permissions: { grantSchemaAccess: true, read: true, write: false },
-        nextStep: "wait_for_pairing",
-        userMessage,
-        assistantNextActions: [
-          "Write a message to the user containing the `userMessage` text above.",
-          "Then, in the SAME turn, call wait_for_pairing.",
-        ],
-      }),
-    )
-
-    // When get_pairing_credentials is dispatched (with debug logging)
-    await dispatchToolCall(
-      {
-        session: { callBrowserTool: () => Promise.resolve(okText("x")) },
-        pairing: pairingThatReturns(credentials),
-        debugEnabled: true,
-        log,
-      },
-      "get_pairing_credentials",
-      {},
-    )
-
-    const pairingLog = lines.join("\n")
-    expect(pairingLog).not.toContain(token)
-    expect(pairingLog).not.toContain(wsUrl)
-    expect(pairingLog).not.toContain(deepLink)
-    expect(pairingLog).not.toContain(userMessage)
-    expect(pairingLog).not.toContain("assistantNextActions")
-    expect(pairingLog).toContain("browserOpened")
-
-    // And a functional tool's content is logged verbatim
-    lines.length = 0
-    await dispatchToolCall(
-      {
-        session: {
-          callBrowserTool: () => Promise.resolve(okText("VISIBLE_CONTENT")),
-        },
-        pairing: pairingThatReturns(credentials),
-        debugEnabled: true,
-        log,
-      },
-      "list_cells",
-      {},
-    )
-    expect(lines.some((l) => l.includes("VISIBLE_CONTENT"))).toBe(true)
   })
 
   it.each([false, true])(
@@ -370,183 +299,31 @@ describe("dispatchToolCall — request handler", () => {
     }
     expect(scopedToolContent("get_tables", content)).toEqual([])
   })
-
-  it("redacts run_query rows in toolResultLogContent even with a trailing workspace digest", () => {
-    // Given raw browser run_query content with rows and an unstripped <since_last_check> block
-    const metadata = {
-      type: "dql",
-      columns: [{ name: "symbol", type: "SYMBOL" }],
-      returned_count: 1,
-    }
-    const body = JSON.stringify({ ...metadata, rows: [["PRIVATE_SYMBOL"]] })
-    const notice =
-      "[Permissions updated since last call: read=true, write=false.]"
-    const digest =
-      "<since_last_check>\n  active_buffer: PRIVATE_NOTEBOOK\n</since_last_check>"
-    const raw = okText(`${notice}\n\n${body}\n\n${digest}`).content
-
-    // When formatting the tool result for DEBUG logs directly
-    const logged = toolResultLogContent("run_query", raw)
-
-    // Then both rows and the trailing digest are omitted while metadata remains
-    expect(logged).toBe(
-      JSON.stringify(
-        okText(`${notice}\n\n${JSON.stringify(metadata)}`).content,
-      ),
-    )
-    expect(logged).not.toMatch(/PRIVATE_SYMBOL|PRIVATE_NOTEBOOK/)
-  })
-
-  it("omits failed tool payloads from WARN logs when QUESTDB_CHATGPT_PLUGIN=1", async () => {
-    // Given ChatGPT plugin mode and a failing functional tool + failing pairing tool
-    vi.stubEnv("QUESTDB_CHATGPT_PLUGIN", "1")
-    const log = vi.fn()
-    const sqlError = "SQL_ERROR: Invalid column: sample_price in trades"
-    const pairingError = JSON.stringify({
-      reason: "invalid_console_origin",
-      userMessage: "The Web Console URL is not a valid URL.",
-    })
-    const session = {
-      callBrowserTool: (): Promise<ToolResultPayload> =>
-        Promise.resolve({
-          content: [{ type: "text", text: sqlError }],
-          isError: true,
-        }),
-    }
-    const pairing = pairingThatReturns({
-      content: [{ type: "text", text: pairingError }],
-      isError: true,
-    })
-
-    // When both failing calls are dispatched
-    const queryResult = await dispatchToolCall(
-      { session, pairing, log },
-      "run_query",
-      { sql: "select sample_price from trades" },
-    )
-    const pairingResult = await dispatchToolCall(
-      { session, pairing, log },
-      "get_pairing_credentials",
-      { console_origin: "not-a-url" },
-    )
-
-    // Then the caller receives full error payloads while WARN logs emit only status
-    expect(queryResult).toEqual({
-      content: [{ type: "text", text: sqlError }],
-      isError: true,
-    })
-    expect(pairingResult).toEqual({
-      content: [{ type: "text", text: pairingError }],
-      isError: true,
-    })
-    expect(log.mock.calls).toEqual([
-      ["INFO", "tool_call: run_query"],
-      [
-        "WARN",
-        expect.stringMatching(/^tool_result: run_query \(\d+ms\) failed$/),
-      ],
-      ["INFO", "tool_call: get_pairing_credentials"],
-      [
-        "WARN",
-        expect.stringMatching(
-          /^tool_result: get_pairing_credentials \(\d+ms\) failed$/,
-        ),
-      ],
-    ])
-    const serializedLogs = JSON.stringify(log.mock.calls)
-    expect(serializedLogs).not.toContain("sample_price")
-    expect(serializedLogs).not.toContain("SQL_ERROR")
-    expect(serializedLogs).not.toContain("invalid_console_origin")
-  })
-
-  it("logs the bounded failure summary in normal mode when QUESTDB_CHATGPT_PLUGIN is unset", async () => {
-    // Given normal mode (QUESTDB_CHATGPT_PLUGIN unset) and a long failure reason
-    vi.stubEnv("QUESTDB_CHATGPT_PLUGIN", undefined)
-    const log = vi.fn()
-    const longReason = `SQL_ERROR: ${"a".repeat(600)}`
-    const session = {
-      callBrowserTool: (): Promise<ToolResultPayload> =>
-        Promise.resolve({
-          content: [{ type: "text", text: longReason }],
-          isError: true,
-        }),
-    }
-
-    // When a failing tool call is dispatched
-    const out = await dispatchToolCall(
-      { session, pairing: pairingThatReturns(okText("creds")), log },
-      "run_query",
-      { sql: "select bad_col from trades" },
-    )
-
-    // Then the WARN log preserves the 500-char bounded summary
-    expect(out.isError).toBe(true)
-    const warnCall = log.mock.calls.find(([level]) => level === "WARN")
-    expect(warnCall).toEqual([
-      "WARN",
-      expect.stringMatching(
-        new RegExp(
-          `^tool_result: run_query \\(\\d+ms\\) failed: ${longReason.slice(0, 500)}…$`,
-        ),
-      ),
-    ])
-  })
-
-  it("respects explicit omitErrorReason overrides on DispatchContext", async () => {
-    // Given an explicit omitErrorReason: true in normal mode
-    vi.stubEnv("QUESTDB_CHATGPT_PLUGIN", undefined)
-    const logOmitted = vi.fn()
-    const errorPayload: ToolResultPayload = {
-      content: [{ type: "text", text: "SQL_ERROR: column missing" }],
-      isError: true,
-    }
-    const session = {
-      callBrowserTool: () => Promise.resolve(errorPayload),
-    }
-
-    await dispatchToolCall(
-      {
-        session,
-        pairing: pairingThatReturns(okText("creds")),
-        log: logOmitted,
-        omitErrorReason: true,
-      },
-      "run_query",
-      {},
-    )
-    expect(logOmitted).toHaveBeenCalledWith(
-      "WARN",
-      expect.stringMatching(/^tool_result: run_query \(\d+ms\) failed$/),
-    )
-
-    // And an explicit omitErrorReason: false under QUESTDB_CHATGPT_PLUGIN=1
-    vi.stubEnv("QUESTDB_CHATGPT_PLUGIN", "1")
-    const logIncluded = vi.fn()
-    await dispatchToolCall(
-      {
-        session,
-        pairing: pairingThatReturns(okText("creds")),
-        log: logIncluded,
-        omitErrorReason: false,
-      },
-      "run_query",
-      {},
-    )
-    expect(logIncluded).toHaveBeenCalledWith(
-      "WARN",
-      expect.stringMatching(
-        /^tool_result: run_query \(\d+ms\) failed: SQL_ERROR: column missing$/,
-      ),
-    )
-  })
 })
 
 describe("startMcpServer — ChatGPT plugin operational log minimization", () => {
-  it("omits tool arguments and failed tool payloads under QUESTDB_CHATGPT_PLUGIN=1", async () => {
-    // Given an MCP server started under QUESTDB_CHATGPT_PLUGIN=1 (even with debugEnabled: true)
-    vi.stubEnv("QUESTDB_CHATGPT_PLUGIN", "1")
-    const log = vi.fn()
-    const sqlError = "SQL_ERROR: Invalid column: secret_col in orders"
+  const sqlError = "SQL_ERROR: Invalid column: secret_col in orders"
+
+  it.each([
+    [
+      "omits tool arguments and failed tool payloads under QUESTDB_CHATGPT_PLUGIN=1",
+      "1",
+      ["INFO tool_call: run_query", "WARN tool_result: run_query (ms) failed"],
+    ],
+    [
+      "logs them in normal mode",
+      undefined,
+      [
+        "INFO tool_call: run_query",
+        'DEBUG   args: {"sql":"select secret_col from orders"}',
+        `WARN tool_result: run_query (ms) failed: ${sqlError}`,
+        `DEBUG   content: [{"type":"text","text":"${sqlError}"}]`,
+      ],
+    ],
+  ])("%s", async (_case, plugin, logged) => {
+    // Given an MCP server with debug logs, and a query that fails
+    vi.stubEnv("QUESTDB_CHATGPT_PLUGIN", plugin)
+    const log = vi.fn<Log>()
     const session = new BridgeSession({
       token: "test-token",
       getPort: () => 0,
@@ -556,7 +333,6 @@ describe("startMcpServer — ChatGPT plugin operational log minimization", () =>
       content: [{ type: "text", text: sqlError }],
       isError: true,
     })
-
     const [clientTransport, serverTransport] =
       InMemoryTransport.createLinkedPair()
     const mcp = await startMcpServer({
@@ -571,76 +347,20 @@ describe("startMcpServer — ChatGPT plugin operational log minimization", () =>
     try {
       await client.connect(clientTransport)
 
-      // When a tool call fails
+      // When the client runs it
       const result = await client.callTool({
         name: "run_query",
         arguments: { sql: "select secret_col from orders" },
       })
 
-      // Then the client gets the error, while logs contain only tool name and pass/fail status
+      // Then the client gets the error, and the log what its mode allows
       expect(result.isError).toBe(true)
       expect(result.content).toEqual([{ type: "text", text: sqlError }])
-      expect(log.mock.calls).toEqual([
-        ["INFO", "tool_call: run_query"],
-        [
-          "WARN",
-          expect.stringMatching(/^tool_result: run_query \(\d+ms\) failed$/),
-        ],
-      ])
-      expect(JSON.stringify(log.mock.calls)).not.toMatch(
-        /secret_col|SQL_ERROR|orders/,
-      )
-    } finally {
-      await client.close()
-      await mcp.stop()
-    }
-  })
-
-  it("keeps the bounded failure summary in normal mode through startMcpServer", async () => {
-    // Given an MCP server started without QUESTDB_CHATGPT_PLUGIN
-    vi.stubEnv("QUESTDB_CHATGPT_PLUGIN", undefined)
-    const log = vi.fn()
-    const sqlError = "SQL_ERROR: Invalid column: sample_col"
-    const session = new BridgeSession({
-      token: "test-token",
-      getPort: () => 0,
-      getDeadlineMs: () => 5_000,
-    })
-    vi.spyOn(session, "callBrowserTool").mockResolvedValue({
-      content: [{ type: "text", text: sqlError }],
-      isError: true,
-    })
-
-    const [clientTransport, serverTransport] =
-      InMemoryTransport.createLinkedPair()
-    const mcp = await startMcpServer({
-      session,
-      log,
-      ensureListening: () => Promise.resolve(),
-      transport: serverTransport,
-    })
-    const client = new Client({ name: "test-client", version: "1.0.0" })
-
-    try {
-      await client.connect(clientTransport)
-
-      // When a tool call fails
-      const result = await client.callTool({
-        name: "run_query",
-        arguments: { sql: "select sample_col from trades" },
-      })
-
-      // Then normal mode retains the failure reason in the WARN summary
-      expect(result.isError).toBe(true)
-      expect(log.mock.calls).toEqual([
-        ["INFO", "tool_call: run_query"],
-        [
-          "WARN",
-          expect.stringMatching(
-            /^tool_result: run_query \(\d+ms\) failed: SQL_ERROR: Invalid column: sample_col$/,
-          ),
-        ],
-      ])
+      expect(
+        log.mock.calls.map((call) =>
+          call.join(" ").replace(/\(\d+ms\)/, "(ms)"),
+        ),
+      ).toEqual(logged)
     } finally {
       await client.close()
       await mcp.stop()

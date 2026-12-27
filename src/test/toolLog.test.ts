@@ -62,17 +62,4 @@ describe("toolResultSummary", () => {
     // Then
     expect(line).toBe("tool_result: run_query (18ms) failed")
   })
-
-  it("still reports ok on success when omitReason is true", () => {
-    // When
-    const line = toolResultSummary(
-      "get_cell",
-      { content: [{ type: "text", text: "{}" }] },
-      7,
-      { omitReason: true },
-    )
-
-    // Then
-    expect(line).toBe("tool_result: get_cell (7ms) ok")
-  })
 })

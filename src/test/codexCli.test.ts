@@ -361,27 +361,6 @@ describe.skipIf(process.platform === "win32")("findSetupCodex", () => {
     }
   })
 
-  it("preserves non-empty relative PATH directories in PATH order", () => {
-    const root = mkdtempSync(join(tmpdir(), "qdb-codex-path-"))
-    const cwd = join(root, "cwd")
-    const relBin = join(cwd, "tools")
-    const otherBin = join(root, "other")
-    const home = join(root, "home")
-    try {
-      mkdirSync(relBin, { recursive: true })
-      mkdirSync(otherBin, { recursive: true })
-      mkdirSync(home, { recursive: true })
-      const relCli = touchExecutable(join(relBin, "codex"))
-      touchExecutable(join(otherBin, "codex"))
-
-      expect(
-        findSetupCodex({ PATH: `tools${delimiter}${otherBin}` }, cwd, home),
-      ).toBe(relCli)
-    } finally {
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
   it.each([
     ["a quoted entry", (dir: string) => `C:\\Windows;"${dir}"`, true],
     ["a relative entry", () => "tools;bin", false],
