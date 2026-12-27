@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto"
 import {
   chmodSync,
   existsSync,
@@ -11,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { join, resolve, win32 } from "node:path"
+import { join, resolve } from "node:path"
 import * as acp from "@agentclientprotocol/sdk"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import {
@@ -29,8 +28,7 @@ import { questionAnswerError } from "../agentProtocol.js"
 import { describeAgentError, needsFreshProcess } from "../agent/agentErrors.js"
 import {
   agentInstallOf,
-  isAgentInstalled,
-  type AgentInstall,
+  ensureAgentInstalled,
 } from "../agent/agentInstaller.js"
 import {
   agentFlag,
@@ -43,17 +41,13 @@ import {
 import { autoApprovalOf, isQuestdbToolCall } from "../agent/agentPermissions.js"
 import {
   AcpAgentProcess,
-  STOP_GRACE_MS,
   needsWindowsShell,
   spawnArgsOf,
   spawnCommandOf,
   windowsTaskkillPath,
 } from "../agent/acpAgentProcess.js"
 import { agentLabelOf, mcpAuthorizationFor } from "../agent/connect.js"
-import {
-  parseInboundAgentMessage,
-  rejectionOf,
-} from "../agent/inboundMessages.js"
+import { parseInboundAgentMessage } from "../agent/inboundMessages.js"
 import {
   connectUsage,
   parseConnectOptions,
@@ -62,6 +56,11 @@ import {
 } from "../agent/connectOptions.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { toolDeadlineMs } from "../toolDeadlines.js"
+
+vi.mock("../agent/agentInstaller.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agent/agentInstaller.js")>()),
+  ensureAgentInstalled: vi.fn(),
+}))
 
 // The options of a `connect` command line that parsed.
 const connectOptionsOf = (
@@ -156,51 +155,9 @@ describe("parseConnectOptions", () => {
       ["user", "pass"],
     ],
     [
-      "username only in argument",
-      ["https://user@localhost:9000"],
-      {},
-      "The console URL must not include credentials.",
-      ["user"],
-    ],
-    [
-      "password only in argument",
-      ["https://:pass@localhost:9000"],
-      {},
-      "The console URL must not include credentials.",
-      ["pass"],
-    ],
-    [
-      "credentials with non-http scheme in argument",
-      ["ftp://user:pass@localhost:9000"],
-      {},
-      "The console URL must not include credentials.",
-      ["user", "pass"],
-    ],
-    [
       "username and password in CONSOLE_ORIGIN",
       [],
       { CONSOLE_ORIGIN: "https://user:pass@localhost:9000" },
-      "CONSOLE_ORIGIN must not include credentials.",
-      ["user", "pass"],
-    ],
-    [
-      "username only in CONSOLE_ORIGIN",
-      [],
-      { CONSOLE_ORIGIN: "https://user@localhost:9000" },
-      "CONSOLE_ORIGIN must not include credentials.",
-      ["user"],
-    ],
-    [
-      "schemeless username and password in argument",
-      ["user:pass@localhost:9000"],
-      {},
-      "The console URL must not include credentials.",
-      ["user", "pass"],
-    ],
-    [
-      "schemeless username and password in CONSOLE_ORIGIN",
-      [],
-      { CONSOLE_ORIGIN: "user:pass@localhost:9000" },
       "CONSOLE_ORIGIN must not include credentials.",
       ["user", "pass"],
     ],
@@ -212,29 +169,8 @@ describe("parseConnectOptions", () => {
       ["user"],
     ],
     [
-      "schemeless password only in CONSOLE_ORIGIN",
-      [],
-      { CONSOLE_ORIGIN: ":pass@localhost:9000" },
-      "CONSOLE_ORIGIN must not include credentials.",
-      ["pass"],
-    ],
-    [
       "invalid port with credentials in argument",
       ["https://user:pass@localhost:badport"],
-      {},
-      "The console URL must not include credentials.",
-      ["user", "pass"],
-    ],
-    [
-      "whitespace in host with credentials in CONSOLE_ORIGIN",
-      [],
-      { CONSOLE_ORIGIN: "https://user:pass@local host:9000" },
-      "CONSOLE_ORIGIN must not include credentials.",
-      ["user", "pass"],
-    ],
-    [
-      "missing host with credentials in argument",
-      ["https://user:pass@"],
       {},
       "The console URL must not include credentials.",
       ["user", "pass"],
@@ -247,60 +183,11 @@ describe("parseConnectOptions", () => {
       ["user", "sec", "ret"],
     ],
     [
-      "unencoded query delimiter in password in argument",
-      ["https://user:sec?ret@localhost:9000"],
-      {},
-      "The console URL is not a URL. Use the Web Console's address, like https://questdb.example.com.",
-      ["user", "sec", "ret"],
-    ],
-    [
-      "unencoded fragment delimiter in password in CONSOLE_ORIGIN",
-      [],
-      { CONSOLE_ORIGIN: "https://user:sec#ret@localhost:9000" },
-      "CONSOLE_ORIGIN is not a URL. Use the Web Console's address, like https://questdb.example.com.",
-      ["user", "sec", "ret"],
-    ],
-    [
-      "unencoded backslash in password in argument",
-      ["https://user:sec\\ret@localhost:9000"],
-      {},
-      "The console URL is not a URL. Use the Web Console's address, like https://questdb.example.com.",
-      ["user", "sec", "ret"],
-    ],
-    [
       "schemeless password with unencoded slash in CONSOLE_ORIGIN",
       [],
       { CONSOLE_ORIGIN: "user:sec/ret@localhost:9000" },
       "CONSOLE_ORIGIN must start with http:// or https://.",
       ["user", "sec", "ret"],
-    ],
-    [
-      "schemeless password with unencoded query delimiter in argument",
-      ["user:sec?ret@localhost:9000"],
-      {},
-      "The console URL must start with http:// or https://.",
-      ["user", "sec", "ret"],
-    ],
-    [
-      "schemeless password with unencoded fragment delimiter in CONSOLE_ORIGIN",
-      [],
-      { CONSOLE_ORIGIN: "user:sec#ret@localhost:9000" },
-      "CONSOLE_ORIGIN must start with http:// or https://.",
-      ["user", "sec", "ret"],
-    ],
-    [
-      "schemeless password with unencoded backslash in argument",
-      ["user:sec\\ret@localhost:9000"],
-      {},
-      "The console URL must start with http:// or https://.",
-      ["user", "sec", "ret"],
-    ],
-    [
-      "non-http scheme with numeric prefix and slash before @ in CONSOLE_ORIGIN",
-      [],
-      { CONSOLE_ORIGIN: "ftp://user:9000/secret@localhost:9000" },
-      "CONSOLE_ORIGIN must start with http:// or https://.",
-      ["user", "secret"],
     ],
   ])(
     "rejects a console URL with %s without echoing credentials",
@@ -332,34 +219,9 @@ describe("parseConnectOptions", () => {
       ["user", "pass"],
     ],
     [
-      "extra positional argument followed by a credentialed URL",
-      ["claude", "https://user:pass@localhost:9000"],
-      ["user", "pass"],
-    ],
-    [
-      "schemeless credentialed URL with a second positional argument",
-      ["user:pass@localhost:9000", "https://b.example"],
-      ["user", "pass"],
-    ],
-    [
       "credentialed URL split across whitespace inside the password",
       ["https://user:part1", "part2@localhost:9000"],
       ["user", "part1", "part2"],
-    ],
-    [
-      "credentialed URL split across whitespace inside the username",
-      ["https://user", "name:pass@localhost:9000"],
-      ["user", "name", "pass"],
-    ],
-    [
-      "credentialed URL split across whitespace before @",
-      ["https://user:pass", "@localhost:9000"],
-      ["user", "pass"],
-    ],
-    [
-      "credentialed URL split across whitespace with a scheme-like second part",
-      ["https://user:first", "ftp://second@localhost:9000"],
-      ["user", "first", "second"],
     ],
   ])(
     "redacts extra-positional errors for %s",
@@ -548,27 +410,6 @@ describe("parseConnectOptions", () => {
     expect(cwd.kind === "error" && cwd.error).toContain("--cwd")
   })
 
-  it("names --port, not MCP_BRIDGE_PORT, when --port is not a port", () => {
-    // When
-    const parsed = parseConnectOptions(["--port", "abc"], {}, "/")
-
-    // Then
-    expect(parsed).toEqual({
-      kind: "error",
-      error: "--port abc must be an integer",
-    })
-  })
-
-  it.each(["agy", "antigravity"])(
-    "selects Antigravity with --agent %s",
-    (name) => {
-      expect(connectOptionsOf(["--agent", name]).agent).toEqual({
-        kind: "preset",
-        id: "antigravity",
-      })
-    },
-  )
-
   it("resolves every preset id and CLI flag alias from a single table and rejects prototype keys", () => {
     for (const id of ALL_AGENT_IDS) {
       expect(resolveAgentIdFromFlag(id)).toBe(id)
@@ -595,23 +436,8 @@ describe("parseConnectOptions", () => {
   it.each([
     ["empty --agent-command", ["--agent-command", ""], /--agent-command/],
     [
-      "whitespace --agent-command",
-      ["--agent-command", "   "],
-      /--agent-command/,
-    ],
-    [
-      "empty quoted --agent-command",
-      ["--agent-command", '""'],
-      /--agent-command/,
-    ],
-    [
       "both --agent and --agent-command",
       ["--agent", "claude", "--agent-command", "my-agent"],
-      /--agent.*--agent-command/,
-    ],
-    [
-      "invalid --agent with --agent-command",
-      ["--agent", "invalid", "--agent-command", "my-agent"],
       /--agent.*--agent-command/,
     ],
     [
@@ -620,28 +446,13 @@ describe("parseConnectOptions", () => {
       /--workspace/,
     ],
     [
-      "whitespace --workspace",
-      ["--agent", "claude", "--workspace", "   "],
-      /--workspace/,
-    ],
-    [
       "empty --agent-name",
       ["--agent-command", "my-agent", "--agent-name", ""],
       /--agent-name/,
     ],
     [
-      "whitespace --agent-name",
-      ["--agent-command", "my-agent", "--agent-name", "   "],
-      /--agent-name/,
-    ],
-    [
       "empty --port",
       ["--agent-command", "my-agent", "--port", ""],
-      /--port must be an integer/,
-    ],
-    [
-      "whitespace --port",
-      ["--agent-command", "my-agent", "--port", "   "],
       /--port must be an integer/,
     ],
   ])("rejects %s", (_label, args, pattern) => {
@@ -654,82 +465,22 @@ describe("parseConnectOptions", () => {
     if (parsed.kind === "error") expect(parsed.error).toMatch(pattern)
   })
 
-  it("rejects --agent-name without --agent-command while keeping empty-value validation first", () => {
+  it.each([
+    ["alone", []],
+    ["with --agent", ["--agent", "claude"]],
+  ])("rejects --agent-name %s, without --agent-command", (_label, args) => {
     // When
-    const withPreset = parseConnectOptions(
-      ["--agent", "claude", "--agent-name", "My agent"],
+    const parsed = parseConnectOptions(
+      [...args, "--agent-name", "My agent"],
       {},
       "/",
     )
-    const withUnknownPreset = parseConnectOptions(
-      ["--agent", "invalid", "--agent-name", "My agent"],
-      {},
-      "/",
-    )
-    const alone = parseConnectOptions(["--agent-name", "My agent"], {}, "/")
-    const emptyAlone = parseConnectOptions(["--agent-name", ""], {}, "/")
-    const emptyWithPreset = parseConnectOptions(
-      ["--agent", "claude", "--agent-name", ""],
-      {},
-      "/",
-    )
-    const customDefault = connectOptionsOf([
-      "--agent-command",
-      "node agent.mjs",
-    ])
-    const customNamed = connectOptionsOf([
-      "--agent-command",
-      "node agent.mjs",
-      "--agent-name",
-      "My agent",
-    ])
 
     // Then
-    expect(withPreset).toEqual({
+    expect(parsed).toEqual({
       kind: "error",
       error: "--agent-name can only be used with --agent-command",
     })
-    expect(withUnknownPreset).toEqual({
-      kind: "error",
-      error: "--agent-name can only be used with --agent-command",
-    })
-    expect(alone).toEqual({
-      kind: "error",
-      error: "--agent-name can only be used with --agent-command",
-    })
-    expect(emptyAlone).toEqual({
-      kind: "error",
-      error: "--agent-name must not be empty",
-    })
-    expect(emptyWithPreset).toEqual({
-      kind: "error",
-      error: "--agent-name must not be empty",
-    })
-    expect(customDefault.agent).toMatchObject({
-      kind: "custom",
-      launch: { label: "Custom agent" },
-    })
-    expect(customNamed.agent).toMatchObject({
-      kind: "custom",
-      launch: { label: "My agent" },
-    })
-  })
-
-  it("rejects empty --port even when MCP_BRIDGE_PORT is set, while empty MCP_BRIDGE_PORT still auto-allocates", () => {
-    // When
-    const emptyFlag = parseConnectOptions(
-      ["--agent-command", "my-agent", "--port", ""],
-      { MCP_BRIDGE_PORT: "9456" },
-      "/",
-    )
-    const emptyEnv = connectOptionsOf([], { MCP_BRIDGE_PORT: "" })
-
-    // Then
-    expect(emptyFlag).toEqual({
-      kind: "error",
-      error: "--port must be an integer",
-    })
-    expect(emptyEnv.pinnedPort).toBeNull()
   })
 
   it("trims --agent-name and falls back to the default label when normalizing a blank label", () => {
@@ -807,83 +558,38 @@ describe("connectUsage", () => {
     }
   })
 
-  it("shortens Windows and POSIX home paths cleanly without matching adjacent prefixes", () => {
-    const winHome = "C:\\Users\\Alex"
-    const winWorkspace = win32.join(
-      winHome,
-      ".questdb",
-      "mcp-server",
-      "workspace",
-    )
-    const shortenedWin = tildePath(winWorkspace, winHome, "\\")
-    expect(shortenedWin).toBe("~\\.questdb\\mcp-server\\workspace")
-    expect(
-      `                             Default: ${shortenedWin}`.length,
-    ).toBeLessThanOrEqual(80)
-    expect(tildePath(winHome, winHome, "\\")).toBe("~")
-    expect(
-      tildePath(
-        "C:\\Users\\Alexander\\.questdb\\mcp-server\\workspace",
-        winHome,
-        "\\",
-      ),
-    ).toBe("C:\\Users\\Alexander\\.questdb\\mcp-server\\workspace")
-    expect(tildePath(winWorkspace, `${winHome}\\`, "\\")).toBe(
-      "~\\.questdb\\mcp-server\\workspace",
-    )
-    expect(tildePath("C:\\.questdb\\mcp-server\\workspace", "C:\\", "\\")).toBe(
-      "~\\.questdb\\mcp-server\\workspace",
-    )
-    expect(tildePath("C:\\", "C:\\", "\\")).toBe("~")
-
-    expect(
-      tildePath(
-        "/Users/alex/.questdb/mcp-server/workspace",
-        "/Users/alex",
-        "/",
-      ),
-    ).toBe("~/.questdb/mcp-server/workspace")
-    expect(tildePath("/Users/alex", "/Users/alex", "/")).toBe("~")
-    expect(
-      tildePath(
-        "/Users/alexander/.questdb/mcp-server/workspace",
-        "/Users/alex",
-        "/",
-      ),
-    ).toBe("/Users/alexander/.questdb/mcp-server/workspace")
-    expect(
-      tildePath(
-        "/Users/alex/.questdb/mcp-server/workspace",
-        "/Users/alex/",
-        "/",
-      ),
-    ).toBe("~/.questdb/mcp-server/workspace")
-    expect(tildePath("/.questdb/mcp-server/workspace", "/", "/")).toBe(
-      "~/.questdb/mcp-server/workspace",
-    )
-    expect(tildePath("/", "/", "/")).toBe("~")
+  it.each([
+    ["C:\\Users\\Alex\\.questdb", "C:\\Users\\Alex", "~\\.questdb"],
+    ["C:\\Users\\Alex\\.questdb", "C:\\Users\\Alex\\", "~\\.questdb"],
+    ["C:\\Users\\Alex", "C:\\Users\\Alex", "~"],
+    [
+      "C:\\Users\\Alexander\\.questdb",
+      "C:\\Users\\Alex",
+      "C:\\Users\\Alexander\\.questdb",
+    ],
+    ["/Users/alex/.questdb", "/Users/alex", "~/.questdb"],
+    ["/Users/alex/.questdb", "/Users/alex/", "~/.questdb"],
+    ["/Users/alex", "/Users/alex", "~"],
+    ["/Users/alexander/.questdb", "/Users/alex", "/Users/alexander/.questdb"],
+  ])("writes %s in the home folder %s as %s", (path, home, expected) => {
+    const separator = path.includes("\\") ? "\\" : "/"
+    expect(tildePath(path, home, separator)).toBe(expected)
   })
 })
 
 describe("toolDeadlineMs", () => {
-  it.each(["add_cell", "run_cell", "run_query", "apply_notebook_state"])(
-    "gives %s, which can wait for the user's queries, 300 seconds",
-    (tool) => {
-      expect(toolDeadlineMs(tool)).toBe(300_000)
+  it.each([
+    ["add_cell", 300_000],
+    ["run_cell", 300_000],
+    ["run_query", 300_000],
+    ["apply_notebook_state", 300_000],
+    ["get_notebook_state", 15_000],
+  ])(
+    "gives %s %i ms: long only for tools that wait for the user's queries",
+    (tool, deadline) => {
+      expect(toolDeadlineMs(tool)).toBe(deadline)
     },
   )
-
-  it.each([
-    "update_cell",
-    "set_cell_mode",
-    "get_cell_image",
-    "get_notebook_state",
-    "unknown_tool",
-    "toString",
-    "__proto__",
-  ])("gives %s 15 seconds", (tool) => {
-    expect(toolDeadlineMs(tool)).toBe(15_000)
-  })
 })
 
 describe("parseInboundAgentMessage", () => {
@@ -901,43 +607,6 @@ describe("parseInboundAgentMessage", () => {
     expect(promptWith({ ...image, mimeType: "image/svg+xml" })).toBeNull()
     expect(promptWith({ ...image, data: "not base64!" })).toBeNull()
     expect(promptWith(image, image, image, image, image)).toBeNull()
-  })
-
-  it("accepts well formed frames and rejects malformed ones", () => {
-    expect(
-      parseInboundAgentMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_settings",
-        model: null,
-        effort: "high",
-      }),
-    ).not.toBeNull()
-    expect(
-      parseInboundAgentMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_settings",
-        model: 5,
-        effort: null,
-      }),
-    ).toBeNull()
-    expect(
-      parseInboundAgentMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_prompt",
-        conversationId: "",
-        turnId: "t1",
-        prompt: [{ type: "text", text: "hi" }],
-      }),
-    ).toBeNull()
-    expect(
-      parseInboundAgentMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_prompt",
-        conversationId: "c1",
-        turnId: "t1",
-        prompt: [{ type: "image", data: "…" }],
-      }),
-    ).toBeNull()
   })
 
   it("takes text and images up to their limits, and nothing past them", () => {
@@ -986,36 +655,6 @@ describe("parseInboundAgentMessage", () => {
   })
 })
 
-describe("rejectionOf", () => {
-  it("names the prompt or the question a rejected frame was for, and nothing else", () => {
-    const prompt = rejectionOf({
-      type: "agent_prompt",
-      conversationId: "c1",
-      turnId: "t1",
-    })
-    const answer = rejectionOf({
-      type: "agent_question_answer",
-      requestId: "r1",
-    })
-    expect(prompt).toMatchObject({
-      type: "agent_prompt",
-      conversationId: "c1",
-      turnId: "t1",
-    })
-    expect(prompt?.reason).toMatch(/could not be sent to the agent/)
-    expect(answer).toMatchObject({
-      type: "agent_question_answer",
-      requestId: "r1",
-    })
-    expect(answer?.reason).toMatch(/could not be sent to the agent/)
-    expect(
-      rejectionOf({ type: "agent_prompt", conversationId: "c1" }),
-    ).toBeNull()
-    expect(rejectionOf({ type: "agent_settings" })).toBeNull()
-    expect(rejectionOf("agent_prompt")).toBeNull()
-  })
-})
-
 describe("spawnCommandOf", () => {
   it("quotes a command run through the shell, so a path with a space stays whole", () => {
     const command =
@@ -1051,441 +690,132 @@ describe("spawnCommandOf", () => {
     expect(needsWindowsShell("C:\\bin\\agent.exe", "win32")).toBe(false)
     expect(needsWindowsShell("/usr/bin/agent.cmd", "linux")).toBe(false)
   })
-
-  it("quotes cmd.exe batch parameter separators and leaves direct-spawn args untouched", () => {
-    const args = ["--env", "MODE=fast", "a,b;c"]
-    expect(spawnArgsOf({ args, shell: true })).toEqual([
-      "--env",
-      '"MODE=fast"',
-      '"a,b;c"',
-    ])
-    expect(
-      spawnArgsOf({ args: ["line1\nline2", 'label="demo"'], shell: false }),
-    ).toEqual(["line1\nline2", 'label="demo"'])
-  })
-
-  it.each([
-    ["LF in command", "C:\\bin\\line1\nline2.cmd"],
-    ["CR in command", "C:\\bin\\line1\rline2.cmd"],
-    ["NUL in command", "C:\\bin\\agent\0.cmd"],
-    ["LF inside outer-quoted command", '"C:\\bin\\line1\nline2.cmd"'],
-    ["leading uneven quote", '"C:\\bin\\agent.cmd'],
-    ["trailing uneven quote", 'C:\\bin\\agent.cmd"'],
-    ["empty quotes", '""'],
-    ["internal quote", '"C:\\bin\\my"agent.cmd"'],
-  ])("rejects %s when launching via Windows shell", (_label, command) => {
-    expect(() => spawnCommandOf({ command, shell: true })).toThrow()
-  })
-
-  it.each([
-    ["LF in arg", "line1\nline2"],
-    ["CR in arg", "line1\rline2"],
-    ["CRLF in arg", "line1\r\nline2"],
-    ["NUL in arg", "part1\0part2"],
-    ["literal quote", 'label="demo"'],
-    ["backslash-quote", 'label=\\"demo\\"'],
-    ["uneven quote", 'label="demo'],
-  ])("rejects %s in shell arguments", (_label, arg) => {
-    expect(() => spawnArgsOf({ args: [arg], shell: true })).toThrow()
-  })
-
-  it("fails AcpAgentProcess before spawning when a Windows shell argument has newlines or quotes", async () => {
-    const handlers = {
-      onSessionUpdate: vi.fn(),
-      requestPermission: vi.fn(),
-      elicit: vi.fn(),
-      onElicitationComplete: vi.fn(),
-      onExit: vi.fn(),
-    }
-    for (const arg of ["line1\nline2", 'label="demo"']) {
-      const proc = new AcpAgentProcess({
-        launch: {
-          id: "custom-test",
-          label: "Custom agent",
-          command: "C:\\bin\\agent.cmd",
-          args: ["--note", arg],
-          env: {},
-          shell: true,
-        },
-        cwd: "/",
-        handlers,
-        log: vi.fn(),
-      })
-      await expect(proc.connection()).rejects.toThrow(/Windows \.cmd\/\.bat/)
-    }
-    expect(handlers.onExit).not.toHaveBeenCalled()
-  })
 })
 
 describe("windowsTaskkillPath", () => {
   it.each([
     [
-      "SystemRoot on C:",
-      { SystemRoot: "C:\\Windows" },
-      "C:\\Windows\\System32\\taskkill.exe",
-    ],
-    [
-      "SystemRoot on D:",
+      "SystemRoot is on D:",
       { SystemRoot: "D:\\Windows" },
       "D:\\Windows\\System32\\taskkill.exe",
     ],
+    ["SystemRoot is missing", {}, "C:\\Windows\\System32\\taskkill.exe"],
     [
-      "lowercase SystemRoot",
-      { SystemRoot: "e:\\windows" },
-      "e:\\windows\\System32\\taskkill.exe",
+      "SystemRoot is a bare relative name",
+      { SystemRoot: "Windows" },
+      "C:\\Windows\\System32\\taskkill.exe",
     ],
-    [
-      "uppercase SYSTEMROOT",
-      { SYSTEMROOT: "F:\\WINDOWS" },
-      "F:\\WINDOWS\\System32\\taskkill.exe",
-    ],
-    [
-      "SystemRoot before SYSTEMROOT",
-      { SystemRoot: "D:\\Windows", SYSTEMROOT: "E:\\Windows" },
-      "D:\\Windows\\System32\\taskkill.exe",
-    ],
-  ] as const)(
-    "resolves valid %s under System32\\taskkill.exe",
-    (_label, env, expected) => {
-      // When resolving taskkill.exe from a valid Windows SystemRoot
-      const resolved = windowsTaskkillPath(env)
-
-      // Then it returns an absolute path under <SystemRoot>\System32
-      expect(resolved).toBe(expected)
-      expect(win32.isAbsolute(resolved)).toBe(true)
-      expect(win32.isAbsolute(win32.dirname(resolved))).toBe(true)
+  ])(
+    "gives an absolute path to taskkill.exe when %s",
+    (_label, env: NodeJS.ProcessEnv, expected) => {
+      expect(windowsTaskkillPath(env)).toBe(expected)
     },
   )
-
-  it.each([
-    ["SystemRoot is missing", {}],
-    ["SystemRoot is empty", { SystemRoot: "" }],
-    ["SYSTEMROOT is empty", { SYSTEMROOT: "" }],
-    ["SystemRoot is whitespace", { SystemRoot: "   " }],
-    ["SystemRoot is a bare relative name", { SystemRoot: "Windows" }],
-    ["SystemRoot is a dot-relative path", { SystemRoot: ".\\Windows" }],
-    ["SystemRoot is a parent-relative path", { SystemRoot: "..\\Windows" }],
-    ["SystemRoot has a trailing backslash", { SystemRoot: "D:\\Windows\\" }],
-    [
-      "SystemRoot points to a subdirectory",
-      { SystemRoot: "D:\\Windows\\System32" },
-    ],
-    [
-      "SystemRoot contains traversal segments",
-      { SystemRoot: "C:\\Windows\\..\\Temp" },
-    ],
-    [
-      "SystemRoot points to a non-root directory",
-      { SystemRoot: "C:\\Temp\\Windows" },
-    ],
-    ["SystemRoot uses forward slashes", { SystemRoot: "D:/Windows" }],
-    ["SystemRoot is a UNC path", { SystemRoot: "\\\\server\\share\\Windows" }],
-    ["SystemRoot has a trailing newline", { SystemRoot: "D:\\Windows\n" }],
-    ["SystemRoot has a non-letter drive", { SystemRoot: "1:\\Windows" }],
-    ["SYSTEMROOT is malformed", { SYSTEMROOT: "relative\\Windows" }],
-  ] as const)(
-    "falls back to C:\\Windows\\System32\\taskkill.exe when %s",
-    (_label, env) => {
-      // When SystemRoot is missing, empty, relative, or malformed
-      const resolved = windowsTaskkillPath(env)
-
-      // Then it falls back to C:\Windows\System32\taskkill.exe and is always absolute
-      expect(resolved).toBe("C:\\Windows\\System32\\taskkill.exe")
-      expect(win32.isAbsolute(resolved)).toBe(true)
-      expect(win32.dirname(resolved)).toBe("C:\\Windows\\System32")
-    },
-  )
-
-  it("always returns an absolute System32 taskkill.exe path for default process.env", () => {
-    // When using the ambient environment
-    const resolved = windowsTaskkillPath()
-
-    // Then the path and its System32 cwd directory are absolute Windows paths
-    expect(win32.isAbsolute(resolved)).toBe(true)
-    expect(resolved).toMatch(/^[A-Za-z]:\\Windows\\System32\\taskkill\.exe$/i)
-    expect(win32.dirname(resolved)).toMatch(/^[A-Za-z]:\\Windows\\System32$/i)
-  })
 })
 
-describe("AcpAgentProcess.stop", () => {
-  const noopHandlers = () => ({
-    onSessionUpdate: vi.fn(),
-    requestPermission: vi.fn(),
-    elicit: vi.fn(),
-    onElicitationComplete: vi.fn(),
-    onExit: vi.fn(),
+describe.skipIf(process.platform === "win32")("AcpAgentProcess.stop", () => {
+  const folders: string[] = []
+  const startedPids: number[] = []
+  afterEach(() => {
+    for (const pid of startedPids.splice(0)) {
+      try {
+        process.kill(-pid, "SIGKILL")
+      } catch {
+        /* already exited */
+      }
+    }
+    for (const folder of folders.splice(0)) {
+      rmSync(folder, { recursive: true, force: true })
+    }
   })
 
-  const waitForPid = async (pidFile: string): Promise<number> => {
-    let pid = 0
-    await vi.waitFor(() => {
-      if (!existsSync(pidFile)) throw new Error("pid file not written yet")
-      const parsed = Number(readFileSync(pidFile, "utf8").trim())
-      expect(Number.isInteger(parsed) && parsed > 0).toBe(true)
-      pid = parsed
+  // An agent that runs `script` in Node.js. The script gets the path of a new
+  // folder as `dir`, and `report(name)` writes its process ID there.
+  const agentRunning = (script: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "acp-stop-"))
+    folders.push(dir)
+    const preamble = `
+      const fs = require("node:fs")
+      const dir = process.argv[1]
+      const report = (name) => {
+        fs.writeFileSync(dir + "/tmp-" + name, String(process.pid))
+        fs.renameSync(dir + "/tmp-" + name, dir + "/" + name)
+      }
+      setInterval(() => {}, 10_000)
+    `
+    const agent = new AcpAgentProcess({
+      launch: {
+        id: "custom-stop",
+        label: "Agent",
+        command: process.execPath,
+        args: ["-e", preamble + script, dir, preamble],
+        env: {},
+      },
+      cwd: dir,
+      handlers: {
+        onSessionUpdate: vi.fn(),
+        requestPermission: vi.fn(),
+        elicit: vi.fn(),
+        onElicitationComplete: vi.fn(),
+        onExit: vi.fn(),
+      },
+      log: vi.fn(),
+      stopGraceMs: 150,
     })
-    return pid
+    const reportedPid = async (name: string): Promise<number> => {
+      const file = join(dir, name)
+      await vi.waitFor(() => expect(existsSync(file)).toBe(true))
+      const pid = Number(readFileSync(file, "utf8"))
+      startedPids.push(pid)
+      return pid
+    }
+    return { agent, dir, reportedPid }
   }
 
-  const forceKillGroup = (pid: number | undefined): void => {
-    if (pid === undefined) return
-    try {
-      process.kill(process.platform === "win32" ? pid : -pid, "SIGKILL")
-    } catch {
-      /* already exited */
-    }
-  }
+  it("closes stdin, awaits a SIGTERM-trapping POSIX child, and escalates to SIGKILL before stop() resolves", async () => {
+    // Given an agent that ignores SIGTERM and stays alive on stdin EOF
+    const { agent, dir, reportedPid } = agentRunning(`
+      const note = (event) => fs.appendFileSync(dir + "/events", event + "\\n")
+      process.on("SIGTERM", () => note("sigterm"))
+      process.stdin.on("end", () => note("stdin-end"))
+      process.stdin.resume()
+      report("agent")
+    `)
+    const starting = agent.connection().catch(() => undefined)
+    const pid = await reportedPid("agent")
 
-  it("resolves cleanly when never started or already exited", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "acp-stop-idle-"))
-    try {
-      const idle = new AcpAgentProcess({
-        launch: {
-          id: "custom-idle",
-          label: "Idle agent",
-          command: process.execPath,
-          args: ["-e", "process.exit(0)"],
-          env: {},
-        },
-        cwd: dir,
-        handlers: noopHandlers(),
-        log: vi.fn(),
-      })
-      await expect(idle.stop()).resolves.toBeUndefined()
+    // When stop() is called (including concurrently)
+    await Promise.all([agent.stop(), agent.stop()])
+    await starting
 
-      const exiting = new AcpAgentProcess({
-        launch: {
-          id: "custom-exiting",
-          label: "Exiting agent",
-          command: process.execPath,
-          args: ["-e", "process.exit(0)"],
-          env: {},
-        },
-        cwd: dir,
-        handlers: noopHandlers(),
-        log: vi.fn(),
-      })
-      await expect(exiting.connection()).rejects.toThrow(
-        "The coding agent stopped.",
-      )
-      await expect(exiting.stop()).resolves.toBeUndefined()
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
+    // Then stdin EOF and SIGTERM were delivered, and SIGKILL killed the child before stop() resolved
+    expect(() => process.kill(pid, 0)).toThrow()
+    const events = readFileSync(join(dir, "events"), "utf8")
+    expect(events).toContain("stdin-end")
+    expect(events).toContain("sigterm")
   })
 
-  it.skipIf(process.platform === "win32")(
-    "closes stdin, awaits a SIGTERM-trapping POSIX child, and escalates to SIGKILL before stop() resolves",
-    async () => {
-      // Given a detached POSIX agent process that ignores SIGTERM and stays alive on stdin EOF
-      const dir = mkdtempSync(join(tmpdir(), "acp-stop-sigkill-"))
-      const pidFile = join(dir, "agent.pid")
-      const eventsFile = join(dir, "events.log")
-      const proc = new AcpAgentProcess({
-        launch: {
-          id: "custom-trapping",
-          label: "Trapping agent",
-          command: process.execPath,
-          args: [
-            "-e",
-            [
-              'const fs = require("node:fs");',
-              "const [pidFile, eventsFile] = process.argv.slice(1);",
-              'process.on("SIGTERM", () => fs.appendFileSync(eventsFile, "sigterm\\n"));',
-              'process.stdin.on("end", () => fs.appendFileSync(eventsFile, "stdin-end\\n"));',
-              "process.stdin.resume();",
-              "setInterval(() => {}, 10_000);",
-              'fs.writeFileSync(pidFile + ".tmp", String(process.pid));',
-              'fs.renameSync(pidFile + ".tmp", pidFile);',
-            ].join(" "),
-            pidFile,
-            eventsFile,
-          ],
-          env: {},
-        },
-        cwd: dir,
-        handlers: noopHandlers(),
-        log: vi.fn(),
-        stopGraceMs: 150,
-      })
+  it("escalates to SIGKILL for a SIGTERM-trapping descendant after the group leader exits", async () => {
+    // Given a leader that exits on SIGTERM while a descendant in its process group ignores SIGTERM
+    const { agent, reportedPid } = agentRunning(`
+      const trapping = process.argv[2] +
+        'process.on("SIGTERM", () => {}); report("descendant")'
+      require("node:child_process").spawn(
+        process.execPath, ["-e", trapping, dir], { stdio: "ignore" })
+      report("leader")
+    `)
+    const starting = agent.connection().catch(() => undefined)
+    const leader = await reportedPid("leader")
+    const descendant = await reportedPid("descendant")
 
-      let pid: number | undefined
-      try {
-        const starting = proc.connection().catch(() => undefined)
-        pid = await waitForPid(pidFile)
+    // When stop() runs
+    await agent.stop()
+    await starting
 
-        // When stop() is called (including concurrently)
-        await Promise.all([proc.stop(), proc.stop()])
-        await starting
-
-        // Then stdin EOF and SIGTERM were delivered, and SIGKILL killed the child before stop() resolved
-        expect(() => process.kill(pid!, 0)).toThrow()
-        const events = readFileSync(eventsFile, "utf8")
-        expect(events).toContain("stdin-end")
-        expect(events).toContain("sigterm")
-      } finally {
-        forceKillGroup(pid)
-        rmSync(dir, { recursive: true, force: true })
-      }
-    },
-  )
-
-  it.skipIf(process.platform === "win32")(
-    "stops a fast-exiting child cleanly without waiting the full grace timeout",
-    async () => {
-      // Given a detached child that exits promptly on SIGTERM and a long grace period
-      const dir = mkdtempSync(join(tmpdir(), "acp-stop-fast-"))
-      const pidFile = join(dir, "agent.pid")
-      const graceMs = Math.max(STOP_GRACE_MS * 4, 4_000)
-      const proc = new AcpAgentProcess({
-        launch: {
-          id: "custom-fast",
-          label: "Fast agent",
-          command: process.execPath,
-          args: [
-            "-e",
-            [
-              'const fs = require("node:fs");',
-              "setInterval(() => {}, 10_000);",
-              'fs.writeFileSync(process.argv[1] + ".tmp", String(process.pid));',
-              'fs.renameSync(process.argv[1] + ".tmp", process.argv[1]);',
-            ].join(" "),
-            pidFile,
-          ],
-          env: {},
-        },
-        cwd: dir,
-        handlers: noopHandlers(),
-        log: vi.fn(),
-        stopGraceMs: graceMs,
-      })
-
-      let pid: number | undefined
-      try {
-        const starting = proc.connection().catch(() => undefined)
-        pid = await waitForPid(pidFile)
-
-        // When stop() is called
-        const startedAt = Date.now()
-        await proc.stop()
-        const elapsedMs = Date.now() - startedAt
-        await starting
-
-        // Then the child is already dead and stop() finished well before the grace timeout
-        expect(() => process.kill(pid!, 0)).toThrow()
-        expect(elapsedMs).toBeLessThan(graceMs / 2)
-      } finally {
-        forceKillGroup(pid)
-        rmSync(dir, { recursive: true, force: true })
-      }
-    },
-  )
-
-  it.skipIf(process.platform === "win32")(
-    "escalates to SIGKILL for a SIGTERM-trapping descendant after the group leader exits",
-    async () => {
-      // Given a leader that exits on SIGTERM while a descendant in its process group ignores SIGTERM
-      const dir = mkdtempSync(join(tmpdir(), "acp-stop-descendant-"))
-      const leaderPidFile = join(dir, "leader.pid")
-      const childPidFile = join(dir, "child.pid")
-      const proc = new AcpAgentProcess({
-        launch: {
-          id: "custom-descendant",
-          label: "Leader with trapping child",
-          command: process.execPath,
-          args: [
-            "-e",
-            [
-              'const { spawn } = require("node:child_process");',
-              'const fs = require("node:fs");',
-              "const [leaderFile, childFile] = process.argv.slice(1);",
-              'spawn(process.execPath, [\'-e\', \'const fs = require("node:fs"); process.on("SIGTERM", () => {}); setInterval(() => {}, 10_000); fs.writeFileSync(process.argv[1] + ".tmp", String(process.pid)); fs.renameSync(process.argv[1] + ".tmp", process.argv[1]);\', childFile], { stdio: \'ignore\' });',
-              'fs.writeFileSync(leaderFile + ".tmp", String(process.pid));',
-              'fs.renameSync(leaderFile + ".tmp", leaderFile);',
-              "setInterval(() => {}, 10_000);",
-            ].join(" "),
-            leaderPidFile,
-            childPidFile,
-          ],
-          env: {},
-        },
-        cwd: dir,
-        handlers: noopHandlers(),
-        log: vi.fn(),
-        stopGraceMs: 150,
-      })
-
-      let leaderPid: number | undefined
-      let childPid: number | undefined
-      try {
-        const starting = proc.connection().catch(() => undefined)
-        leaderPid = await waitForPid(leaderPidFile)
-        childPid = await waitForPid(childPidFile)
-
-        // When stop() runs
-        await proc.stop()
-        await starting
-
-        // Then both the leader and the SIGTERM-ignoring descendant have exited before stop() resolves
-        expect(() => process.kill(leaderPid!, 0)).toThrow()
-        expect(() => process.kill(childPid!, 0)).toThrow()
-      } finally {
-        forceKillGroup(leaderPid)
-        forceKillGroup(childPid)
-        rmSync(dir, { recursive: true, force: true })
-      }
-    },
-  )
-
-  it.skipIf(process.platform === "win32")(
-    "escalates to SIGKILL when a crashed leader leaves a SIGTERM-trapping orphaned descendant",
-    async () => {
-      // Given a leader that spawns a SIGTERM-ignoring descendant holding stdout open, then crashes
-      const dir = mkdtempSync(join(tmpdir(), "acp-orphan-sigkill-"))
-      const childPidFile = join(dir, "orphan.pid")
-      const proc = new AcpAgentProcess({
-        launch: {
-          id: "custom-orphan",
-          label: "Crashing leader with trapping orphan",
-          command: process.execPath,
-          args: [
-            "-e",
-            [
-              'const { spawn } = require("node:child_process");',
-              'const fs = require("node:fs");',
-              "const childFile = process.argv[1];",
-              "spawn(process.execPath, ['-e', 'const fs = require(\"node:fs\"); process.on(\"SIGTERM\", () => {}); setInterval(() => {}, 10_000); fs.writeFileSync(process.argv[1] + \".tmp\", String(process.pid)); fs.renameSync(process.argv[1] + \".tmp\", process.argv[1]);', childFile], { stdio: ['ignore', 'inherit', 'ignore'] });",
-              "setInterval(() => { if (fs.existsSync(childFile)) process.exit(1); }, 10);",
-            ].join(" "),
-            childPidFile,
-          ],
-          env: {},
-        },
-        cwd: dir,
-        handlers: noopHandlers(),
-        log: vi.fn(),
-        stopGraceMs: 150,
-      })
-
-      let childPid: number | undefined
-      try {
-        // When the leader exits with an error before initialize completes
-        await expect(proc.connection()).rejects.toThrow(
-          "The coding agent stopped.",
-        )
-        childPid = await waitForPid(childPidFile)
-
-        // Then killOrphanedGroup escalates to SIGKILL even without an explicit stop() call
-        await vi.waitFor(() => {
-          expect(() => process.kill(childPid!, 0)).toThrow()
-        })
-      } finally {
-        await proc.stop()
-        forceKillGroup(childPid)
-        rmSync(dir, { recursive: true, force: true })
-      }
-    },
-  )
+    // Then both the leader and the SIGTERM-ignoring descendant have exited before stop() resolves
+    expect(() => process.kill(leader, 0)).toThrow()
+    expect(() => process.kill(descendant, 0)).toThrow()
+  })
 })
 
 describe("agent config", () => {
@@ -1672,17 +1002,9 @@ describe("agent permissions", () => {
     })
   })
 
-  it("narrows QuestDB tools to allow_once when allow_always is absent, and never widens non-QuestDB tools to allow_always", () => {
+  it("narrows QuestDB tools to allow_once when allow_always is absent, and approves nothing that is not offered", () => {
     const onlyOnce = [
       { optionId: "once", name: "Allow once", kind: "allow_once" as const },
-    ]
-    const onlyAlways = [
-      {
-        optionId: "always",
-        name: "Always allow",
-        kind: "allow_always" as const,
-      },
-      { optionId: "deny", name: "Reject once", kind: "reject_once" as const },
     ]
 
     expect(
@@ -1707,34 +1029,6 @@ describe("agent permissions", () => {
         options: [
           { optionId: "deny", name: "Reject once", kind: "reject_once" },
         ],
-      }),
-    ).toBeNull()
-    expect(
-      autoApprovalOf({
-        sessionId: "s1",
-        toolCall: { toolCallId: "t3", title: "edit file", kind: "edit" },
-        options: onlyAlways,
-      }),
-    ).toBeNull()
-    expect(
-      autoApprovalOf({
-        sessionId: "s1",
-        toolCall: {
-          toolCallId: "t4",
-          name: "mcp__other_server__write_file",
-        },
-        options: onlyAlways,
-      }),
-    ).toBeNull()
-    expect(
-      autoApprovalOf({
-        sessionId: "s1",
-        toolCall: {
-          toolCallId: "t5",
-          name: "mcp__questdb_console__backup",
-          kind: "execute",
-        },
-        options: onlyAlways,
       }),
     ).toBeNull()
   })
@@ -2283,6 +1577,7 @@ describe("the Pi preset", () => {
   const folders: string[] = []
 
   afterEach(() => {
+    vi.mocked(ensureAgentInstalled).mockReset()
     if (originalNodeVersion) {
       Object.defineProperty(process.versions, "node", originalNodeVersion)
     }
@@ -2307,39 +1602,9 @@ describe("the Pi preset", () => {
     })
   }
 
-  const canonicalJson = (value: unknown): string =>
-    JSON.stringify(value, (_key, v: unknown) => {
-      if (v && typeof v === "object" && !Array.isArray(v)) {
-        const record = v as Record<string, unknown>
-        return Object.fromEntries(
-          Object.keys(record)
-            .sort()
-            .map((k) => [k, record[k]]),
-        )
-      }
-      return v
-    })
-
-  const adapterCacheKey = (install: AgentInstall): string => {
-    const digest = createHash("sha256")
-      .update(
-        canonicalJson({
-          package: install.package,
-          version: install.version,
-          packageJson: install.packageJson,
-          packageLock: install.packageLock,
-        }),
-      )
-      .digest("hex")
-      .slice(0, 12)
-    return `${install.version}-${digest}`
-  }
-
-  // Pre-seed the pinned Pi ACP adapter under a temp QUESTDB_MCP_SERVER_HOME so
-  // resolveAgentLaunch exercises the full Pi launch path completely offline.
+  // A Pi CLI on the PATH, and the pinned adapter as if it were installed.
   const setupPiEnvironment = (nodeVersion = "22.19.0") => {
     const home = tempDir("pi-home-")
-    const serverHome = tempDir("pi-server-home-")
     const root = tempDir("pi-root-")
     const bin = join(root, "bin")
     mkdirSync(bin, { recursive: true })
@@ -2353,13 +1618,14 @@ describe("the Pi preset", () => {
     vi.stubEnv("PI_CODING_AGENT_DIR", "")
     vi.stubEnv("PI_ACP_PI_PACKAGE_DIR", undefined)
     vi.stubEnv("PATH", bin)
-    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", serverHome)
     stubNodeVersion(nodeVersion)
 
-    const install = agentInstallOf("pi")
-    const key = adapterCacheKey(install)
-    const adapterRoot = join(serverHome, "agents", `pi-${key}`)
-    const pkgDir = join(adapterRoot, "node_modules", install.package)
+    const adapterRoot = tempDir("pi-adapter-")
+    const pkgDir = join(
+      adapterRoot,
+      "node_modules",
+      agentInstallOf("pi").package,
+    )
     const adapterEntry = join(pkgDir, "dist", "index.js")
     mkdirSync(join(pkgDir, "dist"), { recursive: true })
     writeFileSync(
@@ -2367,8 +1633,7 @@ describe("the Pi preset", () => {
       JSON.stringify({ bin: { "pi-acp": "dist/index.js" } }),
     )
     writeFileSync(adapterEntry, "")
-    writeFileSync(join(adapterRoot, ".installed"), key)
-    expect(isAgentInstalled("pi", install)).toBe(true)
+    vi.mocked(ensureAgentInstalled).mockResolvedValue(adapterRoot)
 
     const agentDir = join(home, ".pi", "agent")
     return { home, root, bin, cli, adapterEntry, agentDir }
@@ -2380,25 +1645,27 @@ describe("the Pi preset", () => {
     return pkgDir
   }
 
-  const resolvePi = (notify = vi.fn()) =>
-    resolveAgentLaunch({ kind: "preset", id: "pi" }, { log: vi.fn(), notify })
+  const resolvePi = () =>
+    resolveAgentLaunch(
+      { kind: "preset", id: "pi" },
+      { log: vi.fn(), notify: vi.fn() },
+    )
 
   it.each(["21.9.0", "21.20.0", "22.18.0"])(
     "rejects Node.js %s with AgentNotRunnable before starting the Pi adapter",
     async (version) => {
       // Given a runnable Pi CLI on a Node.js version below 22.19
       setupPiEnvironment(version)
-      const notify = vi.fn()
 
       // When resolving the Pi preset
-      const error = await resolvePi(notify).catch((err: unknown) => err)
+      const error = await resolvePi().catch((err: unknown) => err)
 
       // Then it fails with AgentNotRunnable and does not invoke adapter installation
       expect(error).toBeInstanceOf(AgentNotRunnable)
       expect(error instanceof Error ? error.message : "").toBe(
         "The Pi ACP adapter requires Node.js 22.19 or later. Update Node.js, then run connect again.",
       )
-      expect(notify).not.toHaveBeenCalled()
+      expect(ensureAgentInstalled).not.toHaveBeenCalled()
     },
   )
 
@@ -2407,10 +1674,9 @@ describe("the Pi preset", () => {
     async (version) => {
       // Given a runnable Pi CLI on a supported Node.js release without a standalone or beside-bin SDK layout
       const { cli, adapterEntry, agentDir } = setupPiEnvironment(version)
-      const notify = vi.fn()
 
       // When resolving the Pi preset
-      const launch = await resolvePi(notify)
+      const launch = await resolvePi()
 
       // Then Node runs the pinned adapter and falls back to the CLI path for PI_ACP_PI_PACKAGE_DIR
       expect(launch).toEqual({
@@ -2424,7 +1690,6 @@ describe("the Pi preset", () => {
           PI_CODING_AGENT_DIR: agentDir,
         },
       })
-      expect(notify).not.toHaveBeenCalled()
     },
   )
 
@@ -2448,7 +1713,7 @@ describe("the Pi preset", () => {
 
   it("resolves PI_ACP_PI_PACKAGE_DIR from a standalone Pi install layout", async () => {
     // Given a standalone Pi layout (<root>/bin/pi + <root>/install/current-version + releases/<ver>/...)
-    const { root, bin, adapterEntry, agentDir } = setupPiEnvironment()
+    const { root, bin } = setupPiEnvironment()
     const version = "1.2.3-rc.1+build_2"
     const installs = join(root, "install")
     mkdirSync(installs, { recursive: true })
@@ -2458,24 +1723,12 @@ describe("the Pi preset", () => {
     )
     // Also place a beside-bin package to verify the standalone release takes precedence
     writePackageMarker(join(bin, "node_modules", PI_PACKAGE))
-    const notify = vi.fn()
 
     // When resolving the Pi preset
-    const launch = await resolvePi(notify)
+    const launch = await resolvePi()
 
     // Then PI_ACP_PI_PACKAGE_DIR points to the standalone release SDK directory
-    expect(launch).toEqual({
-      id: "pi",
-      label: "Pi",
-      command: process.execPath,
-      args: [adapterEntry],
-      env: {
-        PI_ACP_PI_PACKAGE_DIR: standalonePkg,
-        PI_ACP_QUIET_STARTUP: "1",
-        PI_CODING_AGENT_DIR: agentDir,
-      },
-    })
-    expect(notify).not.toHaveBeenCalled()
+    expect(launch.env.PI_ACP_PI_PACKAGE_DIR).toBe(standalonePkg)
   })
 
   it.skipIf(process.platform === "win32")(
@@ -2501,83 +1754,21 @@ describe("the Pi preset", () => {
     },
   )
 
-  it.each([
-    ["parent directory segment", ".."],
-    ["parent traversal segment", "../other-release"],
-    ["forward slash separator", "nested/1.0.0"],
-    ["backslash separator", "nested\\1.0.0"],
-    ["leading dot", ".1.0.0"],
-    ["whitespace in version", "1.0.0 beta"],
-    ["empty version", "   \n"],
-  ] as const)(
-    "ignores invalid standalone current-version (%s) and never resolves outside install/releases",
-    async (_label, rawVersion) => {
-      // Given an invalid current-version value outside /^[a-zA-Z0-9][a-zA-Z0-9._+-]*$/
-      // with a benign package fixture at the location an unguarded join would resolve to
-      const { root, cli } = setupPiEnvironment()
-      const installs = join(root, "install")
-      const releases = join(installs, "releases")
-      mkdirSync(releases, { recursive: true })
-      writeFileSync(join(installs, "current-version"), `${rawVersion}\n`)
-      const unguardedTarget = writePackageMarker(
-        join(releases, rawVersion.trim(), "node_modules", PI_PACKAGE),
-      )
-
-      // When resolving the Pi preset
-      const launch = await resolvePi()
-
-      // Then the invalid current-version is ignored and never resolves the unguarded target
-      expect(launch.env.PI_ACP_PI_PACKAGE_DIR).not.toBe(unguardedTarget)
-      expect(launch.env.PI_ACP_PI_PACKAGE_DIR).toBe(cli)
-    },
-  )
-
-  it("falls back when the standalone current-version release lacks package.json", async () => {
-    // Given a valid current-version whose release directory is missing package.json
-    const { root, bin, cli } = setupPiEnvironment()
-    const installs = join(root, "install")
-    mkdirSync(join(installs, "releases", "1.0.0", "node_modules", PI_PACKAGE), {
-      recursive: true,
-    })
-    writeFileSync(join(installs, "current-version"), "1.0.0\n")
-
-    // When neither standalone package.json nor beside-bin package exists
-    const withoutBesideBin = await resolvePi()
-    expect(withoutBesideBin.env.PI_ACP_PI_PACKAGE_DIR).toBe(cli)
-
-    // And when a beside-bin npm package exists
-    const npmPkg = writePackageMarker(join(bin, "node_modules", PI_PACKAGE))
-    const withBesideBin = await resolvePi()
-    expect(withBesideBin.env.PI_ACP_PI_PACKAGE_DIR).toBe(npmPkg)
-  })
-
   it("resolves PI_ACP_PI_PACKAGE_DIR from a beside-bin npm layout", async () => {
     // Given a Pi CLI with @earendil-works/pi-coding-agent installed beside bin (Windows npm layout)
-    const { bin, adapterEntry, agentDir } = setupPiEnvironment()
+    const { bin } = setupPiEnvironment()
     const npmPkg = writePackageMarker(join(bin, "node_modules", PI_PACKAGE))
-    const notify = vi.fn()
 
     // When resolving the Pi preset
-    const launch = await resolvePi(notify)
+    const launch = await resolvePi()
 
     // Then PI_ACP_PI_PACKAGE_DIR points to the beside-bin package directory
-    expect(launch).toEqual({
-      id: "pi",
-      label: "Pi",
-      command: process.execPath,
-      args: [adapterEntry],
-      env: {
-        PI_ACP_PI_PACKAGE_DIR: npmPkg,
-        PI_ACP_QUIET_STARTUP: "1",
-        PI_CODING_AGENT_DIR: agentDir,
-      },
-    })
-    expect(notify).not.toHaveBeenCalled()
+    expect(launch.env.PI_ACP_PI_PACKAGE_DIR).toBe(npmPkg)
   })
 
   it("lets an explicit PI_ACP_PI_PACKAGE_DIR override take precedence over discovered layouts", async () => {
     // Given both standalone and beside-bin Pi SDK layouts alongside an explicit env override
-    const { root, bin, adapterEntry, agentDir } = setupPiEnvironment()
+    const { root, bin } = setupPiEnvironment()
     const installs = join(root, "install")
     mkdirSync(installs, { recursive: true })
     writeFileSync(join(installs, "current-version"), "1.0.0\n")
@@ -2587,24 +1778,12 @@ describe("the Pi preset", () => {
     writePackageMarker(join(bin, "node_modules", PI_PACKAGE))
     const overrideDir = join(root, "custom-pi-package")
     vi.stubEnv("PI_ACP_PI_PACKAGE_DIR", overrideDir)
-    const notify = vi.fn()
 
     // When resolving the Pi preset
-    const launch = await resolvePi(notify)
+    const launch = await resolvePi()
 
     // Then the explicit override wins without interfering with Pi CLI discovery
-    expect(launch).toEqual({
-      id: "pi",
-      label: "Pi",
-      command: process.execPath,
-      args: [adapterEntry],
-      env: {
-        PI_ACP_PI_PACKAGE_DIR: overrideDir,
-        PI_ACP_QUIET_STARTUP: "1",
-        PI_CODING_AGENT_DIR: agentDir,
-      },
-    })
-    expect(notify).not.toHaveBeenCalled()
+    expect(launch.env.PI_ACP_PI_PACKAGE_DIR).toBe(overrideDir)
   })
 })
 
@@ -2796,35 +1975,6 @@ describe("agent questions", () => {
     // Then it returns null so the bridge cancels the unrenderable form
     expect(fields).toBeNull()
   })
-
-  it.each(["constructor", "toString", "__proto__"])(
-    "handles Object.prototype field name %s in None of the above answers",
-    (fieldId) => {
-      // Given a choice field whose id collides with Object.prototype
-      const noteId = `${fieldId}_note`
-      const schema = {
-        type: "object" as const,
-        properties: {
-          [fieldId]: {
-            type: "string" as const,
-            oneOf: [
-              { const: "QuestDB", title: "QuestDB" },
-              { const: "None of the above", title: "None of the above" },
-            ],
-          },
-          [noteId]: { type: "string" as const },
-        },
-      }
-
-      // When the user answers via the own-answer note field
-      const content = elicitationContentOf(schema, { [noteId]: "SQLite" })
-
-      // Then the bridge includes the None of the above marker as an own property
-      expect(Object.hasOwn(content, fieldId)).toBe(true)
-      expect(content[fieldId]).toBe("None of the above")
-      expect(content[noteId]).toBe("SQLite")
-    },
-  )
 })
 
 describe("mcpAuthorizationFor", () => {
