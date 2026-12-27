@@ -198,3 +198,17 @@ describe("KeptFrames at the limit of 5,000 updates", () => {
     expect([...kept.leaveMissing(0)]).toEqual([pays])
   })
 })
+
+describe("KeptFrames after the grace period", () => {
+  it("keeps that a question was closed when the replies expire", () => {
+    // Given
+    const kept = new KeptFrames()
+    kept.add({ v: "0.6.0", type: "agent_question_closed", requestId: "q1" })
+
+    // When
+    kept.expire()
+
+    // Then
+    expect(kept.all()).toMatchObject([{ msg: { requestId: "q1" } }])
+  })
+})

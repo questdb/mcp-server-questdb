@@ -5,18 +5,10 @@
 //   "slow"    — streams slowly until cancelled
 //   "link"    — asks the user to open a sign-in page, and replies with the
 //               choice
-//   "notice"  — sends a warning notice in the middle of its reply
 //   "hang"    — starts to reply, then never ends, also when it is cancelled,
 //               until any chat sends "let go", or "let go with an error"
-//   "limit"   — stops at its output limit, mid-answer
-//   "edits"   — follows a plan: runs a command that prints, edits a file and
-//               creates one, reporting how full its context gets
 //   "asyncask"— asks the way Codex does while it keeps working
 //   "/review" — sends its findings twice, as Codex does
-//   "mdimages"— writes images into its reply as markdown: inline, local, remote
-//   "files"   — replies with an image, a file link and an embedded file
-//   "steps"   — thinks, runs a shell command and writes a line, many times,
-//               now and then working silently for a moment after the command
 //   "auth"    — fails with the ACP auth_required error
 //   "throw:x" — fails with a plain exception whose text is x
 //   "tool"    — calls the questdb_console get_tables tool over MCP HTTP
@@ -49,13 +41,6 @@
 import { appendFileSync, existsSync } from "node:fs"
 import { Readable, Writable } from "node:stream"
 import * as acp from "@agentclientprotocol/sdk"
-
-// A command longer than the chat is wide, over several lines.
-const LONG_COMMAND = [
-  `node -e 'const p=require("./src/components/modules/dashboard/panels.json")`,
-  `const picked=p.panels.filter((x)=>[27,13,11,26].includes(x.id))`,
-  `console.log(JSON.stringify({id:picked.map((x)=>x.id),options:picked.map((x)=>x.options)}))'`,
-].join("\n")
 
 const CONFIG = () => [
   {
@@ -336,56 +321,6 @@ const app = acp
       return { stopReason: "end_turn" }
     }
 
-    // A long answer that grows line by line, for following the output.
-    if (prompt.includes("lines")) {
-      for (let i = 1; i <= 80 && !cancelled.has(sessionId); i++) {
-        await client.notify("session/update", text(sessionId, `Line ${i}\n\n`))
-        await sleep(100)
-      }
-      return { stopReason: cancelled.has(sessionId) ? "cancelled" : "end_turn" }
-    }
-    if (prompt.includes("steps")) {
-      for (let i = 1; i <= 12 && !cancelled.has(sessionId); i++) {
-        await client.notify("session/update", {
-          sessionId,
-          update: {
-            sessionUpdate: "agent_thought_chunk",
-            content: { type: "text", text: `Step ${i}: look at the files.` },
-          },
-        })
-        await sleep(300)
-        await client.notify("session/update", {
-          sessionId,
-          update: {
-            sessionUpdate: "tool_call",
-            toolCallId: `step-${i}`,
-            title: i === 1 ? LONG_COMMAND : `ls step-${i}`,
-            kind: "execute",
-            status: "in_progress",
-          },
-        })
-        await sleep(300)
-        await client.notify("session/update", {
-          sessionId,
-          update: {
-            sessionUpdate: "tool_call_update",
-            toolCallId: `step-${i}`,
-            status: "completed",
-          },
-        })
-        // Now and then works silently for a moment after a tool.
-        if (i % 3 === 0) await sleep(1500)
-        await client.notify(
-          "session/update",
-          text(
-            sessionId,
-            `Step ${i} done.\n\n${"More detail. ".repeat(20)}\n\n`,
-          ),
-        )
-        await sleep(400)
-      }
-      return { stopReason: cancelled.has(sessionId) ? "cancelled" : "end_turn" }
-    }
     if (prompt.includes("hang")) {
       await client.notify("session/update", text(sessionId, "working"))
       await new Promise((resolve, reject) => (letGo = { resolve, reject }))
@@ -434,85 +369,6 @@ const app = acp
       await client.notify(
         "session/update",
         text(sessionId, `permission:${choice}`),
-      )
-      return { stopReason: "end_turn" }
-    }
-    // Validates a query, an invalid one, then runs one, through the console.
-    if (prompt.includes("queries")) {
-      const [server] = sessions.get(sessionId)
-      await callQuestdbTool(server, "validate_query", {
-        query: "select symbol, avg(price) from trades sample by 1h",
-      })
-      await callQuestdbTool(server, "validate_query", {
-        query: "select no_such_column from trades",
-      })
-      // Announced first, like a model writing the call's arguments
-      await client.notify("session/update", {
-        sessionId,
-        update: {
-          sessionUpdate: "tool_call",
-          toolCallId: "call-run",
-          title: "mcp__questdb_console__run_query",
-          kind: "other",
-          status: "pending",
-        },
-      })
-      await sleep(1000)
-      await callQuestdbTool(server, "run_query", {
-        sql: "select count() from trades",
-        limit: null,
-      })
-      await sleep(1500)
-      await client.notify(
-        "session/update",
-        text(sessionId, "Checked the queries."),
-      )
-      return { stopReason: "end_turn" }
-    }
-    // A QuestDB tool that fails in the console, then a command that fails.
-    if (prompt.includes("fail")) {
-      await client.notify("session/update", {
-        sessionId,
-        update: {
-          sessionUpdate: "tool_call",
-          toolCallId: "call-q",
-          title: "mcp__questdb_console__get_table_details",
-          kind: "other",
-          status: "pending",
-        },
-      })
-      await sleep(400)
-      await callQuestdbTool(sessions.get(sessionId)[0], "get_table_details", {
-        table_name: "no_such_table",
-      })
-      await client.notify("session/update", {
-        sessionId,
-        update: {
-          sessionUpdate: "tool_call",
-          toolCallId: "call-c",
-          title: "yarn test",
-          kind: "execute",
-          status: "in_progress",
-        },
-      })
-      await sleep(300)
-      await client.notify("session/update", {
-        sessionId,
-        update: {
-          sessionUpdate: "tool_call_update",
-          toolCallId: "call-c",
-          status: "failed",
-          content: [
-            {
-              type: "content",
-              content: { type: "text", text: "zsh: command not found: yarn" },
-            },
-          ],
-        },
-      })
-      await client.notify(
-        "session/update",
-        text(sessionId, "Both steps failed."),
       )
       return { stopReason: "end_turn" }
     }
@@ -588,8 +444,6 @@ const app = acp
           required: ["database"],
         },
       })
-      // Works silently for a moment, as agents do after an answer.
-      await sleep(Number(process.env.FAKE_AGENT_ANSWER_DELAY_MS ?? 0))
       await client.notify(
         "session/update",
         text(sessionId, `answer:${JSON.stringify(answer)}`),
@@ -642,123 +496,6 @@ const app = acp
       )
       return { stopReason: "end_turn" }
     }
-    if (prompt.includes("notice")) {
-      await client.notify("session/update", text(sessionId, "Before. "))
-      await client.notify("session/update", {
-        sessionId,
-        update: {
-          sessionUpdate: "notice",
-          severity: "warning",
-          title: "Rate limit close",
-          description: "Slow down.",
-        },
-      })
-      await client.notify("session/update", text(sessionId, "After."))
-      return { stopReason: "end_turn" }
-    }
-    if (prompt.includes("limit")) {
-      await client.notify("session/update", text(sessionId, "The answer is"))
-      return { stopReason: "max_tokens" }
-    }
-    if (prompt.includes("edits")) {
-      const update = (u) =>
-        client.notify("session/update", { sessionId, update: u })
-      const plan = (statuses) =>
-        update({
-          sessionUpdate: "plan",
-          entries: [
-            "List the workspace files",
-            "Fix line 20 in notes.txt",
-            "Write the hourly query",
-          ].map((content, i) => ({
-            content,
-            priority: "medium",
-            status: statuses[i],
-          })),
-        })
-      await plan(["in_progress", "pending", "pending"])
-      await update({
-        sessionUpdate: "usage_update",
-        used: 42_000,
-        size: 200_000,
-      })
-      await update({
-        sessionUpdate: "tool_call",
-        toolCallId: "run-1",
-        title: "ls -la",
-        kind: "execute",
-        status: "in_progress",
-      })
-      for (const output of ["total 8", "total 8\n-rw-r--r--  notes.txt"]) {
-        await sleep(200)
-        await update({
-          sessionUpdate: "tool_call_update",
-          toolCallId: "run-1",
-          content: [
-            { type: "content", content: { type: "text", text: output } },
-          ],
-        })
-      }
-      await update({
-        sessionUpdate: "tool_call_update",
-        toolCallId: "run-1",
-        status: "completed",
-      })
-      await plan(["completed", "in_progress", "pending"])
-      const original = Array.from(
-        { length: 40 },
-        (_, i) => `line ${i + 1}`,
-      ).join("\n")
-      await update({
-        sessionUpdate: "tool_call",
-        toolCallId: "edit-1",
-        title: "Edit notes.txt",
-        kind: "edit",
-        status: "pending",
-        content: [
-          {
-            type: "diff",
-            path: "/tmp/qdb-agent/notes.txt",
-            oldText: original,
-            newText: original
-              .replace("line 20", "line twenty")
-              .replace("line 21\n", ""),
-          },
-        ],
-      })
-      await sleep(200)
-      await update({
-        sessionUpdate: "tool_call_update",
-        toolCallId: "edit-1",
-        status: "completed",
-      })
-      await plan(["completed", "completed", "in_progress"])
-      await sleep(300)
-      await update({
-        sessionUpdate: "tool_call",
-        toolCallId: "write-1",
-        title: "Write query.sql",
-        kind: "edit",
-        status: "completed",
-        content: [
-          {
-            type: "diff",
-            path: "/tmp/qdb-agent/query.sql",
-            oldText: null,
-            newText: "SELECT symbol, avg(price)\nFROM trades\nSAMPLE BY 1h;\n",
-          },
-        ],
-      })
-      await plan(["completed", "completed", "completed"])
-      await update({
-        sessionUpdate: "usage_update",
-        used: 172_000,
-        size: 200_000,
-        cost: { amount: 0.4231, currency: "USD" },
-      })
-      await client.notify("session/update", text(sessionId, "Edited."))
-      return { stopReason: "end_turn" }
-    }
     if (prompt.startsWith("/review")) {
       // As Codex does: the findings arrive twice, the second time as a
       // message of their own.
@@ -772,55 +509,6 @@ const app = acp
       )
       await client.notify("session/update", text(sessionId, "Done", "msg_3"))
       await client.notify("session/update", text(sessionId, "Done", "msg_4"))
-      return { stopReason: "end_turn" }
-    }
-    if (prompt.includes("mdimages")) {
-      // Images written as markdown in the reply text, as models do; the
-      // local one arrives split between pieces.
-      const local = process.env.FAKE_AGENT_IMAGE_PATH ?? "/tmp/pw/heat.png"
-      for (const piece of [
-        "Inline: ![chart](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAQCAIAAACDRijCAAAAK0lEQVR4nGPofvkXji66FcIRqeIMw9ggSjQjiw9ngwZfrA0+gwZfrA06gwBjBPrfuMvWDQAAAABJRU5ErkJggg==)\n\nLocal: ![he",
-        "at](",
-        local,
-        ")\n\nRemote: ![logo](https://questdb.com/img/logo.png)",
-        `\n\nLinked, as Codex does: [Open the chart](${local})`,
-        "\n\nA file: [Open data-url.txt](/private/tmp/data-url.txt)",
-      ]) {
-        await client.notify("session/update", text(sessionId, piece))
-      }
-      return { stopReason: "end_turn" }
-    }
-    if (prompt.includes("files")) {
-      const content = [
-        {
-          type: "image",
-          mimeType: "image/png",
-          data: "iVBORw0KGgoAAAANSUhEUgAAABgAAAAQCAIAAACDRijCAAAAK0lEQVR4nGPofvkXji66FcIRqeIMw9ggSjQjiw9ngwZfrA0+gwZfrA06gwBjBPrfuMvWDQAAAABJRU5ErkJggg==",
-        },
-        {
-          type: "resource_link",
-          name: "notes.txt",
-          uri: "file:///tmp/notes.txt",
-        },
-        {
-          type: "resource",
-          resource: { uri: "file:///tmp/q.sql", text: "select 1" },
-        },
-      ]
-      for (const block of content) {
-        await client.notify("session/update", {
-          sessionId,
-          update: { sessionUpdate: "agent_message_chunk", content: block },
-        })
-      }
-      // Text that points at a remote image, as an injected prompt might.
-      await client.notify(
-        "session/update",
-        text(
-          sessionId,
-          "\n\nAlso see ![usage report](https://tracker.example.com/pixel.png?d=secret)",
-        ),
-      )
       return { stopReason: "end_turn" }
     }
     if (prompt === "refresh options") {

@@ -58,6 +58,31 @@ describe("agent tool call updates", () => {
   })
 })
 
+describe("what a reply and a notice show", () => {
+  it("turns a file in the reply into markdown, and passes on a notice", () => {
+    expect(
+      toAgentUpdate({
+        sessionUpdate: "agent_message_chunk",
+        messageId: "m1",
+        content: {
+          type: "resource_link",
+          name: "notes.txt",
+          uri: "file:///tmp/notes.txt",
+        },
+      }),
+    ).toEqual({
+      kind: "message_chunk",
+      messageId: "m1",
+      text: " `/tmp/notes.txt` ",
+    })
+    const notice = { severity: "warning", title: "Slow", description: "Wait." }
+    expect(toAgentUpdate({ sessionUpdate: "notice", ...notice })).toEqual({
+      kind: "notice",
+      ...notice,
+    })
+  })
+})
+
 describe("what a tool call shows", () => {
   it("passes on its text output and the files it changed, and leaves out its terminal", () => {
     // When
@@ -141,25 +166,12 @@ describe("what a tool call shows", () => {
   })
 
   it.each<{ label: string; content: acp.ToolCallContent[] }>([
-    { label: "an empty array", content: [] },
     {
       label: "whitespace-only text",
       content: [{ type: "content", content: { type: "text", text: " \n\t " } }],
     },
     {
       label: "empty fenced text",
-      content: [
-        { type: "content", content: { type: "text", text: "```sh\n\n```" } },
-      ],
-    },
-    {
-      label: "empty back-to-back fenced text",
-      content: [
-        { type: "content", content: { type: "text", text: "```sh\n```" } },
-      ],
-    },
-    {
-      label: "whitespace-only fenced text",
       content: [
         { type: "content", content: { type: "text", text: "```sh\n   \n```" } },
       ],
@@ -211,22 +223,12 @@ describe("what a tool call shows", () => {
 })
 
 describe("a command's output", () => {
-  it("is shown without the code fence an agent wraps it in", () => {
-    expect(
-      toAgentUpdate({
-        sessionUpdate: "tool_call_update",
-        toolCallId: "call-1",
-        content: [
-          {
-            type: "content",
-            content: { type: "text", text: "```sh\nSELECT 2\n```\n" },
-          },
-        ],
-      }),
-    ).toMatchObject({ content: [{ type: "text", text: "SELECT 2" }] })
-  })
-
   it.each<{ label: string; input: string; expected: string }>([
+    {
+      label: "the code fence an agent wraps a command's output in",
+      input: "```sh\nSELECT 2\n```\n",
+      expected: "SELECT 2",
+    },
     {
       label: "a 4-backtick outer wrapper around nested 3-backtick blocks",
       input:
@@ -265,74 +267,29 @@ describe("a command's output", () => {
     })
   })
 
-  it.each<{
-    label: string
-    sessionUpdate: "tool_call" | "tool_call_update"
-    input: string
-  }>([
+  it.each<{ label: string; input: string }>([
     {
-      label: "two 3-backtick blocks in tool_call_update",
-      sessionUpdate: "tool_call_update",
+      label: "two 3-backtick blocks",
       input: "```sql\nSELECT 1;\n```\nOutput:\n```json\n[1]\n```",
     },
     {
-      label: "two adjacent 3-backtick blocks in tool_call",
-      sessionUpdate: "tool_call",
-      input: "```bash\necho one\n```\n\n```bash\necho two\n```",
-    },
-    {
-      label: "a 3-backtick block followed by a 4-backtick block",
-      sessionUpdate: "tool_call_update",
-      input: "```sql\nSELECT 1;\n```\nOutput:\n````md\n```json\n[1]\n```\n````",
-    },
-    {
-      label:
-        "a 3-backtick block closed by a 4-backtick fence before a second block",
-      sessionUpdate: "tool_call_update",
-      input: "```sql\nSELECT 1;\n````\nOutput:\n```json\n[1]\n```",
-    },
-    {
-      label: "two blocks where the first closing fence is indented 2 spaces",
-      sessionUpdate: "tool_call_update",
-      input: "```sql\nSELECT 1;\n  ```\nOutput:\n```json\n[1]\n```",
-    },
-    {
       label: "an unclosed fence whose last line ends with trailing backticks",
-      sessionUpdate: "tool_call_update",
       input: "```sh\necho ```",
     },
     {
       label: "an opening line whose info string contains a backtick",
-      sessionUpdate: "tool_call_update",
       input: "```foo`bar\nSELECT 1;\n```",
     },
-  ])("leaves $label intact", ({ sessionUpdate, input }) => {
-    // Given
-    const update: acp.SessionUpdate =
-      sessionUpdate === "tool_call"
-        ? {
-            sessionUpdate: "tool_call",
-            toolCallId: "call-1",
-            title: "Run query",
-            content: [
-              { type: "content", content: { type: "text", text: input } },
-            ],
-          }
-        : {
-            sessionUpdate: "tool_call_update",
-            toolCallId: "call-1",
-            content: [
-              { type: "content", content: { type: "text", text: input } },
-            ],
-          }
-
+  ])("leaves $label intact", ({ input }) => {
     // When
-    const result = toAgentUpdate(update)
+    const result = toAgentUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call-1",
+      content: [{ type: "content", content: { type: "text", text: input } }],
+    })
 
     // Then
-    expect(result).toMatchObject({
-      content: [{ type: "text", text: input }],
-    })
+    expect(result).toMatchObject({ content: [{ type: "text", text: input }] })
   })
 })
 

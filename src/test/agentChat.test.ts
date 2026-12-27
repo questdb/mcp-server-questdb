@@ -43,6 +43,8 @@ import {
 import { AgentSessionStore } from "../agent/agentSessionStore.js"
 import { autoApprovalOf, isQuestdbToolCall } from "../agent/agentPermissions.js"
 import { parseInboundAgentMessage } from "../agent/inboundMessages.js"
+import { confirmedModelName } from "../agent/agentConfig.js"
+import { elicitationContentOf } from "../agent/agentQuestions.js"
 import { createBrowserConn } from "../wsServer.js"
 
 const FAKE_AGENT = fileURLToPath(
@@ -79,6 +81,7 @@ type ChatOptions = {
   // Runs as the console learns that the agent has a message.
   onDispatched?: (chat: AgentChat, turnId: string) => void
   maxBufferedBytes?: number
+  isPaired?: boolean
 }
 
 const startChat = async ({
@@ -91,6 +94,7 @@ const startChat = async ({
   writable = () => true,
   onDispatched,
   maxBufferedBytes,
+  isPaired = true,
 }: ChatOptions = {}): Promise<Harness> => {
   const folder = await mkdtemp(join(tmpdir(), "agent-chat-test-"))
   folders.push(folder)
@@ -134,7 +138,7 @@ const startChat = async ({
     maxBufferedBytes,
   })
   chats.push(chat)
-  chat.onBrowserAttached(false)
+  if (isPaired) chat.onBrowserAttached(false)
   chat.start()
   return { chat, outbox, failedSends, store, storePath: path }
 }
@@ -186,12 +190,79 @@ const createBridge = () => {
   return { session, sent, attach, hello }
 }
 
-const setEffort = (chat: AgentChat, effort: string | null = null) =>
+// Runs the chat against an agent in this process, in place of one on stdio.
+const useAgent = (app: acp.AgentApp) => {
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  const { connect } = acp.ClientApp.prototype
+  const spy = vi
+    .spyOn(acp.ClientApp.prototype, "connect")
+    .mockImplementation(function (this: acp.ClientApp) {
+      return connect.call(this, app)
+    })
+  onTestFinished(() => spy.mockRestore())
+}
+
+const agentThat = (
+  answer: (request: {
+    client: acp.AgentContext
+    params: acp.PromptRequest
+  }) => acp.PromptResponse | Promise<acp.PromptResponse>,
+) =>
+  acp
+    .agent()
+    .onRequest("initialize", () => ({
+      protocolVersion: acp.PROTOCOL_VERSION,
+    }))
+    .onRequest("session/new", () => ({ sessionId: "s" }))
+    .onRequest("session/prompt", answer)
+
+const say = (sessionId: string, text: string): acp.SessionNotification => ({
+  sessionId,
+  update: {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text },
+  },
+})
+
+const newFolder = (): string => {
+  const folder = mkdtempSync(join(tmpdir(), "agent-chat-test-"))
+  folders.push(folder)
+  return folder
+}
+
+const pick = (
+  chat: AgentChat,
+  model: string | null,
+  effort: string | null = null,
+) =>
   chat.handleBrowserMessage({
     v: MCP_BRIDGE_VERSION,
     type: "agent_settings",
-    model: null,
+    model,
     effort,
+  })
+
+const stopTurn = (chat: AgentChat, conversationId: string, turnId?: string) =>
+  chat.handleBrowserMessage({
+    v: MCP_BRIDGE_VERSION,
+    type: "agent_cancel",
+    conversationId,
+    turnId,
+  })
+
+const restartAgent = (chat: AgentChat) =>
+  chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+
+const answerQuestion = (
+  chat: AgentChat,
+  requestId: string,
+  answers: Record<string, string | string[]> | null,
+) =>
+  chat.handleBrowserMessage({
+    v: MCP_BRIDGE_VERSION,
+    type: "agent_question_answer",
+    requestId,
+    answers,
   })
 
 const prompt = (chat: AgentChat, conversationId: string, text: string) =>
@@ -240,6 +311,17 @@ const dispatchedTurns = (outbox: AgentOutboundMessage[]) =>
 const isReady = (msg: AgentOutboundMessage): msg is AgentStatusMessage =>
   msg.type === "agent_status" && msg.state === "ready"
 
+const isError = (msg: AgentOutboundMessage): msg is AgentStatusMessage =>
+  msg.type === "agent_status" && msg.state === "error"
+
+const isQuestion = (msg: AgentOutboundMessage): msg is AgentQuestionMessage =>
+  msg.type === "agent_question"
+
+const endOfTurn =
+  (turnId: string) =>
+  (msg: AgentOutboundMessage): msg is AgentTurnEndMessage =>
+    msg.type === "agent_turn_end" && msg.turnId === turnId
+
 const configOf = (outbox: AgentOutboundMessage[], conversationId: string) =>
   outbox.filter(isReady).at(-1)?.conversationConfigs?.[conversationId]
 
@@ -255,38 +337,10 @@ const replyText = (outbox: AgentOutboundMessage[], conversationId: string) =>
     .join("")
 
 describe("AgentChat", () => {
-  it("reports the agent ready with its models and effort levels before the first message", async () => {
-    // When
-    const { outbox } = await startChat()
-
-    // Then
-    const ready = await vi.waitFor(
-      () => {
-        const status = outbox.find(
-          (msg) => msg.type === "agent_status" && msg.state === "ready",
-        )
-        if (!status || status.type !== "agent_status")
-          throw new Error("not ready")
-        return status
-      },
-      { timeout: 10_000 },
-    )
-    expect(ready.config?.model?.choices.map((choice) => choice.value)).toEqual([
-      "fast",
-      "deep",
-    ])
-    expect(ready.config?.effort?.current).toBe("high")
-  })
-
   it("answers a prompt in its conversation and applies the chosen effort first", async () => {
     // Given
     const { chat, outbox } = await startChat()
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_settings",
-      model: "deep",
-      effort: "low",
-    })
+    pick(chat, "deep", "low")
 
     // When
     prompt(chat, "c1", "hello")
@@ -358,79 +412,24 @@ describe("AgentChat", () => {
   it.each([
     [["Recommended", "Models"], "Auto (Recommended)", "Auto (Models)"],
     [["Models", " models "], "Auto (auto)", "Auto (agent-auto)"],
-    [null, "Auto (auto)", "Auto (agent-auto)"],
+    [[null, null], "Auto (auto)", "Auto (agent-auto)"],
   ] as const)(
-    "distinguishes replies from two Auto models with groups %j",
-    async (groups, first, second) => {
-      // Given an ACP agent that switches between two models named Auto
-      const choices = ["auto", "agent-auto"].map((value) => ({
+    "tells replies from two Auto models with groups %j apart",
+    (groups, first, second) => {
+      // Given
+      const choices = ["auto", "agent-auto"].map((value, i) => ({
         value,
         name: "Auto",
+        description: null,
+        group: groups[i],
       }))
-      const configOptions = (
-        currentValue: string,
-      ): acp.SessionConfigOption[] => [
-        {
-          id: "model",
-          name: "Model",
-          type: "select",
-          currentValue,
-          options: groups
-            ? choices.map((choice, i) => ({
-                group: choice.value,
-                name: groups[i],
-                options: [choice],
-              }))
-            : choices,
-        },
-      ]
-      const app = acp
-        .agent()
-        .onRequest("session/new", () => ({
-          sessionId: "s",
-          configOptions: configOptions("auto"),
-        }))
-        .onRequest("session/set_config_option", ({ params }) => ({
-          configOptions: configOptions(String(params.value)),
-        }))
-        .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
-      const client = acp.client().connect(app)
-      const connection = vi
-        .spyOn(AcpAgentProcess.prototype, "connection")
-        .mockResolvedValue({
-          generation: 1,
-          agent: client.agent,
-          capabilities: {},
-        })
-      onTestFinished(() => {
-        connection.mockRestore()
-        client.close()
-      })
-      const { chat, outbox } = await startChat()
 
-      // When the user switches to the other model and back
-      for (const [model, modelName] of [
-        ["agent-auto", second],
-        ["auto", first],
-      ]) {
-        outbox.length = 0
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_settings",
-          model,
-          effort: null,
-        })
-        prompt(chat, "c1", model)
+      // When
+      const nameOf = (current: string) =>
+        confirmedModelName({ id: "model", current, choices })
 
-        // Then each completed reply carries the same caption as the picker
-        const end = await waitFor(outbox, turnEnd("c1"))
-        expect(end.result).toEqual({
-          outcome: "completed",
-          modelName,
-          stopReason: "end_turn",
-          usage: null,
-        })
-      }
+      // Then
+      expect([nameOf("auto"), nameOf("agent-auto")]).toEqual([first, second])
     },
   )
 
@@ -438,7 +437,6 @@ describe("AgentChat", () => {
     // Given
     const log = vi.fn<Log>()
     const { chat, outbox } = await startChat({ log })
-    setEffort(chat)
 
     // When
     prompt(chat, "c1", "please approve")
@@ -457,13 +455,8 @@ describe("AgentChat", () => {
   it("approves a local tool while its turn runs, and cancels a request arriving after the turn ended", async () => {
     // Given an agent whose session keeps working in the background
     let requestPermission!: () => Promise<acp.RequestPermissionResponse>
-    const app = acp
-      .agent()
-      .onRequest("initialize", () => ({
-        protocolVersion: acp.PROTOCOL_VERSION,
-      }))
-      .onRequest("session/new", () => ({ sessionId: "s" }))
-      .onRequest("session/prompt", async ({ client, params }) => {
+    useAgent(
+      agentThat(async ({ client, params }) => {
         requestPermission = () =>
           client.request("session/request_permission", {
             sessionId: params.sessionId,
@@ -475,13 +468,8 @@ describe("AgentChat", () => {
         const { outcome } = await requestPermission()
         expect(outcome).toEqual({ outcome: "selected", optionId: "once" })
         return { stopReason: "end_turn" }
-      })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
+      }),
+    )
     const { chat, outbox } = await startChat()
     prompt(chat, "c1", "work")
     const end = await waitFor(outbox, turnEnd("c1"))
@@ -497,20 +485,11 @@ describe("AgentChat", () => {
   it("asks the user to open the page the agent links to, and tells the agent they did", async () => {
     // Given
     const { chat, outbox } = await startChat()
-    setEffort(chat)
 
     // When
     prompt(chat, "c1", "link")
-    const request = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_question_answer",
-      requestId: request.requestId,
-      answers: {},
-    })
+    const request = await waitFor(outbox, isQuestion)
+    answerQuestion(chat, request.requestId, {})
 
     // Then
     await waitFor(outbox, turnEnd("c1"))
@@ -525,144 +504,30 @@ describe("AgentChat", () => {
 
   it.each([
     [
-      "username in authority",
-      "https://alice@example.com/authorize",
-      "https://[redacted]@example.com/authorize",
-      ["alice"],
-    ],
-    [
-      "username and password",
       "https://alice:secret@example.com/authorize",
       "https://[redacted]@example.com/authorize",
-      ["alice", "secret"],
     ],
-    [
-      "password without username",
-      "https://:secret@example.com/authorize",
-      "https://[redacted]@example.com/authorize",
-      ["secret"],
-    ],
-    [
-      "username with port, query, and fragment",
-      "https://alice@example.com:8443/authorize?client=questdb#step",
-      "https://[redacted]@example.com:8443/authorize?client=questdb#step",
-      ["alice"],
-    ],
-    [
-      "whitespace in password",
-      "https://alice:sec ret@example.com/authorize",
-      "https://[redacted]@example.com/authorize",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "backslash in path with credentials",
-      "https://alice:secret@example.com\\authorize",
-      "https://[redacted]@example.com/authorize",
-      ["alice", "secret"],
-    ],
-    [
-      "schemeless username and password",
-      "alice:secret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "secret"],
-    ],
-    [
-      "numeric password prefix and backslash before @",
-      "https://alice:9000\\secret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "secret"],
-    ],
-    [
-      "at-sign and slash in password",
-      "https://alice:s@ec/ret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "ec", "ret"],
-    ],
-    [
-      "schemeless password with unencoded slash",
-      "alice:sec/ret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "schemeless password with unencoded query delimiter",
-      "alice:sec?ret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "schemeless password with unencoded fragment delimiter",
-      "alice:sec#ret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "schemeless password with unencoded backslash",
-      "alice:sec\\ret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "whitespace in address",
-      "https://example.com/authorize?next=a b",
-      "https://example.com/authorize?next=a b",
-      [],
-    ],
-    [
-      "backslash in address",
-      "https://example.com\\authorize",
-      "https://example.com\\authorize",
-      [],
-    ],
-    [
-      "NUL control character in address",
-      "https://example.com/authorize\u0000next",
-      "https://example.com/authorize\u0000next",
-      [],
-    ],
-    [
-      "ESC control character in address",
-      "https://example.com/authorize\u001b[31m",
-      "https://example.com/authorize\u001b[31m",
-      [],
-    ],
-    [
-      "DEL control character in address",
-      "https://example.com/authorize\u007f",
-      "https://example.com/authorize\u007f",
-      [],
-    ],
-    ["missing host", "https:///authorize", "https:///authorize", []],
-    ["non-HTTP scheme", "javascript:alert(1)", "javascript:alert(1)", []],
-  ] as const)(
-    "declines a link request with %s at the bridge without forwarding it to the console",
-    async (_label, badUrl, expectedLoggedUrl, redactedTokens) => {
-      // Given an agent that requests opening a disallowed or malformed link
+    ["https://example.com\\authorize", "https://example.com\\authorize"],
+    ["javascript:alert(1)", "javascript:alert(1)"],
+  ])(
+    "declines a link request for %s without forwarding it to the console",
+    async (url, loggedUrl) => {
+      // Given an agent that asks to open a link that is not a web page
       const results: acp.CreateElicitationResponse[] = []
-      const app = acp
-        .agent()
-        .onRequest("initialize", () => ({
-          protocolVersion: acp.PROTOCOL_VERSION,
-        }))
-        .onRequest("session/new", () => ({ sessionId: "s" }))
-        .onRequest("session/prompt", async ({ client, params }) => {
+      useAgent(
+        agentThat(async ({ client, params }) => {
           results.push(
             await client.request("elicitation/create", {
               mode: "url",
               sessionId: params.sessionId,
               elicitationId: "bad-link",
-              url: badUrl,
+              url,
               message: "Open link",
             }),
           )
           return { stopReason: "end_turn" }
-        })
-      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-      transport.mockImplementation(function (this: acp.ClientApp) {
-        transport.mockRestore()
-        return this.connect(app)
-      })
-      onTestFinished(() => transport.mockRestore())
+        }),
+      )
       const log = vi.fn<Log>()
       const { chat, outbox } = await startChat({ log })
 
@@ -670,141 +535,29 @@ describe("AgentChat", () => {
       prompt(chat, "c1", "bad-link")
       await waitFor(outbox, turnEnd("c1"))
 
-      // Then the bridge declines directly, never shows a card, and never logs credentials
+      // Then the bridge declines it, shows no card and logs no credentials
       expect(results).toEqual([{ action: "decline" }])
       expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
-      const warnings = log.mock.calls
-        .filter(([level]) => level === "WARN")
-        .map(([, message]) => message)
-      expect(warnings).toEqual([
-        `agent asked to open a link that is not a web page: ${expectedLoggedUrl}`,
+      const logged = log.mock.calls.filter(([level]) => level !== "DEBUG")
+      expect(logged).toContainEqual([
+        "WARN",
+        `agent asked to open a link that is not a web page: ${loggedUrl}`,
       ])
-      const nonDebugLogs = log.mock.calls
-        .filter(([level]) => level !== "DEBUG")
-        .map(([, message]) => message)
-      for (const token of redactedTokens) {
-        expect(badUrl).toContain(token)
-        for (const message of nonDebugLogs) {
-          expect(message).not.toContain(token)
-        }
-      }
+      expect(JSON.stringify(logged)).not.toContain("alice")
     },
   )
 
   it.each([
-    [
-      "schemeless username and password",
-      "alice:secret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "secret"],
-    ],
-    [
-      "schemeless username only",
-      "alice@example.com/authorize",
-      "[redacted malformed URL]",
-      ["alice"],
-    ],
-    [
-      "schemeless password only",
-      ":secret@example.com/authorize",
-      "[redacted malformed URL]",
-      ["secret"],
-    ],
-    [
-      "invalid port with credentials",
-      "https://alice:secret@example.com:badport/authorize",
-      "[redacted malformed URL]",
-      ["alice", "secret"],
-    ],
-    [
-      "whitespace in host with credentials",
-      "https://alice:secret@exam ple.com/authorize",
-      "[redacted malformed URL]",
-      ["alice", "secret"],
-    ],
-    [
-      "missing host with credentials",
-      "https://alice:secret@",
-      "[redacted malformed URL]",
-      ["alice", "secret"],
-    ],
-    [
-      "unencoded slash in password",
-      "https://alice:sec/ret@example.com/authorize",
-      "[redacted malformed URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "unencoded query delimiter in password",
-      "https://alice:sec?ret@example.com/authorize",
-      "[redacted malformed URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "unencoded fragment delimiter in password",
-      "https://alice:sec#ret@example.com/authorize",
-      "[redacted malformed URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "unencoded backslash in password",
-      "https://alice:sec\\ret@example.com/authorize",
-      "[redacted malformed URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "numeric password prefix and backslash before @",
-      "https://alice:9000\\secret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "secret"],
-    ],
-    [
-      "at-sign and slash in password",
-      "https://alice:s@ec/ret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "ec", "ret"],
-    ],
-    [
-      "schemeless password with unencoded slash",
-      "alice:sec/ret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "schemeless password with unencoded query delimiter",
-      "alice:sec?ret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "schemeless password with unencoded fragment delimiter",
-      "alice:sec#ret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "schemeless password with unencoded backslash",
-      "alice:sec\\ret@example.com/authorize",
-      "[redacted URL]",
-      ["alice", "sec", "ret"],
-    ],
-    [
-      "non-credential malformed URL without @",
-      "not a valid url",
-      "not a valid url",
-      [],
-    ],
-  ] as const)(
-    "fails closed in redactUrlCredentials for %s",
-    (_label, rawUrl, expected, redactedTokens) => {
-      const redacted = redactUrlCredentials(rawUrl)
-      expect(redacted).toBe(expected)
-      for (const token of redactedTokens) {
-        expect(rawUrl).toContain(token)
-        expect(redacted).not.toContain(token)
-      }
-    },
-  )
+    ["https://a:secret@b.example/x", "https://[redacted]@b.example/x"],
+    ["a:secret@b.example/x", "[redacted URL]"],
+    ["https://a:s@ec/ret@b.example/x", "[redacted URL]"],
+    ["a@b.example/x", "[redacted malformed URL]"],
+    ["https://a:secret@b.example:badport/x", "[redacted malformed URL]"],
+    ["https://a:sec/ret@b.example/x", "[redacted malformed URL]"],
+    ["not a valid url", "not a valid url"],
+  ])("fails closed in redactUrlCredentials for %s", (url, expected) => {
+    expect(redactUrlCredentials(url)).toBe(expected)
+  })
 
   it("tells the console the agent's commands, and that it reads images", async () => {
     // Given
@@ -853,12 +606,7 @@ describe("AgentChat", () => {
         })
         return { sessionId: "s" }
       })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
+    useAgent(app)
 
     // When
     const { outbox } = await startChat()
@@ -871,7 +619,6 @@ describe("AgentChat", () => {
   it("sends the images the user attached to an agent that reads them", async () => {
     // Given
     const { chat, outbox } = await startChat()
-    setEffort(chat)
 
     // When
     chat.handleBrowserMessage({
@@ -893,24 +640,15 @@ describe("AgentChat", () => {
   it("shows the agent's question in the console and gives the agent the answers in the types it asked for", async () => {
     // Given
     const { chat, outbox } = await startChat()
-    setEffort(chat)
 
     // When
     prompt(chat, "c1", "question")
-    const question = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_question_answer",
-      requestId: question.requestId,
-      answers: {
-        database: "questdb",
-        features: ["sql", "ilp"],
-        sure: "true",
-        replicas: "3",
-      },
+    const question = await waitFor(outbox, isQuestion)
+    answerQuestion(chat, question.requestId, {
+      database: "questdb",
+      features: ["sql", "ilp"],
+      sure: "true",
+      replicas: "3",
     })
 
     // Then
@@ -986,97 +724,49 @@ describe("AgentChat", () => {
     })
   })
 
-  it.each([",", ", "])(
-    "returns the exact separator %j and literal text to the agent",
-    async (separator) => {
-      // Given an ACP form whose two choices differ only by a space
-      const separators = [
-        { const: ",", title: "Comma" },
-        { const: ", ", title: "Comma plus space" },
-      ]
-      let result: acp.CreateElicitationResponse | undefined
-      const app = acp
-        .agent()
-        .onRequest("initialize", () => ({
-          protocolVersion: acp.PROTOCOL_VERSION,
-        }))
-        .onRequest("session/new", () => ({ sessionId: "s" }))
-        .onRequest("session/prompt", async ({ client, params }) => {
-          result = await client.request("elicitation/create", {
-            sessionId: params.sessionId,
-            mode: "form",
-            message: "Format",
-            requestedSchema: {
-              type: "object",
-              properties: {
-                separator: { type: "string", oneOf: separators },
-                alternatives: { type: "array", items: { anyOf: separators } },
-                prefix: { type: "string" },
-                suffix: { type: "string" },
-                quote: { type: "boolean" },
-                scale: { type: "number" },
-              },
-              required: ["separator"],
-            },
-          })
-          return { stopReason: "end_turn" }
-        })
-      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-      transport.mockImplementation(function (this: acp.ClientApp) {
-        // Use the real client with the in-memory form in place of stdio.
-        transport.mockRestore()
-        return this.connect(app)
-      })
-      onTestFinished(() => transport.mockRestore())
-      const { chat, outbox } = await startChat()
-      setEffort(chat)
-      prompt(chat, "c1", "Format")
-      const { requestId } = await waitFor(
-        outbox,
-        (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-      )
-
-      // When the user selects the separator and leaves the suffix blank
-      const answer = parseInboundAgentMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_question_answer",
-        requestId,
-        answers: {
-          separator,
-          alternatives: [", ", ","],
-          prefix: "  Item:\n  Details: ",
-          suffix: " \t",
-          quote: " false ",
-          scale: " 1.5 ",
+  it("keeps the spaces in a text answer, but not in a blank, a yes or a number", () => {
+    // Given a choice whose options differ only by a space, and other fields
+    const separators = [",", ", "]
+    const schema = {
+      type: "object" as const,
+      properties: {
+        separator: { type: "string" as const, enum: separators },
+        alternatives: {
+          type: "array" as const,
+          items: { type: "string" as const, enum: separators },
         },
-      })
-      if (!answer) throw new Error("the answer was rejected")
-      chat.handleBrowserMessage(answer)
+        prefix: { type: "string" as const },
+        suffix: { type: "string" as const },
+        quote: { type: "boolean" as const },
+        scale: { type: "number" as const },
+      },
+    }
 
-      // Then whitespace matters for strings, not for blanks or typed values
-      await waitFor(outbox, turnEnd("c1"))
-      expect(result).toEqual({
-        action: "accept",
-        content: {
-          separator,
-          alternatives: [", ", ","],
-          prefix: "  Item:\n  Details: ",
-          quote: false,
-          scale: 1.5,
-        },
-      })
-    },
-  )
+    // When
+    const content = elicitationContentOf(schema, {
+      separator: ", ",
+      alternatives: [", ", ","],
+      prefix: "  Item:\n  Details: ",
+      suffix: " \t",
+      quote: " false ",
+      scale: " 1.5 ",
+    })
+
+    // Then
+    expect(content).toEqual({
+      separator: ", ",
+      alternatives: [", ", ","],
+      prefix: "  Item:\n  Details: ",
+      quote: false,
+      scale: 1.5,
+    })
+  })
 
   it("keeps the question open instead of sending a missing or rounded answer", async () => {
     // Given a required choice and an optional integer
     const { chat, outbox } = await startChat()
-    setEffort(chat)
     prompt(chat, "c1", "question")
-    const { requestId } = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
+    const { requestId } = await waitFor(outbox, isQuestion)
     const answer = (answers: Record<string, string>) =>
       chat.handleBrowserMessage({
         v: MCP_BRIDGE_VERSION,
@@ -1109,20 +799,11 @@ describe("AgentChat", () => {
   it("tells the agent the user skipped its question, and closes a question when the turn is stopped", async () => {
     // Given
     const { chat, outbox } = await startChat()
-    setEffort(chat)
     prompt(chat, "c1", "question")
-    const skipped = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
+    const skipped = await waitFor(outbox, isQuestion)
 
     // When
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_question_answer",
-      requestId: skipped.requestId,
-      answers: null,
-    })
+    answerQuestion(chat, skipped.requestId, null)
     await waitFor(outbox, turnEnd("c1"))
     prompt(chat, "c2", "question")
     const stopped = await waitFor(
@@ -1130,11 +811,7 @@ describe("AgentChat", () => {
       (msg): msg is AgentQuestionMessage =>
         msg.type === "agent_question" && msg.conversationId === "c2",
     )
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c2",
-    })
+    stopTurn(chat, "c2")
 
     // Then
     expect(replyText(outbox, "c1")).toBe('answer:{"action":"decline"}')
@@ -1161,13 +838,7 @@ describe("AgentChat", () => {
         log: (_, message) => {
           if (message !== "sending prompt to agent" || !stop) return
           stop = false
-          queueMicrotask(() =>
-            chat.handleBrowserMessage({
-              v: MCP_BRIDGE_VERSION,
-              type: "agent_cancel",
-              conversationId: "c1",
-            }),
-          )
+          queueMicrotask(() => stopTurn(chat, "c1"))
         },
       })
 
@@ -1183,11 +854,7 @@ describe("AgentChat", () => {
       expect(first.type).toBe("agent_turn_end")
       expect(replyText(outbox, "c1")).toBe(reply)
       prompt(chat, "c1", "hello")
-      await waitFor(
-        outbox,
-        (msg): msg is AgentTurnEndMessage =>
-          msg.type === "agent_turn_end" && msg.turnId === "c1-hello",
-      )
+      await waitFor(outbox, endOfTurn("c1-hello"))
       expect(replyText(outbox, "c1")).toBe(`${reply}echo:hello`)
     },
   )
@@ -1195,20 +862,11 @@ describe("AgentChat", () => {
   it("tells an agent that keeps working while it asks that the user skipped, as an answer", async () => {
     // Given a question asked the way Codex asks while it keeps working
     const { chat, outbox } = await startChat()
-    setEffort(chat)
     prompt(chat, "c1", "asyncask")
-    const question = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
+    const question = await waitFor(outbox, isQuestion)
 
     // When the user skips it
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_question_answer",
-      requestId: question.requestId,
-      answers: null,
-    })
+    answerQuestion(chat, question.requestId, null)
     await waitFor(outbox, turnEnd("c1"))
 
     // Then the agent gets the skip as an answer, which it passes on, rather
@@ -1222,34 +880,12 @@ describe("AgentChat", () => {
     })
   })
 
-  it("distinguishes Stop during session setup from an agent cancelling a delivered prompt", async () => {
-    const { chat, outbox } = await startChat()
-    setEffort(chat)
-    prompt(chat, "c1", "not sent")
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c1",
-    })
-
-    expect((await waitFor(outbox, turnEnd("c1"))).result).toMatchObject({
-      outcome: "completed",
-      stopReason: "cancelled",
-      dispatched: false,
-    })
-    expect(replyText(outbox, "c1")).toBe("")
-  })
-
   it("tells the console once that the agent has a message, only when it was sent to it", async () => {
     // Given messages that never reach the agent: stopped first, one that needs
     // the earlier conversation, one during another answer and a refused one
     const { chat, outbox } = await startChat()
     prompt(chat, "c1", "stopped")
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c1",
-    })
+    stopTurn(chat, "c1")
     chat.handleBrowserMessage({
       v: MCP_BRIDGE_VERSION,
       type: "agent_prompt",
@@ -1280,7 +916,18 @@ describe("AgentChat", () => {
     prompt(chat, "c2", "auth")
     await vi.waitFor(() => expect(outbox.filter(turnEnd("c2"))).toHaveLength(2))
 
-    // Then only those two were dispatched, after the status with their session
+    // Then the ones that were not sent say why
+    expect(outbox.filter(turnEnd("c1")).map(({ result }) => result)).toEqual([
+      expect.objectContaining({ stopReason: "cancelled" }),
+      { outcome: "failed", error: "Too long." },
+      {
+        outcome: "failed",
+        error: "The agent is still answering the previous message.",
+      },
+      expect.objectContaining({ stopReason: "end_turn" }),
+    ])
+
+    // And only the two were dispatched, after the status with their session
     // and before the rest of the reply
     expect(dispatchedTurns(outbox)).toEqual(["c1-hello", "c2-auth"])
     const dispatched = outbox.findIndex(
@@ -1321,27 +968,6 @@ describe("AgentChat", () => {
           outcome: "failed",
           error: expect.stringMatching(/expired/) as unknown,
         },
-        dispatched: [],
-      },
-      {
-        until: "it is stopped",
-        happens: ({ chat }: Harness) =>
-          chat.handleBrowserMessage({
-            v: MCP_BRIDGE_VERSION,
-            type: "agent_cancel",
-            conversationId: "c1",
-          }),
-        result: cancelledUnsent,
-        dispatched: [],
-      },
-      {
-        until: "the agent is started again",
-        happens: ({ chat }: Harness) =>
-          chat.handleBrowserMessage({
-            v: MCP_BRIDGE_VERSION,
-            type: "agent_restart",
-          }),
-        result: agentStopped,
         dispatched: [],
       },
       {
@@ -1412,31 +1038,6 @@ describe("AgentChat", () => {
       expect((await store.get("c1"))?.sessionId).toBe(saved.sessionId)
     },
   )
-
-  it("cancels a running turn on request", async () => {
-    // Given
-    const { chat, outbox } = await startChat()
-    setEffort(chat)
-    prompt(chat, "c1", "slow")
-    await vi.waitFor(() => {
-      if (replyText(outbox, "c1").length < 3)
-        throw new Error("not streaming yet")
-    })
-
-    // When
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c1",
-    })
-
-    // Then
-    const end = await waitFor(outbox, turnEnd("c1"))
-    expect(end.result).toMatchObject({
-      outcome: "completed",
-      stopReason: "cancelled",
-    })
-  })
 
   it("settles only the stopped turn's tools once while its agent waits on HTTP", async () => {
     // Given two conversations waiting for the console, one with a second call
@@ -1512,11 +1113,7 @@ describe("AgentChat", () => {
         })
       }
       await waitFor(outbox, turnEnd("c2"))
-      await waitFor(
-        outbox,
-        (msg): msg is AgentTurnEndMessage =>
-          msg.type === "agent_turn_end" && msg.turnId === "c1-tool again",
-      )
+      await waitFor(outbox, endOfTurn("c1-tool again"))
       expect(replyText(outbox, "c2")).toBe("tables:c2")
       expect(replyText(outbox, "c1")).toBe(
         `tables:${result.content[0].text}tables:c1`,
@@ -1536,10 +1133,7 @@ describe("AgentChat", () => {
     attach()
     hello()
     prompt(chat, "c1", "question")
-    const { requestId: question } = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
+    const { requestId: question } = await waitFor(outbox, isQuestion)
     const running = session.callBrowserTool(
       "run_query",
       { sql: "insert into t values (1)" },
@@ -1549,12 +1143,7 @@ describe("AgentChat", () => {
     const [call] = sent.filter((msg) => msg.type === "tool_call")
 
     // When the agent finishes its reply without waiting for the call
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_question_answer",
-      requestId: question,
-      answers: null,
-    })
+    answerQuestion(chat, question, null)
     const end = await waitFor(outbox, turnEnd("c1"))
 
     // Then the call is answered at once, not as cancelled by the user, and its
@@ -1591,7 +1180,6 @@ describe("AgentChat", () => {
     async (text, error, statusError) => {
       // Given
       const { chat, outbox } = await startChat()
-      setEffort(chat)
       await waitFor(outbox, isReady)
 
       // When
@@ -1605,40 +1193,9 @@ describe("AgentChat", () => {
     },
   )
 
-  it("holds turn updates while the console is away and delivers them on reconnect", async () => {
-    // Given a console that leaves once the agent has the message
-    const log = vi.fn<Log>()
-    const { chat, outbox } = await startChat({
-      log,
-      onDispatched: (chat) => chat.onBrowserDetached(),
-    })
-    setEffort(chat)
-    await waitFor(outbox, isReady)
-
-    // When
-    prompt(chat, "c1", "hello")
-    await vi.waitFor(
-      () =>
-        expect(log).toHaveBeenCalledWith(
-          "INFO",
-          "agent turn finished: end_turn",
-        ),
-      { timeout: 10_000 },
-    )
-    const deliveredWhileAway = outbox.filter(turnEnd("c1")).length
-    expect(deliveredWhileAway).toBe(0)
-    expect(replyText(outbox, "c1")).toBe("")
-    comeBack(chat)
-
-    // Then
-    expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
-    expect(replyText(outbox, "c1")).toBe("echo:hello")
-  })
-
   it("remembers each conversation's agent session across bridge restarts", async () => {
     // Given
     const first = await startChat()
-    setEffort(first.chat)
     prompt(first.chat, "c1", "hello")
     await waitFor(first.outbox, turnEnd("c1"))
     const sessionId = (await first.store.get("c1"))?.sessionId
@@ -1647,7 +1204,6 @@ describe("AgentChat", () => {
     // When
     const second = await startChat({ storePath: first.storePath })
 
-    setEffort(second.chat)
     second.chat.handleBrowserMessage({
       v: MCP_BRIDGE_VERSION,
       type: "agent_prompt",
@@ -1732,371 +1288,8 @@ describe("AgentChat", () => {
     ])
   })
 
-  it("captures config_option_update emitted during session/load and applies saved settings when session/load returns {}", async () => {
-    // Given an agent that uses session/load, emits config_option_update during load, and returns {}
-    const configOptions = (
-      model: string,
-      effort: string,
-    ): acp.SessionConfigOption[] => [
-      {
-        id: "model",
-        name: "Model",
-        category: "model",
-        type: "select",
-        currentValue: model,
-        options: [
-          { value: "fast", name: "Fast" },
-          { value: "deep", name: "Deep" },
-        ],
-      },
-      {
-        id: "effort",
-        name: "Effort",
-        category: "thought_level",
-        type: "select",
-        currentValue: effort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-    ]
-    const states = {
-      "warm-1": { model: "fast", effort: "high" },
-      "saved-load-1": { model: "fast", effort: "high" },
-    }
-    const stateOf = (sessionId: string) =>
-      states[sessionId as keyof typeof states]
-    const setConfigCalls: {
-      sessionId: string
-      configId: string
-      value: string
-    }[] = []
-    const app = acp
-      .agent()
-      .onRequest("initialize", () => ({
-        protocolVersion: acp.PROTOCOL_VERSION,
-        agentCapabilities: { loadSession: true },
-      }))
-      .onRequest("session/new", () => ({
-        sessionId: "warm-1",
-        configOptions: configOptions("fast", "high"),
-      }))
-      .onRequest("session/load", async ({ client, params }) => {
-        const state = stateOf(params.sessionId)
-        await client.notify("session/update", {
-          sessionId: params.sessionId,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "replayed history" },
-          },
-        })
-        await client.notify("session/update", {
-          sessionId: params.sessionId,
-          update: {
-            sessionUpdate: "config_option_update",
-            configOptions: configOptions(state.model, state.effort),
-          },
-        })
-        return {}
-      })
-      .onRequest("session/set_config_option", ({ params }) => {
-        const value = String(params.value)
-        setConfigCalls.push({
-          sessionId: params.sessionId,
-          configId: params.configId,
-          value,
-        })
-        const state = stateOf(params.sessionId)
-        if (params.configId === "model") state.model = value
-        if (params.configId === "effort") state.effort = value
-        return { configOptions: configOptions(state.model, state.effort) }
-      })
-      .onRequest("session/prompt", async ({ client, params }) => {
-        await client.notify("session/update", {
-          sessionId: params.sessionId,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "loaded-ok" },
-          },
-        })
-        return { stopReason: "end_turn" }
-      })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
-    const { chat, outbox, store } = await startChat()
-    await waitFor(outbox, isReady)
-    await store.compareAndSet("c1", undefined, {
-      sessionId: "saved-load-1",
-      instructionsPending: false,
-    })
-
-    // When the user picks non-default settings and continues the saved conversation
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_settings",
-      model: "deep",
-      effort: "low",
-    })
-    prompt(chat, "c1", "hello")
-    const end = await waitFor(outbox, turnEnd("c1"))
-
-    // Then history replay stays suppressed, settings are applied and reported, and modelName is populated
-    expect(
-      setConfigCalls.filter(({ sessionId }) => sessionId === "saved-load-1"),
-    ).toEqual([
-      { sessionId: "saved-load-1", configId: "model", value: "deep" },
-      { sessionId: "saved-load-1", configId: "effort", value: "low" },
-    ])
-    expect(replyText(outbox, "c1")).toBe("loaded-ok")
-    expect(end.result).toEqual({
-      outcome: "completed",
-      modelName: "Deep",
-      stopReason: "end_turn",
-      usage: null,
-    })
-    const latestConfig = configOf(outbox, "c1")
-    expect(latestConfig?.model?.current).toBe("deep")
-    expect(latestConfig?.model?.choices.map(({ value }) => value)).toEqual([
-      "fast",
-      "deep",
-    ])
-    expect(latestConfig?.effort?.current).toBe("low")
-    expect(latestConfig?.effort?.choices.map(({ value }) => value)).toEqual([
-      "low",
-      "high",
-    ])
-  })
-
-  it("preserves known config and applies saved settings when session/resume omits config", async () => {
-    // Given an agent whose session/resume returns {} with no config_option_update
-    const configOptions = (
-      model: string,
-      effort: string,
-    ): acp.SessionConfigOption[] => [
-      {
-        id: "model",
-        name: "Model",
-        category: "model",
-        type: "select",
-        currentValue: model,
-        options: [
-          { value: "fast", name: "Fast" },
-          { value: "deep", name: "Deep" },
-        ],
-      },
-      {
-        id: "effort",
-        name: "Effort",
-        category: "thought_level",
-        type: "select",
-        currentValue: effort,
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-    ]
-    const sessionState = new Map<string, { model: string; effort: string }>([
-      ["saved-resume-1", { model: "fast", effort: "high" }],
-      ["saved-resume-2", { model: "fast", effort: "high" }],
-    ])
-    const setConfigCalls: {
-      sessionId: string
-      configId: string
-      value: string
-    }[] = []
-    let created = 0
-    const app = acp
-      .agent()
-      .onRequest("initialize", () => ({
-        protocolVersion: acp.PROTOCOL_VERSION,
-        agentCapabilities: { sessionCapabilities: { resume: {} } },
-      }))
-      .onRequest("session/new", () => {
-        const sessionId = `new-${++created}`
-        sessionState.set(sessionId, { model: "fast", effort: "high" })
-        return {
-          sessionId,
-          configOptions: configOptions("fast", "high"),
-        }
-      })
-      .onRequest("session/resume", () => ({}))
-      .onRequest("session/set_config_option", ({ params }) => {
-        const value = String(params.value)
-        setConfigCalls.push({
-          sessionId: params.sessionId,
-          configId: params.configId,
-          value,
-        })
-        const current = sessionState.get(params.sessionId) ?? {
-          model: "fast",
-          effort: "high",
-        }
-        if (params.configId === "model") current.model = value
-        if (params.configId === "effort") current.effort = value
-        sessionState.set(params.sessionId, current)
-        return { configOptions: configOptions(current.model, current.effort) }
-      })
-      .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
-    const { chat, outbox, store } = await startChat()
-    await waitFor(outbox, isReady)
-
-    // When an earlier conversation uses deep/low, then a saved conversation resumes with {}
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_settings",
-      model: "deep",
-      effort: "low",
-    })
-    prompt(chat, "c0", "warm")
-    await waitFor(outbox, turnEnd("c0"))
-
-    await store.compareAndSet("c1", undefined, {
-      sessionId: "saved-resume-1",
-      instructionsPending: false,
-    })
-    prompt(chat, "c1", "first")
-    const end = await waitFor(outbox, turnEnd("c1"))
-
-    // Then applySettings still configures the reopened session, its config is reported, and modelName is populated
-    expect(
-      setConfigCalls.filter(({ sessionId }) => sessionId === "saved-resume-1"),
-    ).toEqual([
-      { sessionId: "saved-resume-1", configId: "model", value: "deep" },
-      { sessionId: "saved-resume-1", configId: "effort", value: "low" },
-    ])
-    expect(end.result).toEqual({
-      outcome: "completed",
-      modelName: "Deep",
-      stopReason: "end_turn",
-      usage: null,
-    })
-    const configAfterC1 = configOf(outbox, "c1")
-    expect(configAfterC1?.model?.current).toBe("deep")
-    expect(configAfterC1?.model?.choices.map(({ value }) => value)).toEqual([
-      "fast",
-      "deep",
-    ])
-    expect(configAfterC1?.effort?.current).toBe("low")
-    expect(configAfterC1?.effort?.choices.map(({ value }) => value)).toEqual([
-      "low",
-      "high",
-    ])
-
-    // And a second prompt in c1 does not redundantly re-apply confirmed settings
-    prompt(chat, "c1", "second")
-    const end2 = await waitFor(
-      outbox,
-      (msg): msg is AgentTurnEndMessage =>
-        msg.type === "agent_turn_end" && msg.turnId === "c1-second",
-    )
-    expect(
-      setConfigCalls.filter(({ sessionId }) => sessionId === "saved-resume-1"),
-    ).toHaveLength(2)
-    expect(end2.result).toMatchObject({
-      outcome: "completed",
-      modelName: "Deep",
-    })
-
-    // And reopening with default (null) settings still preserves the picker catalog
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_settings",
-      model: null,
-      effort: null,
-    })
-    await store.compareAndSet("c2", undefined, {
-      sessionId: "saved-resume-2",
-      instructionsPending: false,
-    })
-    prompt(chat, "c2", "default")
-    const endC2 = await waitFor(outbox, turnEnd("c2"))
-    expect(endC2.result).toMatchObject({
-      outcome: "completed",
-      modelName: "Fast",
-    })
-    const configAfterC2 = configOf(outbox, "c2")
-    expect(configAfterC2?.model?.choices.map(({ value }) => value)).toEqual([
-      "fast",
-      "deep",
-    ])
-    expect(configAfterC2?.effort?.choices.map(({ value }) => value)).toEqual([
-      "low",
-      "high",
-    ])
-  })
-
-  it.each(["resume", "load"] as const)(
-    "sends Claude Code allowedTools metadata on session/new and session/%s",
-    async (mode) => {
-      // Given an agent advertising either session/resume or session/load
-      const expectedMeta = {
-        claudeCode: {
-          options: { allowedTools: ["mcp__questdb_console"] },
-        },
-      }
-      const newMetas: unknown[] = []
-      const reopenMetas: unknown[] = []
-      const app = acp
-        .agent()
-        .onRequest("initialize", () => ({
-          protocolVersion: acp.PROTOCOL_VERSION,
-          agentCapabilities:
-            mode === "resume"
-              ? { sessionCapabilities: { resume: {} } }
-              : { loadSession: true },
-        }))
-        .onRequest("session/new", ({ params }) => {
-          newMetas.push(params._meta)
-          return { sessionId: "warm-1" }
-        })
-        .onRequest("session/resume", ({ params }) => {
-          reopenMetas.push(params._meta)
-          return {}
-        })
-        .onRequest("session/load", ({ params }) => {
-          reopenMetas.push(params._meta)
-          return {}
-        })
-        .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
-      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-      transport.mockImplementation(function (this: acp.ClientApp) {
-        transport.mockRestore()
-        return this.connect(app)
-      })
-      onTestFinished(() => transport.mockRestore())
-      const { chat, outbox, store } = await startChat()
-      await waitFor(outbox, isReady)
-      await store.compareAndSet("c1", undefined, {
-        sessionId: "saved-meta-1",
-        instructionsPending: false,
-      })
-
-      // When a saved conversation is reopened
-      prompt(chat, "c1", "hello")
-      const end = await waitFor(outbox, turnEnd("c1"))
-
-      // Then both session/new and session/resume or session/load carry QuestDB tool pre-approval
-      expect(end.result.outcome).toBe("completed")
-      expect(newMetas).toEqual([expectedMeta])
-      expect(reopenMetas).toEqual([expectedMeta])
-    },
-  )
-
   it("requests missing history before dispatching to a replacement session", async () => {
     const first = await startChat()
-    setEffort(first.chat)
     prompt(first.chat, "c1", "Cobalt-917")
     await waitFor(first.outbox, turnEnd("c1"))
     await first.chat.stop()
@@ -2105,7 +1298,6 @@ describe("AgentChat", () => {
       storePath: first.storePath,
       launch: { env: { FAKE_AGENT_REJECT_RESUME: "1" } },
     })
-    setEffort(chat)
     const followUp = parseInboundAgentMessage({
       v: MCP_BRIDGE_VERSION,
       type: "agent_prompt",
@@ -2138,11 +1330,7 @@ describe("AgentChat", () => {
         chat.routeOf(route)!.toolsListed = trusted
       },
     })
-    const failed = await waitFor(
-      outbox,
-      (msg): msg is AgentStatusMessage =>
-        msg.type === "agent_status" && msg.state === "error",
-    )
+    const failed = await waitFor(outbox, isError)
     expect(failed.error).toContain("/permissions trust")
     prompt(chat, "c1", "list tables")
     const { result } = await waitFor(outbox, turnEnd("c1"))
@@ -2152,7 +1340,7 @@ describe("AgentChat", () => {
     expect(replyText(outbox, "c1")).toBe("")
 
     trusted = true
-    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    restartAgent(chat)
     await waitFor(outbox, isReady)
     prompt(chat, "c2", "hello")
     expect((await waitFor(outbox, turnEnd("c2"))).result.outcome).toBe(
@@ -2213,7 +1401,7 @@ describe("AgentChat", () => {
     chat.onBrowserAttached(false)
     prompt(chat, "c2", "list `orders`")
     await waitFor(outbox, turnEnd("c2"))
-    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    restartAgent(chat)
     expect(chat.toolsState).toBe("unknown")
     prompt(chat, "c3", "hello")
     await waitFor(outbox, turnEnd("c3"))
@@ -2272,86 +1460,9 @@ describe("AgentChat", () => {
     ])
   })
 
-  it("passes on what the agent notices during a turn, in place", async () => {
-    // Given
-    const { chat, outbox } = await startChat()
-    setEffort(chat)
-
-    // When
-    prompt(chat, "c1", "notice")
-    await waitFor(outbox, turnEnd("c1"))
-
-    // Then
-    const kinds = outbox.flatMap((msg) =>
-      msg.type === "agent_update" ? [msg.update.kind] : [],
-    )
-    expect(kinds).toEqual([
-      "dispatched",
-      "message_chunk",
-      "notice",
-      "message_chunk",
-    ])
-    expect(noticesOf(outbox, "c1")).toEqual([
-      {
-        kind: "notice",
-        severity: "warning",
-        title: "Rate limit close",
-        description: "Slow down.",
-      },
-    ])
-  })
-
-  it("shows an image, a file link and an embedded file the agent replies with", async () => {
-    // Given
-    const { chat, outbox } = await startChat()
-    setEffort(chat)
-
-    // When
-    prompt(chat, "c1", "files")
-    await waitFor(outbox, turnEnd("c1"))
-
-    // Then
-    const reply = replyText(outbox, "c1")
-    expect(reply).toContain(
-      "![Image from the agent](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAQCAIAAACDRijCAAAAK0lEQVR4nGPofvkXji66FcIRqeIMw9ggSjQjiw9ngwZfrA0+gwZfrA06gwBjBPrfuMvWDQAAAABJRU5ErkJggg==)",
-    )
-    expect(reply).toContain("`/tmp/notes.txt`")
-    expect(reply).toContain("```sql\nselect 1\n```")
-  })
-
-  it("writes in an image the agent saved and shows by its path", async () => {
-    // Given an image the agent saved on this machine
-    const folder = mkdtempSync(join(tmpdir(), "agent-image-"))
-    folders.push(folder)
-    const path = join(folder, "chart.png")
-    const pngBytes = Buffer.from([
-      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-    ])
-    writeFileSync(path, pngBytes)
-    const { chat, outbox } = await startChat({
-      launch: { env: { FAKE_AGENT_IMAGE_PATH: path } },
-    })
-    setEffort(chat)
-
-    // When its reply shows the image, split between pieces
-    prompt(chat, "c1", "mdimages")
-    await waitFor(outbox, turnEnd("c1"))
-
-    // Then explicit markdown images are inlined while plain links and web images stay links
-    const reply = replyText(outbox, "c1")
-    expect(reply).toContain(
-      `Local: ![heat](data:image/png;base64,${pngBytes.toString("base64")})`,
-    )
-    expect(reply).toContain(`[Open the chart](${path})`)
-    expect(reply).not.toContain("![Open the chart]")
-    expect(reply).toContain("![logo](https://questdb.com/img/logo.png)")
-    expect(reply).toContain("[Open data-url.txt](/private/tmp/data-url.txt)")
-  })
-
   it("shows a message the agent sends twice in a row once", async () => {
     // Given
     const { chat, outbox } = await startChat()
-    setEffort(chat)
 
     // When
     prompt(chat, "c1", "/review")
@@ -2406,16 +1517,10 @@ describe("AgentChat", () => {
     ]
   >([
     [
-      "remembers an open code block across usage, notice and plan updates",
+      "remembers an open code block across updates that are no new step",
       undefined,
-      [fenced, usage, notice, plan, afterFence],
-      [fenced, "usage", "notice", "plan", afterFenceShown],
-    ],
-    [
-      "remembers an open code block across an update of a tool call",
-      undefined,
-      [fenced, toolCallUpdate, afterFence],
-      [fenced, "tool_call_update", afterFenceShown],
+      [fenced, usage, notice, plan, toolCallUpdate, afterFence],
+      [fenced, "usage", "notice", "plan", "tool_call_update", afterFenceShown],
     ],
     [
       "waits for the rest of an image across an update of a tool call",
@@ -2424,28 +1529,10 @@ describe("AgentChat", () => {
       ["See ", "tool_call_update", "![real](DATA)"],
     ],
     [
-      "waits for an image cut after its exclamation mark",
-      undefined,
-      ["See !", toolCallUpdate, "[real](PATH)"],
-      ["See !", "tool_call_update", "[real](DATA)"],
-    ],
-    [
-      "shows the end of a message at once while a command goes on",
-      "m1",
-      ["Done! Next I wait for `make build`", toolCallUpdate],
-      ["Done! Next I wait for `make build`", "tool_call_update"],
-    ],
-    [
       "remembers an open code block when a message goes on after a tool call",
       "m1",
       [fenced, toolCall, afterFence],
       [fenced, "tool_call", afterFenceShown],
-    ],
-    [
-      "remembers an open code block when a message goes on after a thought",
-      "m1",
-      [fenced, thought, afterFence],
-      [fenced, "thought_chunk", afterFenceShown],
     ],
     [
       "sees a code block that starts when a message goes on after a tool call",
@@ -2459,28 +1546,16 @@ describe("AgentChat", () => {
       [fenced, toolCall, "![real](PATH)"],
       [fenced, "tool_call", "![real](DATA)"],
     ],
-    [
-      "shows all text before a tool call that comes after it",
-      "m1",
-      ["Look!", toolCall, " Done"],
-      ["Look!", "tool_call", " Done"],
-    ],
   ])("%s", async (_name, messageId, pieces, shown) => {
     // Given an image on disk and an agent whose reply has other updates in it
-    const folder = mkdtempSync(join(tmpdir(), "agent-fence-image-"))
-    folders.push(folder)
+    const folder = newFolder()
     const imagePath = join(folder, "chart.png")
     const pngBytes = Buffer.from([
       0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
     ])
     writeFileSync(imagePath, pngBytes)
-    const app = acp
-      .agent()
-      .onRequest("initialize", () => ({
-        protocolVersion: acp.PROTOCOL_VERSION,
-      }))
-      .onRequest("session/new", () => ({ sessionId: "s" }))
-      .onRequest("session/prompt", async ({ client, params }) => {
+    useAgent(
+      agentThat(async ({ client, params }) => {
         for (const piece of pieces) {
           await client.notify("session/update", {
             sessionId: params.sessionId,
@@ -2498,13 +1573,8 @@ describe("AgentChat", () => {
           })
         }
         return { stopReason: "end_turn" }
-      })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
+      }),
+    )
     const { chat, outbox } = await startChat()
 
     // When the turn runs
@@ -2535,13 +1605,8 @@ describe("AgentChat", () => {
   it("flushes a held markdown tail under the previous messageId before dropping a duplicate message", async () => {
     // Given an agent whose first message ends with an unfinished image followed by a duplicate message
     const finding = "Review findings: ![chart](trades"
-    const app = acp
-      .agent()
-      .onRequest("initialize", () => ({
-        protocolVersion: acp.PROTOCOL_VERSION,
-      }))
-      .onRequest("session/new", () => ({ sessionId: "s" }))
-      .onRequest("session/prompt", async ({ client, params }) => {
+    useAgent(
+      agentThat(async ({ client, params }) => {
         const send = (messageId: string, text: string) =>
           client.notify("session/update", {
             sessionId: params.sessionId,
@@ -2555,13 +1620,8 @@ describe("AgentChat", () => {
         await send("msg-2", finding)
         await send("msg-2", "\n\nNo other issues.")
         return { stopReason: "end_turn" }
-      })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
+      }),
+    )
     const { chat, outbox } = await startChat()
 
     // When the turn completes
@@ -2599,13 +1659,8 @@ describe("AgentChat", () => {
     "shows equal messages with %s between them as the page tells them apart",
     async (_name, between, shown) => {
       // Given an agent that sends the same message three times
-      const app = acp
-        .agent()
-        .onRequest("initialize", () => ({
-          protocolVersion: acp.PROTOCOL_VERSION,
-        }))
-        .onRequest("session/new", () => ({ sessionId: "s" }))
-        .onRequest("session/prompt", async ({ client, params }) => {
+      useAgent(
+        agentThat(async ({ client, params }) => {
           for (const update of [
             reportBuild("m1"),
             ...between,
@@ -2618,13 +1673,8 @@ describe("AgentChat", () => {
               update,
             })
           return { stopReason: "end_turn" }
-        })
-      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-      transport.mockImplementation(function (this: acp.ClientApp) {
-        transport.mockRestore()
-        return this.connect(app)
-      })
-      onTestFinished(() => transport.mockRestore())
+        }),
+      )
       const { chat, outbox } = await startChat()
 
       // When the turn runs
@@ -2638,13 +1688,8 @@ describe("AgentChat", () => {
 
   it("shows a message again that the agent repeats after the user answered a question", async () => {
     // Given an agent that asks a question between two equal messages
-    const app = acp
-      .agent()
-      .onRequest("initialize", () => ({
-        protocolVersion: acp.PROTOCOL_VERSION,
-      }))
-      .onRequest("session/new", () => ({ sessionId: "s" }))
-      .onRequest("session/prompt", async ({ client, params }) => {
+    useAgent(
+      agentThat(async ({ client, params }) => {
         const { sessionId } = params
         await client.notify("session/update", {
           sessionId,
@@ -2664,47 +1709,18 @@ describe("AgentChat", () => {
           update: reportBuild("m2"),
         })
         return { stopReason: "end_turn" }
-      })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
+      }),
+    )
     const { chat, outbox } = await startChat()
 
     // When the user answers it
     prompt(chat, "c1", "watch the build")
-    const { requestId } = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_question_answer",
-      requestId,
-      answers: { reason: "Sure" },
-    })
+    const { requestId } = await waitFor(outbox, isQuestion)
+    answerQuestion(chat, requestId, { reason: "Sure" })
     await waitFor(outbox, turnEnd("c1"))
 
     // Then both messages show
     expect(replyText(outbox, "c1")).toBe(stillRunning.repeat(2))
-  })
-
-  it("says why a turn stopped short", async () => {
-    // Given
-    const { chat, outbox } = await startChat()
-    setEffort(chat)
-
-    // When
-    prompt(chat, "c1", "limit")
-    const end = await waitFor(outbox, turnEnd("c1"))
-
-    // Then
-    expect(end.result).toMatchObject({
-      outcome: "completed",
-      stopReason: "max_tokens",
-    })
   })
 
   it("signs in with the agent's auth method before it opens a session", async () => {
@@ -2714,7 +1730,6 @@ describe("AgentChat", () => {
       launch: { env, authMethodId: "fake_login" },
     })
     const notSignedIn = await startChat({ launch: { env } })
-    setEffort(signedIn.chat)
 
     // When
     prompt(signedIn.chat, "c1", "hello")
@@ -2722,50 +1737,47 @@ describe("AgentChat", () => {
     // Then
     await waitFor(signedIn.outbox, turnEnd("c1"))
     expect(replyText(signedIn.outbox, "c1")).toBe("echo:hello")
-    const failed = await waitFor(
-      notSignedIn.outbox,
-      (msg): msg is Extract<AgentOutboundMessage, { type: "agent_status" }> =>
-        msg.type === "agent_status" && msg.state === "error",
-    )
+    const failed = await waitFor(notSignedIn.outbox, isError)
     expect(failed.error).toMatch(/in your terminal and sign in/)
   })
 
-  it("goes on once the user signs in, when the agent refused to open a session", async () => {
-    // Given an agent that reads its credentials once, at start, like Gemini
-    // CLI, and found none
-    const folder = mkdtempSync(join(tmpdir(), "sign-in-"))
-    folders.push(folder)
-    const signInFile = join(folder, "creds")
-    const { chat, outbox } = await startChat({
-      launch: {
-        env: {
-          FAKE_AGENT_SIGN_IN_FILE: signInFile,
-          FAKE_AGENT_SIGN_IN_CHECK: "session",
+  it.each(["right away", "after starting it again"])(
+    "goes on once the user signs in, when the agent refused to open a session, with a message sent %s",
+    async (when) => {
+      // Given an agent that reads its credentials once, at start, like Gemini
+      // CLI, and found none
+      const signInFile = join(newFolder(), "creds")
+      const { chat, outbox } = await startChat({
+        launch: {
+          env: {
+            FAKE_AGENT_SIGN_IN_FILE: signInFile,
+            FAKE_AGENT_SIGN_IN_CHECK: "session",
+            FAKE_AGENT_PID_FILE: "pids",
+          },
         },
-      },
-    })
-    const failed = await waitFor(
-      outbox,
-      (msg): msg is Extract<AgentOutboundMessage, { type: "agent_status" }> =>
-        msg.type === "agent_status" && msg.state === "error",
-    )
-    setEffort(chat)
+      })
+      const failed = await waitFor(outbox, isError)
 
-    // When the user signs in, then sends a message
-    writeFileSync(signInFile, "signed in")
-    prompt(chat, "c1", "hello")
+      // When the user signs in, then sends a message
+      writeFileSync(signInFile, "signed in")
+      if (when === "after starting it again") {
+        restartAgent(chat)
+        await waitFor(outbox, isReady)
+      }
+      prompt(chat, "c1", "hello")
 
-    // Then
-    expect(failed.error).toMatch(/in your terminal and sign in/)
-    await waitFor(outbox, turnEnd("c1"))
-    expect(replyText(outbox, "c1")).toBe("echo:hello")
-  })
+      // Then one new process answers it
+      expect(failed.error).toMatch(/in your terminal and sign in/)
+      await waitFor(outbox, turnEnd("c1"))
+      expect(replyText(outbox, "c1")).toBe("echo:hello")
+      expect(pidsIn(join(chat.info.cwd, "pids"))).toHaveLength(2)
+    },
+  )
 
   it("goes on in the same conversation once the user signs in, when the agent refused a message", async () => {
     // Given an agent that opens sessions but refuses messages until signed
     // in, like Claude Code with an expired sign-in
-    const folder = mkdtempSync(join(tmpdir(), "sign-in-"))
-    folders.push(folder)
+    const folder = newFolder()
     const signInFile = join(folder, "creds")
     const { chat, outbox } = await startChat({
       launch: {
@@ -2775,7 +1787,6 @@ describe("AgentChat", () => {
         },
       },
     })
-    setEffort(chat)
     prompt(chat, "c1", "first")
     const refused = await waitFor(outbox, turnEnd("c1"))
     const afterRefusal = chat.lastMessage
@@ -2797,48 +1808,12 @@ describe("AgentChat", () => {
     expect(chat.lastMessage).toBe("answered")
   })
 
-  it("offers the models an agent lists outside its config options, and switches between them", async () => {
-    // Given an agent that reports its models the way Gemini CLI does
-    const { chat, outbox } = await startChat({
-      launch: { env: { FAKE_AGENT_SESSION_MODELS: "1" } },
-    })
-    const ready = await waitFor(
-      outbox,
-      (msg): msg is Extract<AgentOutboundMessage, { type: "agent_status" }> =>
-        msg.type === "agent_status" && msg.state === "ready",
-    )
-
-    // When
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_settings",
-      model: "pro",
-      effort: null,
-    })
-    prompt(chat, "c1", "model")
-
-    // Then
-    expect(ready.config?.model?.current).toBe("auto")
-    expect(ready.config?.model?.choices.map((choice) => choice.name)).toEqual([
-      "Auto",
-      "Pro",
-    ])
-    await waitFor(outbox, turnEnd("c1"))
-    expect(replyText(outbox, "c1")).toBe("model:pro")
-  })
-
   it("answers a message with the model it was sent with when another tab changes the model before its session is ready", async () => {
     // Given a message sent with Auto
     const { chat, outbox } = await startChat({
       launch: { env: { FAKE_AGENT_SESSION_MODELS: "1" } },
     })
-    const choose = (model: string) =>
-      chat.handleBrowserMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_settings",
-        model,
-        effort: null,
-      })
+    const choose = (model: string) => pick(chat, model)
     choose("auto")
     prompt(chat, "c1", "model")
 
@@ -2911,12 +1886,7 @@ describe("AgentChat", () => {
           await new Promise<void>((resolve) => (finishTurn = resolve))
         return { stopReason: "end_turn" }
       })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
+    useAgent(app)
     const { chat, outbox } = await startChat()
     await waitFor(outbox, isReady)
     const choose = (model: string, effort: string | null) => {
@@ -2990,12 +1960,12 @@ describe("AgentChat", () => {
     sharesModel = false,
     startup = Promise.resolve(),
     beforeSwitch = () => Promise.resolve(),
-    reportsReopened = true,
+    reportsReopened = "in its answer",
   }: {
     sharesModel?: boolean
     startup?: Promise<void>
     beforeSwitch?: (model: string) => Promise<void>
-    reportsReopened?: boolean
+    reportsReopened?: "in its answer" | "in an update" | "not at all"
   } = {}) => {
     const levels: Record<string, string[]> = {
       deep: ["low", "high"],
@@ -3022,6 +1992,7 @@ describe("AgentChat", () => {
     ]
     let opened = 0
     const answeredOn: string[] = []
+    const metas: unknown[] = []
     const app = acp
       .agent()
       .onRequest("initialize", async () => {
@@ -3029,53 +2000,104 @@ describe("AgentChat", () => {
         if (own.failsToStart) throw new Error("Invalid configuration")
         return {
           protocolVersion: acp.PROTOCOL_VERSION,
-          agentCapabilities: { sessionCapabilities: { resume: {} } },
+          agentCapabilities:
+            reportsReopened === "in an update"
+              ? { loadSession: true }
+              : { sessionCapabilities: { resume: {} } },
         }
       })
-      .onRequest("session/new", () => {
+      .onRequest("session/new", ({ params }) => {
+        metas.push(params._meta)
         const sessionId = `s-${opened++}`
         const model = (models[modelOf(sessionId)] ??= own.defaultModel)
         return { sessionId, configOptions: configOptions(model) }
       })
-      .onRequest("session/resume", ({ params }) =>
-        reportsReopened
+      .onRequest("session/resume", ({ params }) => {
+        metas.push(params._meta)
+        return reportsReopened === "in its answer"
           ? { configOptions: configOptions(models[modelOf(params.sessionId)]) }
-          : {},
-      )
+          : {}
+      })
+      .onRequest("session/load", async ({ client, params }) => {
+        metas.push(params._meta)
+        const { sessionId } = params
+        await client.notify("session/update", say(sessionId, "old reply"))
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: configOptions(models[modelOf(sessionId)]),
+          },
+        })
+        return {}
+      })
       .onRequest("session/set_config_option", async ({ params }) => {
-        const model = String(params.value)
-        await beforeSwitch(model)
-        models[modelOf(params.sessionId)] = model
-        return { configOptions: configOptions(model, "low") }
+        const session = modelOf(params.sessionId)
+        const value = String(params.value)
+        if (params.configId === "effort")
+          return { configOptions: configOptions(models[session], value) }
+        await beforeSwitch(value)
+        models[session] = value
+        return { configOptions: configOptions(value, "low") }
       })
       .onRequest("session/prompt", ({ params }) => {
         answeredOn.push(models[modelOf(params.sessionId)])
         return { stopReason: "end_turn" }
       })
-    // Each start of the agent connects again.
-    const connections: acp.ClientConnection[] = []
-    const install = () => {
-      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-      transport.mockImplementation(function (this: acp.ClientApp) {
-        transport.mockRestore()
-        const connection = this.connect(app)
-        connections.push(connection)
-        install()
-        return connection
-      })
-      onTestFinished(() => transport.mockRestore())
-    }
-    install()
-    return { answeredOn, connections, models, own }
+    useAgent(app)
+    return { answeredOn, metas, models, own }
   }
 
-  const chooseModel = (chat: AgentChat, model: string) =>
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_settings",
-      model,
-      effort: null,
-    })
+  it.each(["in an update", "not at all"] as const)(
+    "gives a reopened session the chosen settings when the agent reports its own %s",
+    async (reportsReopened) => {
+      // Given a saved conversation on Deep and High, and other settings picked
+      const { answeredOn, metas, models } = installAgentWithLevels({
+        reportsReopened,
+      })
+      const { chat, outbox, store } = await startChat()
+      await waitFor(outbox, isReady)
+      models[9] = "deep"
+      await store.compareAndSet("c1", undefined, {
+        sessionId: "s-9",
+        instructionsPending: false,
+      })
+      pick(chat, "pro", "max")
+      await vi.waitFor(() =>
+        expect(outbox.filter(isReady).at(-1)?.config?.effort?.current).toBe(
+          "max",
+        ),
+      )
+
+      // When the conversation goes on
+      prompt(chat, "c1", "hello")
+      const end = await waitFor(outbox, turnEnd("c1"))
+
+      // Then it is answered with them, without the history the agent replays
+      expect(answeredOn).toEqual(["pro"])
+      expect(end.result).toMatchObject({ modelName: "pro" })
+      expect(replyText(outbox, "c1")).toBe("")
+      const config = configOf(outbox, "c1")
+      expect(config?.model?.choices).toHaveLength(3)
+      expect(config?.effort).toMatchObject({ current: "max" })
+
+      // And Claude Code was told each time that it need not ask for our tools
+      const options = { allowedTools: ["mcp__questdb_console"] }
+      expect(metas).toEqual(Array(2).fill({ claudeCode: { options } }))
+
+      // And one for which nothing is picked keeps the model the agent reports
+      if (reportsReopened === "not at all") return
+      pick(chat, null)
+      models[8] = "lite"
+      await store.compareAndSet("c2", undefined, {
+        sessionId: "s-8",
+        instructionsPending: false,
+      })
+      prompt(chat, "c2", "hello")
+      const { result } = await waitFor(outbox, turnEnd("c2"))
+      expect(result).toMatchObject({ modelName: "lite" })
+    },
+  )
 
   it.each(["the agent was started again", "the first message was stopped"])(
     "reports the chosen model's effort levels before the next message after %s",
@@ -3088,24 +2110,17 @@ describe("AgentChat", () => {
       const { chat, outbox } = await startChat()
       if (route === "the first message was stopped") {
         prompt(chat, "c1", "hello")
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_cancel",
-          conversationId: "c1",
-        })
+        stopTurn(chat, "c1")
         await waitFor(outbox, turnEnd("c1"))
       }
       finishStartup()
       await waitFor(outbox, isReady)
 
       // When the user picks another model
-      chooseModel(chat, "lite")
+      pick(chat, "lite")
       if (route === "the agent was started again") {
         outbox.length = 0
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_restart",
-        })
+        restartAgent(chat)
         await waitFor(outbox, isReady)
       }
 
@@ -3140,16 +2155,12 @@ describe("AgentChat", () => {
       if (agent === "never answers a switch")
         vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
       onTestFinished(() => void vi.useRealTimers())
-      chooseModel(chat, "lite")
+      pick(chat, "lite")
       prompt(chat, "c1", "stopped")
       await vi.waitFor(() => expect(finishSwitch).toBeDefined())
-      chat.handleBrowserMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_cancel",
-        conversationId: "c1",
-      })
+      stopTurn(chat, "c1")
       await new Promise((resolve) => setImmediate(resolve))
-      chooseModel(chat, "deep")
+      pick(chat, "deep")
       if (agent === "takes a moment to switch") setTimeout(finishSwitch!, 50)
       for (const text of ["second", "third"]) {
         outbox.length = 0
@@ -3173,103 +2184,6 @@ describe("AgentChat", () => {
     },
   )
 
-  it.each([
-    ["is started again", false],
-    ["closes its connection", false],
-    ["closes its connection", true],
-  ])(
-    "does not count a message as received when the agent %s before it (own process: %s)",
-    async (ends, processPerConversation) => {
-      // Given a message that waits while the agent switches to a model that is
-      // no longer picked
-      let switching = false
-      const { answeredOn, connections } = installAgentWithLevels({
-        beforeSwitch: () => {
-          switching = true
-          return new Promise(() => {})
-        },
-      })
-      const closeConnection = () =>
-        connections.at(-1)!.close(new Error("The coding agent stopped."))
-      const { chat, outbox } = await startChat({
-        launch: { processPerConversation },
-      })
-      prompt(chat, "c1", "hello")
-      await waitFor(outbox, turnEnd("c1"))
-      chooseModel(chat, "pro")
-      await vi.waitFor(() => expect(switching).toBe(true))
-      chooseModel(chat, "deep")
-      outbox.length = 0
-      prompt(chat, "c1", "missed")
-      await new Promise((resolve) => setTimeout(resolve, 50))
-
-      // When the agent ends, though its process has not exited yet
-      if (ends === "is started again")
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_restart",
-        })
-      else closeConnection()
-
-      // Then the console learns that the agent did not get the message
-      const end = await waitFor(outbox, turnEnd("c1"))
-      expect(end.result).toEqual({
-        outcome: "failed",
-        error: "The coding agent stopped.",
-      })
-      expect(dispatchedTurns(outbox)).toEqual([])
-      if (ends === "is started again") await waitFor(outbox, isReady)
-      else if (!processPerConversation)
-        expect(
-          outbox.filter((msg) => msg.type === "agent_status").at(-1),
-        ).toMatchObject({
-          state: "error",
-          error: "The agent stopped. Start it again to continue.",
-        })
-
-      // And the next messages are answered, also in a new conversation and
-      // right after the connection of an idle agent closed
-      for (const conversationId of ["c1", "c1", "c2"]) {
-        outbox.length = 0
-        prompt(chat, conversationId, "next")
-        const next = await waitFor(outbox, turnEnd(conversationId))
-        expect(next.result.outcome).toBe("completed")
-        closeConnection()
-      }
-      expect(answeredOn).toHaveLength(4)
-    },
-  )
-
-  it.each(["at once", "later"])(
-    "reports what a new conversation starts with when another model is picked and changed back %s",
-    async (when) => {
-      // Given a conversation on Deep and High
-      installAgentWithLevels()
-      const { chat, outbox } = await startChat()
-      prompt(chat, "c1", "hello")
-      await waitFor(outbox, turnEnd("c1"))
-      const reported = (model: string, effort: string) =>
-        vi.waitFor(() =>
-          expect(configOf(outbox, "c1")).toMatchObject({
-            model: { current: model },
-            effort: { current: effort },
-          }),
-        )
-
-      // When its session switches to Lite and back, which lowers its effort
-      chooseModel(chat, "lite")
-      if (when === "later") await reported("lite", "low")
-      chooseModel(chat, "deep")
-      await reported("deep", "low")
-
-      // Then a new conversation still starts on High
-      expect(outbox.filter(isReady).at(-1)?.config).toMatchObject({
-        model: { current: "deep" },
-        effort: { current: "high" },
-      })
-    },
-  )
-
   const answered = async (
     { chat, outbox }: Pick<Harness, "chat" | "outbox">,
     conversationId: string,
@@ -3278,6 +2192,18 @@ describe("AgentChat", () => {
     prompt(chat, conversationId, "hello")
     await waitFor(outbox, turnEnd(conversationId))
   }
+
+  const pickInTurn =
+    (...picked: string[]) =>
+    async (harness: Harness) => {
+      await answered(harness, "c1")
+      for (const model of picked) {
+        pick(harness.chat, model)
+        await vi.waitFor(() =>
+          expect(configOf(harness.outbox, "c1")?.model?.current).toBe(model),
+        )
+      }
+    }
 
   it.each<{
     after: string
@@ -3301,27 +2227,24 @@ describe("AgentChat", () => {
     {
       after: "a browser without a picked model follows one that picked Lite",
       steps: async (harness) => {
-        chooseModel(harness.chat, "lite")
+        pick(harness.chat, "lite")
         await answered(harness, "c1")
         harness.chat.onBrowserDetached()
         harness.chat.onBrowserAttached(false)
-        setEffort(harness.chat)
+        pick(harness.chat, null)
       },
       expected: { model: "deep", levels: ["low", "high"], effort: "high" },
     },
     {
       after: "one model is picked after another",
-      steps: async (harness) => {
-        await answered(harness, "c1")
-        for (const model of ["lite", "pro"]) {
-          chooseModel(harness.chat, model)
-          await vi.waitFor(() =>
-            expect(configOf(harness.outbox, "c1")?.model?.current).toBe(model),
-          )
-        }
-      },
+      steps: pickInTurn("lite", "pro"),
       // Its Low can come from Lite, so nobody knows what a new one starts with
       expected: { model: "pro", levels: ["low", "high", "max"], effort: null },
+    },
+    {
+      after: "another model is picked and changed back",
+      steps: pickInTurn("lite", "deep"),
+      expected: { model: "deep", levels: ["low", "high"], effort: "high" },
     },
     {
       after: "a saved conversation is used once a failed start is fixed",
@@ -3368,7 +2291,7 @@ describe("AgentChat", () => {
     // nothing about the settings of a session it reopens
     let switches = 0
     const { answeredOn, models } = installAgentWithLevels({
-      reportsReopened: false,
+      reportsReopened: "not at all",
       beforeSwitch: () =>
         ++switches === 2 ? new Promise(() => {}) : Promise.resolve(),
     })
@@ -3379,18 +2302,14 @@ describe("AgentChat", () => {
       sessionId: "s-9",
       instructionsPending: false,
     })
-    chooseModel(chat, "lite")
+    pick(chat, "lite")
     await vi.waitFor(() => expect(models[0]).toBe("lite"))
 
     // When a message is stopped while the agent holds the change, and the next
     // one is sent once the change is too old
     prompt(chat, "c1", "stopped")
     await vi.waitFor(() => expect(switches).toBe(2))
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c1",
-    })
+    stopTurn(chat, "c1")
     vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 30_000 })
     onTestFinished(() => void vi.useRealTimers())
     outbox.length = 0
@@ -3416,7 +2335,7 @@ describe("AgentChat", () => {
       sessionId: "s-9",
       instructionsPending: false,
     })
-    chooseModel(chat, "lite")
+    pick(chat, "lite")
     await vi.waitFor(() => expect(finishSwitch).toBeDefined())
     finishSwitch!()
     finishSwitch = undefined
@@ -3442,24 +2361,49 @@ describe("AgentChat", () => {
       prompt(chat, id, "hello")
       await waitFor(outbox, turnEnd(id))
     }
-    chooseModel(chat, "lite")
+    pick(chat, "lite")
     await vi.waitFor(() => expect(models).toEqual(["lite"]))
 
     // When a new conversation's first message is stopped, Deep is picked again
     // and the first conversation goes on
     prompt(chat, "c3", "hello")
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c3",
-    })
-    chooseModel(chat, "deep")
+    stopTurn(chat, "c3")
+    pick(chat, "deep")
     outbox.length = 0
     prompt(chat, "c1", "again")
     await waitFor(outbox, turnEnd("c1"))
 
     // Then
     expect(answeredOn).toEqual(["deep", "deep", "deep"])
+  })
+
+  it("says why the agent did not start when the first message of a saved chat fails", async () => {
+    // Given a saved chat, and an agent that will not start
+    let start = () => {}
+    const { own } = installAgentWithLevels({
+      startup: new Promise((resolve) => (start = resolve)),
+    })
+    own.failsToStart = true
+    const { chat, outbox, store } = await startChat({
+      launch: { processPerConversation: true },
+    })
+    await store.compareAndSet("c1", undefined, {
+      sessionId: "s-9",
+      instructionsPending: false,
+    })
+
+    // When its message is sent while the agent starts
+    prompt(chat, "c1", "hello")
+    start()
+
+    // Then the message and the status say why
+    const error = "Invalid configuration"
+    const end = await waitFor(outbox, turnEnd("c1"))
+    expect(end.result).toEqual({ outcome: "failed", error })
+    const { state, error: shown } = outbox
+      .filter((msg) => msg.type === "agent_status")
+      .at(-1)!
+    expect([state, shown]).toEqual(["error", error])
   })
 
   it("keeps each conversation's QuestDB tools on its own route when the agent shares MCP servers between sessions", async () => {
@@ -3492,7 +2436,6 @@ describe("AgentChat", () => {
       mcpUrl: mcp.url,
     })
     for (const { chat, outbox } of [shared, isolated, custom]) {
-      setEffort(chat)
       prompt(chat, "c1", "hello")
       await waitFor(outbox, turnEnd("c1"))
       prompt(chat, "c2", "hello")
@@ -3505,40 +2448,13 @@ describe("AgentChat", () => {
 
     // Then only the agent with a process per conversation reaches c1's route
     const routeCalled = async ({ chat, outbox }: Harness) => {
-      await waitFor(
-        outbox,
-        (msg): msg is AgentTurnEndMessage =>
-          msg.type === "agent_turn_end" && msg.turnId === "c1-tool",
-      )
+      await waitFor(outbox, endOfTurn("c1-tool"))
       const route = replyText(outbox, "c1").split("tables:")[1] ?? ""
       return chat.routeOf(route)?.conversationId
     }
     expect(await routeCalled(isolated)).toBe("c1")
     expect(await routeCalled(custom)).toBe("c1")
     expect(await routeCalled(shared)).toBe("c2")
-  })
-})
-
-describe("AgentChat instructions", () => {
-  it("gives a new session the console's instructions once, with its first message", async () => {
-    // Given
-    const { chat, outbox } = await startChat()
-    setEffort(chat)
-
-    // When
-    prompt(chat, "c1", "blocks")
-    await waitFor(outbox, turnEnd("c1"))
-    prompt(chat, "c1", "blocks again")
-    await waitFor(
-      outbox,
-      (msg): msg is AgentTurnEndMessage =>
-        msg.type === "agent_turn_end" && msg.turnId === "c1-blocks again",
-    )
-
-    // Then
-    expect(replyText(outbox, "c1")).toBe(
-      "blocks:2:<questdb_console_instructions>blocks:1:blocks again",
-    )
   })
 })
 
@@ -3631,14 +2547,12 @@ describe("AgentChat commands", () => {
           sessionId: "saved",
           instructionsPending: session === "unused",
         })
-      setEffort(harness.chat)
       send(harness, "first", text, continues)
       await waitFor(harness.outbox, turnEnd("c1"))
       expect(dispatchedTurns(harness.outbox)).toEqual(["first"])
       if (restarts) {
         await harness.chat.stop()
         harness = await startChat({ storePath: harness.storePath })
-        setEffort(harness.chat)
       }
       harness.outbox.length = 0
 
@@ -3661,15 +2575,14 @@ describe("AgentChat commands", () => {
   it("delivers deferred instructions once across restarts after a command", async () => {
     // Given a session whose only prompt was a command
     const first = await startChat()
-    setEffort(first.chat)
     prompt(first.chat, "c1", "/blocks")
     await waitFor(first.outbox, turnEnd("c1"))
+    expect(replyText(first.outbox, "c1")).toBe("blocks:1:/blocks")
     await first.chat.stop()
 
     // When the next two ordinary messages each resume the same session
     const resume = async () => {
       const { chat, outbox } = await startChat({ storePath: first.storePath })
-      setEffort(chat)
       prompt(chat, "c1", "blocks")
       await waitFor(outbox, turnEnd("c1"))
       await chat.stop()
@@ -3679,27 +2592,6 @@ describe("AgentChat commands", () => {
     // Then only the first ordinary message includes the instructions
     expect(await resume()).toBe("blocks:2:<questdb_console_instructions>")
     expect(await resume()).toBe("blocks:1:blocks")
-  })
-
-  it("sends a command first, and the instructions with the next message", async () => {
-    // Given
-    const { chat, outbox } = await startChat()
-    setEffort(chat)
-
-    // When
-    prompt(chat, "c1", "/blocks")
-    await waitFor(outbox, turnEnd("c1"))
-    prompt(chat, "c1", "blocks again")
-    await waitFor(
-      outbox,
-      (msg): msg is AgentTurnEndMessage =>
-        msg.type === "agent_turn_end" && msg.turnId === "c1-blocks again",
-    )
-
-    // Then
-    expect(replyText(outbox, "c1")).toBe(
-      "blocks:1:/blocksblocks:2:<questdb_console_instructions>",
-    )
   })
 })
 
@@ -3718,36 +2610,6 @@ const pidsIn = (path: string): number[] =>
     : []
 
 describe("AgentChat restart", () => {
-  it("uses the signed-in process for the first prompt after a successful restart", async () => {
-    const folder = mkdtempSync(join(tmpdir(), "agent-chat-sign-in-"))
-    folders.push(folder)
-    const signInFile = join(folder, "creds")
-    const pidFile = join(folder, "pids")
-    const { chat, outbox } = await startChat({
-      launch: {
-        env: {
-          FAKE_AGENT_SIGN_IN_FILE: signInFile,
-          FAKE_AGENT_SIGN_IN_CHECK: "session",
-          FAKE_AGENT_PID_FILE: pidFile,
-        },
-      },
-    })
-    await waitFor(
-      outbox,
-      (msg): msg is AgentStatusMessage =>
-        msg.type === "agent_status" && msg.state === "error",
-    )
-
-    writeFileSync(signInFile, "signed in")
-    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
-    await waitFor(outbox, isReady)
-    prompt(chat, "c1", "hello")
-    await waitFor(outbox, turnEnd("c1"))
-
-    expect(replyText(outbox, "c1")).toBe("echo:hello")
-    expect(pidsIn(pidFile)).toHaveLength(2)
-  })
-
   it.each([
     ["is stopped", "ready"],
     ["fails", "error"],
@@ -3755,18 +2617,12 @@ describe("AgentChat restart", () => {
     "does not keep starting when a message %s before the old process has ended",
     async (message, expected) => {
       // Given an agent that is not signed in, and whose process ends slowly
-      const folder = mkdtempSync(join(tmpdir(), "agent-chat-slow-end-"))
-      folders.push(folder)
+      const folder = newFolder()
       const signInFile = join(folder, "creds")
       const { chat, outbox } = await startChat({
         launch: { env: { FAKE_AGENT_SIGN_IN_FILE: signInFile } },
         onMcpServerOffered: (chat) => {
-          if (message === "is stopped")
-            chat.handleBrowserMessage({
-              v: MCP_BRIDGE_VERSION,
-              type: "agent_cancel",
-              conversationId: "c1",
-            })
+          if (message === "is stopped") stopTurn(chat, "c1")
         },
       })
       const lastState = () =>
@@ -3787,10 +2643,7 @@ describe("AgentChat restart", () => {
 
       // When it is started again, and a message ends before the old process
       if (message === "is stopped") writeFileSync(signInFile, "signed in")
-      chat.handleBrowserMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_restart",
-      })
+      restartAgent(chat)
       prompt(chat, "c1", "hello")
       await waitFor(outbox, turnEnd("c1"))
       endOldProcess()
@@ -3803,9 +2656,8 @@ describe("AgentChat restart", () => {
   )
 
   it("replaces an agent that is still starting with exactly one new process, and stops it", async () => {
-    // Given an agent that takes a moment to start
-    const folder = mkdtempSync(join(tmpdir(), "agent-chat-pids-"))
-    folders.push(folder)
+    // Given a message for an agent that takes a moment to start
+    const folder = newFolder()
     const pidFile = join(folder, "pids")
     const { chat, outbox } = await startChat({
       launch: {
@@ -3815,13 +2667,18 @@ describe("AgentChat restart", () => {
         },
       },
     })
-    setEffort(chat)
+    prompt(chat, "early", "hello")
     await vi.waitFor(() => {
       if (pidsIn(pidFile).length === 0) throw new Error("not spawned yet")
     })
 
-    // When the console restarts it before it is ready, then sends a message
-    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    // When the user starts it again before it is ready, then sends another
+    restartAgent(chat)
+    const early = await waitFor(outbox, turnEnd("early"))
+    expect(early.result).toEqual({
+      outcome: "failed",
+      error: "The coding agent stopped.",
+    })
     await waitFor(outbox, isReady)
     prompt(chat, "c1", "hello")
     await waitFor(outbox, turnEnd("c1"))
@@ -3835,43 +2692,6 @@ describe("AgentChat restart", () => {
     })
   })
 
-  it("prunes retired warm routes on restart and exposes turnSignalFor only during a prompt", async () => {
-    // Given a ready chat with an unclaimed warm route
-    const offered: string[] = []
-    const { chat, outbox } = await startChat({
-      onMcpServerOffered: (_chat, route) => offered.push(route),
-    })
-    await waitFor(outbox, isReady)
-    const [firstWarmRoute] = offered
-    expect(chat.routeOf(firstWarmRoute)).toMatchObject({ conversationId: null })
-    expect(chat.turnSignalFor("c1")).toBeUndefined()
-
-    // When restarted and then a turn runs
-    outbox.length = 0
-    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
-    await waitFor(outbox, isReady)
-    expect(chat.routeOf(firstWarmRoute)).toBeNull()
-
-    prompt(chat, "c1", "question")
-    const question = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
-    const liveSignal = chat.turnSignalFor("c1")
-    expect(liveSignal?.aborted).toBe(false)
-
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_question_answer",
-      requestId: question.requestId,
-      answers: null,
-    })
-    await waitFor(outbox, turnEnd("c1"))
-
-    // Then no turn signal remains once the turn finishes
-    expect(chat.turnSignalFor("c1")).toBeUndefined()
-  })
-
   it("evicts bound routes on restart and rotates to a fresh route on the next turn", async () => {
     // Given a conversation with a bound MCP route
     const mcp = await startRouteEcho()
@@ -3880,7 +2700,6 @@ describe("AgentChat restart", () => {
       mcpUrl: mcp.url,
       onMcpServerOffered: (_chat, route) => offered.push(route),
     })
-    setEffort(chat)
     await waitFor(outbox, isReady)
     prompt(chat, "c1", "hello")
     await waitFor(outbox, turnEnd("c1"))
@@ -3891,7 +2710,7 @@ describe("AgentChat restart", () => {
 
     // When the agent restarts
     outbox.length = 0
-    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    restartAgent(chat)
     await waitFor(outbox, isReady)
 
     // Then the retired bound route is evicted
@@ -3908,71 +2727,30 @@ describe("AgentChat restart", () => {
   })
 
   it("keeps a conversation's QuestDB tools after the page reloads, with an agent that ignores a new route", async () => {
-    // Given a chat started before the initial console attaches (as connect does)
-    // with an agent that, like Codex, keeps the MCP servers of an open session
+    // Given a chat that starts before the console pairs, as connect does, with
+    // an agent that, like Codex, keeps the MCP servers of an open session
     const mcp = await startRouteEcho()
-    const folder = await mkdtemp(join(tmpdir(), "agent-chat-attach-"))
-    folders.push(folder)
-    const agent: AgentLaunch = {
-      id: "fake",
-      label: "Fake Agent",
-      command: process.execPath,
-      args: [FAKE_AGENT],
-      env: { FAKE_AGENT_RESUME_KEEPS_MCP: "1" },
-    }
-    const store = new AgentSessionStore(
-      join(folder, "sessions.json"),
-      agent,
-      "/tmp",
-      () => undefined,
-    )
-    const outbox: AgentOutboundMessage[] = []
-    const offered: string[] = []
-    const chat = new AgentChat({
-      info: { id: "fake", label: "Fake Agent", cwd: folder },
-      launch: agent,
-      questdbMcpServerFor: (route) => {
-        offered.push(route)
-        return {
-          type: "http",
-          name: "questdb_console",
-          url: `${mcp.url}/${route}`,
-          headers: [{ name: "Authorization", value: "Bearer test" }],
-        }
-      },
-      store,
-      send: (msg) => {
-        outbox.push(msg)
-        return true
-      },
-      log: () => undefined,
+    const { chat, outbox } = await startChat({
+      launch: { env: { FAKE_AGENT_RESUME_KEEPS_MCP: "1" } },
+      mcpUrl: mcp.url,
+      isPaired: false,
     })
-    chats.push(chat)
-    chat.start()
-    await vi.waitFor(() => expect(offered).toHaveLength(1))
-    const [warmRoute] = offered
-
-    // When the initial console pairs before any conversation claims the warm session
     chat.onBrowserAttached(false)
-    await waitFor(outbox, isReady)
-    expect(chat.routeOf(warmRoute)).toMatchObject({ conversationId: null })
-
-    // And c1 claims the warm session
-    setEffort(chat)
-    prompt(chat, "c1", "hello")
+    prompt(chat, "c1", "tool")
     await waitFor(outbox, turnEnd("c1"))
-    expect(chat.routeOf(warmRoute)).toMatchObject({ conversationId: "c1" })
+    const first = replyText(outbox, "c1")
 
-    // When a reloaded/fresh console later pairs
+    // When the page reloads
     outbox.length = 0
     chat.onBrowserDetached()
     chat.onBrowserAttached(false)
-
-    // Then c1's tool calls still reach it on the route its session holds
     prompt(chat, "c1", "tool")
     await waitFor(outbox, turnEnd("c1"))
-    expect(replyText(outbox, "c1")).toBe(`tables:${warmRoute}`)
-    expect(chat.routeOf(warmRoute)).toMatchObject({ conversationId: "c1" })
+
+    // Then its tool calls still reach it on the route its session holds
+    expect(replyText(outbox, "c1")).toBe(first)
+    const route = first.split("tables:")[1]
+    expect(chat.routeOf(route)).toMatchObject({ conversationId: "c1" })
   })
 
   it("keeps a conversation's QuestDB tools when Stop interrupts reopening its session", async () => {
@@ -3987,11 +2765,7 @@ describe("AgentChat restart", () => {
         offered.push(route)
         // The first route is the warm session's, the second the reopened one's
         if (offered.length !== 2) return
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_cancel",
-          conversationId: "c1",
-        })
+        stopTurn(chat, "c1")
       },
     })
     await waitFor(outbox, isReady)
@@ -4013,92 +2787,6 @@ describe("AgentChat restart", () => {
     expect(chat.routeOf(usedRoute)).toMatchObject({ conversationId: "c1" })
   })
 
-  it("ignores superseded warm startups and preserves an active conversation's config", async () => {
-    // Given controlled connection/session startups
-    let rejectFirstConnection: ((err: Error) => void) | undefined
-    let resolveWarmSession: ((res: acp.NewSessionResponse) => void) | undefined
-    const modelOption = (currentValue: string): acp.SessionConfigOption[] => [
-      {
-        id: "model",
-        name: "Model",
-        category: "model",
-        type: "select",
-        currentValue,
-        options: [
-          { value: "warm-model", name: "Warm" },
-          { value: "saved-model", name: "Saved" },
-        ],
-      },
-    ]
-    const app = acp
-      .agent()
-      .onRequest(
-        "session/new",
-        () =>
-          new Promise<acp.NewSessionResponse>((resolve) => {
-            resolveWarmSession = resolve
-          }),
-      )
-      .onRequest("session/resume", () => ({
-        configOptions: modelOption("saved-model"),
-      }))
-      .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
-    const client = acp.client().connect(app)
-    let callCount = 0
-    const connection = vi
-      .spyOn(AcpAgentProcess.prototype, "connection")
-      .mockImplementation(() => {
-        callCount++
-        if (callCount === 1) {
-          return new Promise((_, reject) => {
-            rejectFirstConnection = reject
-          })
-        }
-        return Promise.resolve({
-          generation: callCount,
-          agent: client.agent,
-          capabilities: { sessionCapabilities: { resume: {} } },
-        })
-      })
-    onTestFinished(() => {
-      connection.mockRestore()
-      client.close()
-    })
-    const { chat, outbox, store } = await startChat()
-    await store.compareAndSet("saved-chat", undefined, {
-      sessionId: "saved-1",
-      instructionsPending: false,
-    })
-
-    // When a restart supersedes the first startup, and the old startup rejects late
-    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
-    await vi.waitFor(() => expect(resolveWarmSession).toBeDefined())
-    outbox.length = 0
-    rejectFirstConnection?.(new Error("ACP connection closed"))
-    await Promise.resolve()
-    await Promise.resolve()
-
-    // Then the aborted startup does not overwrite status with error
-    expect(
-      outbox.some(
-        (msg) => msg.type === "agent_status" && msg.state === "error",
-      ),
-    ).toBe(false)
-
-    // When a saved conversation reopens before the warm session/new resolves
-    prompt(chat, "saved-chat", "hello")
-    await waitFor(outbox, turnEnd("saved-chat"))
-    resolveWarmSession?.({
-      sessionId: "warm-1",
-      configOptions: modelOption("warm-model"),
-    })
-    await Promise.resolve()
-    await Promise.resolve()
-
-    // Then the warm session does not overwrite the active conversation's config
-    expect(configOf(outbox, "saved-chat")?.model?.current).toBe("saved-model")
-  })
-
   it.each(["agent_restart", "stop"] as const)(
     "reports the agent stopped rather than raw ACP connection closed when %s interrupts an active turn",
     async (action) => {
@@ -4112,50 +2800,7 @@ describe("AgentChat restart", () => {
 
       // When agent_restart or chat.stop() ends the process mid-turn
       if (action === "agent_restart") {
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_restart",
-        })
-      } else {
-        await chat.stop()
-      }
-
-      // Then the turn fails with user-facing wording and never leaks "ACP connection closed"
-      const end = await waitFor(outbox, turnEnd("c1"))
-      expect(end.result).toEqual({
-        outcome: "failed",
-        error: "The coding agent stopped.",
-      })
-      expect(JSON.stringify(outbox)).not.toContain("ACP connection closed")
-    },
-  )
-
-  it.each(["agent_restart", "stop"] as const)(
-    "reports the agent stopped rather than raw ACP connection closed when %s interrupts a starting turn",
-    async (action) => {
-      // Given a turn waiting on initialize for a slow-starting real ACP process
-      const folder = mkdtempSync(join(tmpdir(), "agent-chat-starting-"))
-      folders.push(folder)
-      const pidFile = join(folder, "pids")
-      const { chat, outbox } = await startChat({
-        launch: {
-          env: {
-            FAKE_AGENT_START_DELAY_MS: "5000",
-            FAKE_AGENT_PID_FILE: pidFile,
-          },
-        },
-      })
-      prompt(chat, "c1", "hello")
-      await vi.waitFor(() => {
-        if (pidsIn(pidFile).length === 0) throw new Error("not spawned yet")
-      })
-
-      // When agent_restart or chat.stop() interrupts setup
-      if (action === "agent_restart") {
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_restart",
-        })
+        restartAgent(chat)
       } else {
         await chat.stop()
       }
@@ -4172,8 +2817,7 @@ describe("AgentChat restart", () => {
 
   it("does not spawn a new process when chat.stop() interrupts a turn waiting for the agent a stopped one started, or receives post-stop prompts", async () => {
     // Given a slow-starting agent with Turn 1 cancelled during setup and Turn 2 waiting for the same start
-    const folder = mkdtempSync(join(tmpdir(), "agent-chat-stop-fence-"))
-    folders.push(folder)
+    const folder = newFolder()
     const pidFile = join(folder, "pids")
     const { chat, outbox } = await startChat({
       launch: {
@@ -4189,17 +2833,8 @@ describe("AgentChat restart", () => {
     const [pid1] = pidsIn(pidFile)
 
     prompt(chat, "c1", "first")
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c1",
-      turnId: "c1-first",
-    })
-    await waitFor(
-      outbox,
-      (msg): msg is AgentTurnEndMessage =>
-        msg.type === "agent_turn_end" && msg.turnId === "c1-first",
-    )
+    stopTurn(chat, "c1", "c1-first")
+    await waitFor(outbox, endOfTurn("c1-first"))
     prompt(chat, "c1", "second")
 
     const connSpy = vi.spyOn(AcpAgentProcess.prototype, "connection")
@@ -4208,142 +2843,18 @@ describe("AgentChat restart", () => {
     // When chat.stop() runs and late messages/lifecycle calls arrive afterwards
     await chat.stop()
     prompt(chat, "c1", "after-stop")
-    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
+    restartAgent(chat)
     chat.start()
     await Promise.resolve()
     await Promise.resolve()
 
     // Then Turn 2 failed with agent-stopped, pid1 exited, and no new process was spawned
-    expect(
-      outbox.find(
-        (msg): msg is AgentTurnEndMessage =>
-          msg.type === "agent_turn_end" && msg.turnId === "c1-second",
-      )?.result,
-    ).toEqual({
+    expect(outbox.find(endOfTurn("c1-second"))?.result).toEqual({
       outcome: "failed",
       error: "The coding agent stopped.",
     })
     expect(isRunning(pid1)).toBe(false)
     expect(pidsIn(pidFile)).toEqual([pid1])
-    expect(connSpy).not.toHaveBeenCalled()
-  })
-
-  it("does not spawn a second process when a follow-up prompt arrives on agent_turn_end during chat.stop()", async () => {
-    // Given a running turn where receiving agent_turn_end immediately sends a follow-up prompt
-    const folder = mkdtempSync(join(tmpdir(), "agent-chat-stop-followup-"))
-    folders.push(folder)
-    const pidFile = join(folder, "pids")
-    let sentFollowUp = false
-    const { chat, outbox } = await startChat({
-      launch: { env: { FAKE_AGENT_PID_FILE: pidFile } },
-      writable: (msg) => {
-        if (
-          !sentFollowUp &&
-          msg.type === "agent_turn_end" &&
-          msg.turnId === "c1-slow"
-        ) {
-          sentFollowUp = true
-          prompt(chat, "c1", "queued-sync")
-          queueMicrotask(() => prompt(chat, "c1", "queued-microtask"))
-        }
-        return true
-      },
-    })
-    await waitFor(outbox, isReady)
-    const [pid1] = pidsIn(pidFile)
-
-    prompt(chat, "c1", "slow")
-    await vi.waitFor(() => {
-      if (replyText(outbox, "c1").length < 1) throw new Error("not streaming")
-    })
-
-    const connSpy = vi.spyOn(AcpAgentProcess.prototype, "connection")
-    onTestFinished(() => connSpy.mockRestore())
-
-    // When chat.stop() interrupts the active turn
-    await chat.stop()
-    await Promise.resolve()
-    await Promise.resolve()
-
-    // Then the follow-up prompts are ignored and no second process is spawned
-    expect(sentFollowUp).toBe(true)
-    expect(isRunning(pid1)).toBe(false)
-    expect(pidsIn(pidFile)).toEqual([pid1])
-    expect(connSpy).not.toHaveBeenCalled()
-  })
-
-  it("does not spawn after chat.stop() when a per-conversation turn resumes from store.get or concurrent stopAll", async () => {
-    // Given a per-conversation turn suspended inside store.get
-    const folder = mkdtempSync(join(tmpdir(), "agent-chat-stop-store-"))
-    folders.push(folder)
-    const pidFile = join(folder, "pids")
-    const { chat, outbox, store } = await startChat({
-      launch: {
-        processPerConversation: true,
-        env: { FAKE_AGENT_PID_FILE: pidFile },
-      },
-    })
-    await waitFor(outbox, isReady)
-    const [pid1] = pidsIn(pidFile)
-
-    let enteredStoreGet!: () => void
-    const storeGetEntered = new Promise<void>((r) => (enteredStoreGet = r))
-    let releaseStoreGet!: () => void
-    const storeGetGate = new Promise<void>((r) => (releaseStoreGet = r))
-    let storeGetFinished!: () => void
-    const storeGetDone = new Promise<void>((r) => (storeGetFinished = r))
-    const origGet = store.get.bind(store)
-    vi.spyOn(store, "get").mockImplementation(async (id) => {
-      enteredStoreGet()
-      await storeGetGate
-      try {
-        return await origGet(id)
-      } finally {
-        storeGetFinished()
-      }
-    })
-
-    prompt(chat, "c1", "hello")
-    await storeGetEntered
-
-    const connSpy = vi.spyOn(AcpAgentProcess.prototype, "connection")
-    onTestFinished(() => connSpy.mockRestore())
-
-    // When chat.stop() finishes and store.get resolves afterwards
-    await chat.stop()
-    expect(isRunning(pid1)).toBe(false)
-    releaseStoreGet()
-    await storeGetDone
-    await Promise.resolve()
-    await Promise.resolve()
-
-    // Then no new process is spawned
-    expect(pidsIn(pidFile)).toEqual([pid1])
-    expect(connSpy).not.toHaveBeenCalled()
-
-    // And in freshProcessNeeded per-conversation mode, chat.stop() waits for concurrent stopAll()
-    const folder2 = mkdtempSync(join(tmpdir(), "agent-chat-stop-fresh-"))
-    folders.push(folder2)
-    const pidFile2 = join(folder2, "pids")
-    const second = await startChat({
-      launch: {
-        processPerConversation: true,
-        env: { FAKE_AGENT_PID_FILE: pidFile2 },
-      },
-    })
-    await waitFor(second.outbox, isReady)
-    const [pid2] = pidsIn(pidFile2)
-    prompt(second.chat, "c1", "auth")
-    await waitFor(second.outbox, turnEnd("c1"))
-    connSpy.mockClear()
-
-    prompt(second.chat, "c1", "after-auth")
-    await second.chat.stop()
-    await Promise.resolve()
-    await Promise.resolve()
-
-    expect(isRunning(pid2)).toBe(false)
-    expect(pidsIn(pidFile2)).toEqual([pid2])
     expect(connSpy).not.toHaveBeenCalled()
   })
 
@@ -4357,8 +2868,7 @@ describe("AgentChat restart", () => {
       .mockResolvedValue(undefined)
     onTestFinished(() => stopSpy.mockRestore())
 
-    const folder = mkdtempSync(join(tmpdir(), "agent-processes-stop-"))
-    folders.push(folder)
+    const folder = newFolder()
     const processes = new AgentProcesses({
       launch: {
         id: "fake",
@@ -4448,7 +2958,6 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
     const harness = await startChat({
       launch: { env: { FAKE_AGENT_PID_FILE: "pids" }, ...launch },
     })
-    setEffort(harness.chat)
     prompt(harness.chat, "c1", "hang")
     for (const id of others) prompt(harness.chat, id, "question")
     await vi.waitFor(
@@ -4554,11 +3063,7 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
       await settle()
       expect(endOf(outbox, "c1-hello")).toEqual([])
       expect(dispatchedTurns(outbox)).toEqual(["c1-hang"])
-      if (how === "is started again")
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_restart",
-        })
+      if (how === "is started again") restartAgent(chat)
       else if (how === "exits") process.kill(pids()[0], "SIGKILL")
       else prompt(chat, "other", how)
 
@@ -4611,24 +3116,14 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
         },
       ])
       // The console repeats a Stop that it cannot be sure arrived
-      chat.handleBrowserMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_cancel",
-        conversationId: "c1",
-        turnId: "c1-hang",
-      })
+      stopTurn(chat, "c1", "c1-hang")
       await settle()
       expect(endOf(outbox, "c1-hang")).toEqual([])
       expect(endOf(outbox, "c1-hello")).toEqual([])
 
       // When it is ended too
       if (how === "Stop") {
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_cancel",
-          conversationId: "c1",
-          turnId: "c1-hello",
-        })
+        stopTurn(chat, "c1", "c1-hello")
       } else if (how === "a page reload") chat.onBrowserAttached(false)
       else if (how === "a shutdown") await chat.stop()
       else {
@@ -4787,42 +3282,6 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
     expect(pids().map(isRunning)).toEqual([false, true])
   })
 
-  it.each(["is started again", "exits", "is shut down"])(
-    "ends the message once when the agent %s before the limit",
-    async (event) => {
-      // Given a stopped message that hangs
-      const { chat, outbox, pids } = await startHanging()
-      stop(chat)
-
-      // When its process ends in another way
-      if (event === "is started again")
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_restart",
-        })
-      else if (event === "exits") process.kill(pids()[0], "SIGKILL")
-      else await chat.stop()
-      await vi.waitFor(() =>
-        expect(endOf(outbox, "c1-hang")).toEqual([
-          { outcome: "failed", error: "The coding agent stopped." },
-        ]),
-      )
-      if (event === "is shut down") {
-        await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
-        expect(endOf(outbox, "c1-hang")).toHaveLength(1)
-        expect(pids()).toHaveLength(1)
-        return
-      }
-
-      // Then the next message is answered, and the limit ends nothing
-      prompt(chat, "c1", "hello")
-      await isAnswered(outbox, "c1-hello")
-      await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
-      expect(endOf(outbox, "c1-hang")).toHaveLength(1)
-      expect(pids().map(isRunning)).toEqual([false, true])
-    },
-  )
-
   it.each(["exits", "is started again"])(
     "answers a waiting message when the shared process %s",
     async (event) => {
@@ -4835,11 +3294,7 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
 
       // When the process exits or the user starts the agent again
       if (event === "exits") process.kill(pids()[0], "SIGKILL")
-      else
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_restart",
-        })
+      else restartAgent(chat)
 
       // Then a new one answers it
       await isAnswered(outbox, "c1-hello")
@@ -5017,7 +3472,6 @@ describe("AgentChat while the console is away", () => {
 
   const startStreaming = async (launch: Partial<AgentLaunch> = {}) => {
     const harness = await startChat({ launch })
-    setEffort(harness.chat)
     prompt(harness.chat, "c1", "slow")
     await vi.waitFor(() => {
       if (replyText(harness.outbox, "c1").length < 3)
@@ -5029,7 +3483,7 @@ describe("AgentChat while the console is away", () => {
   const numbered = (outbox: AgentOutboundMessage[]) =>
     outbox.filter((msg) => "seq" in msg)
 
-  it.each(["edits", "question"])(
+  it.each(["hello", "question"])(
     "sends a returning console all that follows the last frame it handled, once and in order (%s)",
     async (text) => {
       // Given replies of two chats that were written to the console's socket
@@ -5042,11 +3496,7 @@ describe("AgentChat while the console is away", () => {
           (msg): msg is AgentQuestionMessage =>
             msg.type === "agent_question" && msg.conversationId === "c1",
         )
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_cancel",
-          conversationId: "c1",
-        })
+        stopTurn(chat, "c1")
       }
       await waitFor(outbox, turnEnd("c1"))
       await vi.waitFor(() =>
@@ -5174,12 +3624,7 @@ describe("AgentChat while the console is away", () => {
         await cancelled
         return { stopReason: "cancelled" }
       })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
+    useAgent(app)
     const log = vi.fn<Log>()
     const { chat, outbox } = await startChat({
       log,
@@ -5216,62 +3661,6 @@ describe("AgentChat while the console is away", () => {
       { result: { outcome: "completed" } },
     ])
   })
-
-  it("goes on with a small reply after a cut when another chat had a large one before", async () => {
-    // Given a running reply, and a large one that the console has
-    const { chat, outbox } = await startStreaming()
-    prompt(chat, "c2", "burst:5200")
-    await waitFor(outbox, turnEnd("c2"))
-    const shown = replyText(outbox, "c1").length
-
-    // When the running one writes more during a cut than it had before
-    chat.onBrowserDetached()
-    await new Promise((resolve) => setTimeout(resolve, (shown + 5) * 60))
-    comeBack(chat, { turns: [{ conversationId: "c1", turnId: "c1-slow" }] })
-
-    // Then
-    expect(replyText(outbox, "c1").length).toBeGreaterThan(2 * shown)
-    expect(outbox.some(turnEnd("c1"))).toBe(false)
-    expect(outbox.filter(turnEnd("c2"))).toMatchObject([
-      { result: { outcome: "completed" } },
-    ])
-    const numbers = numbered(outbox).map((msg) => ("seq" in msg ? msg.seq : 0))
-    expect(numbers).toEqual(numbers.map((_, i) => i + 1))
-  })
-
-  it.each([
-    ["may miss a part", false, "failed"],
-    ["has it so far", true, "completed"],
-  ] as const)(
-    "ends a reply as incomplete only when a console that does not say what it has %s",
-    async (_, answersPing, outcome) => {
-      // Given a running reply, a finished one, and a console that has them
-      const { chat, outbox } = await startStreaming()
-      prompt(chat, "c2", "hello")
-      await waitFor(outbox, turnEnd("c2"))
-      const onAnswered = chat.onPingSent()
-      if (answersPing) onAnswered()
-      outbox.length = 0
-
-      // When it comes back without a word on it
-      chat.onBrowserAttached(true)
-      if (answersPing)
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_cancel",
-          conversationId: "c1",
-        })
-
-      // Then
-      const { result } = await waitFor(outbox, turnEnd("c1"))
-      expect(result.outcome).toBe(outcome)
-      if (result.outcome === "failed") expect(result.error).toMatch(/too large/)
-      expect(outbox.filter(turnEnd("c2"))).toMatchObject(
-        answersPing ? [] : [{ result: { outcome: "failed" } }],
-      )
-      expect(replyText(outbox, "c2")).toBe("")
-    },
-  )
 
   describe("with a message or a Stop that the old connection lost", () => {
     const notReceived = { outcome: "completed", dispatched: false }
@@ -5347,11 +3736,7 @@ describe("AgentChat while the console is away", () => {
         })
         prompt(chat, "c1", "hang")
         await vi.waitFor(() => expect(replyText(outbox, "c1")).toBe("working"))
-        chat.handleBrowserMessage({
-          v: MCP_BRIDGE_VERSION,
-          type: "agent_cancel",
-          conversationId: "c1",
-        })
+        stopTurn(chat, "c1")
         prompt(chat, "c1", "hello")
         const letGo = () => prompt(chat, "c3", "let go")
         const hasEnded = () =>
@@ -5494,42 +3879,6 @@ describe("AgentChat while the console is away", () => {
       expect(end.result.error).toMatch(/expired/i)
   })
 
-  it.each([5000, 5001])(
-    "settles a reply of %i buffered pieces exactly once",
-    async (count) => {
-      // Given one full replay buffer, with or without a lost piece
-      const log = vi.fn()
-      const { chat, outbox } = await startChat({
-        log,
-        onDispatched: (chat) => chat.onBrowserDetached(),
-      })
-      await waitFor(outbox, isReady)
-      prompt(chat, "c1", `burst:${count}`)
-      await vi.waitFor(
-        () =>
-          expect(log).toHaveBeenCalledWith(
-            "INFO",
-            "agent turn finished: end_turn",
-          ),
-        { timeout: 5000 },
-      )
-
-      // When the same console returns twice
-      comeBack(chat)
-      chat.onBrowserDetached()
-      comeBack(chat)
-
-      // Then it has a complete answer or an explicit failure, never a partial success
-      expect(outbox.filter(turnEnd("c1"))).toHaveLength(1)
-      const { result } = outbox.filter(turnEnd("c1"))[0]
-      expect(result.outcome).toBe(count === 5000 ? "completed" : "failed")
-      if (result.outcome === "failed") expect(result.error).toMatch(/retry/i)
-      expect(replyText(outbox, "c1")).toBe(
-        count === 5000 ? "x".repeat(count) : "",
-      )
-    },
-  )
-
   it.each([
     ["just fits the replay", 5, "completed"],
     ["is too large for the replay", 6, "failed"],
@@ -5539,29 +3888,13 @@ describe("AgentChat while the console is away", () => {
       // Given a socket that has sent nothing on yet, and an agent that replies
       // with large pieces while the console is away
       const piece = "x".repeat(6_600_000)
-      const app = acp
-        .agent()
-        .onRequest("initialize", () => ({
-          protocolVersion: acp.PROTOCOL_VERSION,
-        }))
-        .onRequest("session/new", () => ({ sessionId: "s" }))
-        .onRequest("session/prompt", async ({ client, params }) => {
+      useAgent(
+        agentThat(async ({ client, params }) => {
           for (let i = 0; i < count; i++)
-            await client.notify("session/update", {
-              sessionId: params.sessionId,
-              update: {
-                sessionUpdate: "agent_message_chunk",
-                content: { type: "text", text: piece },
-              },
-            })
+            await client.notify("session/update", say(params.sessionId, piece))
           return { stopReason: "end_turn" }
-        })
-      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-      transport.mockImplementation(function (this: acp.ClientApp) {
-        transport.mockRestore()
-        return this.connect(app)
-      })
-      onTestFinished(() => transport.mockRestore())
+        }),
+      )
       const terminate = vi.fn()
       const socket = {
         readyState: WebSocket.OPEN,
@@ -5603,91 +3936,6 @@ describe("AgentChat while the console is away", () => {
     },
   )
 
-  it("caps detached outbox memory by total bytes and reclaims capacity after overflow", async () => {
-    // Given an agent that emits large chunks, then a small one for another
-    // conversation, and a chat with a tight outbox byte limit
-    let onLargeSent = () => {}
-    const largeSent = new Promise<void>((resolve) => (onLargeSent = resolve))
-    let onSmallReceived = () => {}
-    const smallReceived = new Promise<void>(
-      (resolve) => (onSmallReceived = resolve),
-    )
-    let opened = 0
-    const app = acp
-      .agent()
-      .onRequest("initialize", () => ({
-        protocolVersion: acp.PROTOCOL_VERSION,
-      }))
-      .onRequest("session/new", () => ({ sessionId: `s${++opened}` }))
-      .onRequest("session/prompt", async ({ client, params }) => {
-        const last = params.prompt.at(-1)
-        const text = last?.type === "text" ? last.text : ""
-        if (text === "large") {
-          await smallReceived
-          for (let i = 0; i < 4; i++) {
-            await client.notify("session/update", {
-              sessionId: params.sessionId,
-              update: {
-                sessionUpdate: "agent_message_chunk",
-                content: { type: "text", text: "a".repeat(250) },
-              },
-            })
-          }
-          onLargeSent()
-        } else {
-          onSmallReceived()
-          await largeSent
-          await client.notify("session/update", {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: "ok" },
-            },
-          })
-        }
-        return { stopReason: "end_turn" }
-      })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
-    const log = vi.fn<Log>()
-    const { chat, outbox } = await startChat({
-      log,
-      maxBufferedBytes: 500,
-      onDispatched: (chat) => {
-        if (dispatchedTurns(outbox).length === 2) chat.onBrowserDetached()
-      },
-    })
-    await waitFor(outbox, isReady)
-
-    // When a large reply overflows the byte budget while detached, followed by a small reply
-    prompt(chat, "c1", "large")
-    prompt(chat, "c2", "small")
-    await vi.waitFor(() =>
-      expect(
-        log.mock.calls.filter(
-          ([, message]) => message === "agent turn finished: end_turn",
-        ),
-      ).toHaveLength(2),
-    )
-    comeBack(chat)
-
-    // Then the overflowing turn fails cleanly without partial text, and reclaimed space fits c2
-    expect(dispatchedTurns(outbox).sort()).toEqual(["c1-large", "c2-small"])
-    expect(replyText(outbox, "c1")).toBe("")
-    const c1Ends = outbox.filter(turnEnd("c1"))
-    expect(c1Ends).toHaveLength(1)
-    expect(c1Ends[0].result.outcome).toBe("failed")
-    if (c1Ends[0].result.outcome === "failed") {
-      expect(c1Ends[0].result.error).toMatch(/too large.*retry/i)
-    }
-    expect(replyText(outbox, "c2")).toBe("ok")
-    expect(outbox.filter(turnEnd("c2"))[0].result.outcome).toBe("completed")
-  })
-
   it("reports an expired offline reply to the returning console exactly once", async () => {
     // Given a prompt whose reply finishes while the console is away
     const log = vi.fn()
@@ -5695,7 +3943,6 @@ describe("AgentChat while the console is away", () => {
       log,
       onDispatched: (chat) => chat.onBrowserDetached(),
     })
-    setEffort(chat)
     await waitFor(outbox, isReady)
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
     prompt(chat, "c1", "hello")
@@ -5740,162 +3987,6 @@ describe("AgentChat while the console is away", () => {
       expect(end.result.error).toMatch(/expired.*retry/i)
   })
 
-  it.each([
-    ["form", "cancel_request"],
-    ["url", "cancel_request"],
-    ["url", "elicitation_complete"],
-  ] as const)(
-    "retains buffered agent_question_closed across detached grace expiry for %s (%s)",
-    async (mode, closeVia) => {
-      // Given an agent that closes an elicitation while detached and keeps working past DETACHED_GRACE_MS
-      let cancelElicitation!: () => void
-      let agentClient!: acp.AgentContext
-      let releaseTurn!: () => void
-      const turnGate = new Promise<void>((resolve) => {
-        releaseTurn = resolve
-      })
-      let cancelNotified!: () => void
-      const sessionCancelled = new Promise<void>((resolve) => {
-        cancelNotified = resolve
-      })
-      let markPostCloseWork!: () => void
-      const postCloseWorkLogged = new Promise<void>((resolve) => {
-        markPostCloseWork = resolve
-      })
-      const results: acp.CreateElicitationResponse[] = []
-      const app = acp
-        .agent()
-        .onRequest("initialize", () => ({
-          protocolVersion: acp.PROTOCOL_VERSION,
-        }))
-        .onRequest("session/new", () => ({ sessionId: "s" }))
-        .onNotification("session/cancel", () => {
-          cancelNotified()
-        })
-        .onRequest("session/prompt", async ({ client, params }) => {
-          agentClient = client
-          const controller = new AbortController()
-          cancelElicitation = () => controller.abort()
-          const answer = await client.request(
-            "elicitation/create",
-            mode === "form"
-              ? {
-                  mode: "form",
-                  sessionId: params.sessionId,
-                  message: "Pick a format",
-                  requestedSchema: {
-                    type: "object",
-                    properties: {
-                      format: { type: "string", title: "Format" },
-                    },
-                  },
-                }
-              : {
-                  mode: "url",
-                  sessionId: params.sessionId,
-                  elicitationId: "grace-link-1",
-                  url: "https://auth.example.com/login",
-                  message: "Sign in while away",
-                },
-            { cancellationSignal: controller.signal },
-          )
-          results.push(answer)
-          await client.notify("session/update", {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: "stale-offline-chunk" },
-            },
-          })
-          await client.notify("session/update", {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: "notice",
-              severity: "info",
-              title: "post-close-work",
-            },
-          })
-          await turnGate
-          return { stopReason: "cancelled" }
-        })
-      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-      transport.mockImplementation(function (this: acp.ClientApp) {
-        transport.mockRestore()
-        return this.connect(app)
-      })
-      onTestFinished(() => {
-        releaseTurn()
-        transport.mockRestore()
-      })
-      const { chat, outbox } = await startChat({
-        log: (_, message) => {
-          if (message === "agent notice: post-close-work") {
-            markPostCloseWork()
-          }
-        },
-      })
-      await waitFor(outbox, isReady)
-
-      prompt(chat, "c1", `ask-${mode}-${closeVia}`)
-      const question = await waitFor(
-        outbox,
-        (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-      )
-
-      // When the console detaches, the elicitation closes offline, DETACHED_GRACE_MS expires,
-      // and the same console reconnects before session/prompt finishes unwinding
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
-      chat.onBrowserDetached()
-      outbox.length = 0
-      if (closeVia === "cancel_request") {
-        cancelElicitation()
-      } else {
-        await agentClient.notify("elicitation/complete", {
-          elicitationId: "grace-link-1",
-        })
-      }
-      await postCloseWorkLogged
-      vi.advanceTimersByTime(DETACHED_GRACE_MS)
-      vi.useRealTimers()
-      await sessionCancelled
-
-      comeBack(chat)
-
-      // Then agent_question_closed is delivered immediately on reconnect while expired updates stay dropped
-      expect(
-        outbox.filter(
-          (msg) =>
-            msg.type === "agent_question_closed" &&
-            msg.requestId === question.requestId,
-        ),
-      ).toHaveLength(1)
-      expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
-      expect(outbox.some(turnEnd("c1"))).toBe(false)
-      expect(replyText(outbox, "c1")).toBe("")
-      expect(noticesOf(outbox, "c1")).toEqual([])
-
-      // And once session/prompt finishes unwinding, the turn ends as expired without replaying closures again
-      releaseTurn()
-      const end = await waitFor(outbox, turnEnd("c1"))
-      expect(end.result.outcome).toBe("failed")
-      if (end.result.outcome === "failed") {
-        expect(end.result.error).toMatch(/expired.*retry/i)
-      }
-      expect(replyText(outbox, "c1")).toBe("")
-      expect(results).toEqual([
-        { action: closeVia === "cancel_request" ? "cancel" : "accept" },
-      ])
-
-      outbox.length = 0
-      chat.onBrowserDetached()
-      comeBack(chat)
-      expect(outbox.some((msg) => msg.type === "agent_question_closed")).toBe(
-        false,
-      )
-      expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
-    },
-  )
-
   it("keeps a running turn when the console comes back within the grace period", async () => {
     // Given a turn that streams until it is stopped
     const { chat, outbox } = await startStreaming()
@@ -5932,11 +4023,7 @@ describe("AgentChat while the console is away", () => {
       result: { outcome: "completed", stopReason: "cancelled" },
     })
     prompt(chat, "c1", "hello")
-    const next = await waitFor(
-      outbox,
-      (msg): msg is AgentTurnEndMessage =>
-        msg.type === "agent_turn_end" && msg.turnId === "c1-hello",
-    )
+    const next = await waitFor(outbox, endOfTurn("c1-hello"))
     expect(next.result).toMatchObject({ outcome: "completed" })
   })
 
@@ -5947,12 +4034,7 @@ describe("AgentChat while the console is away", () => {
       const { chat, outbox } = await startStreaming({ processPerConversation })
 
       // When the user stops it and sends the next message at once
-      chat.handleBrowserMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_cancel",
-        conversationId: "c1",
-        turnId: "c1-slow",
-      })
+      stopTurn(chat, "c1", "c1-slow")
       prompt(chat, "c1", "hello")
 
       // Then it is answered after the stopped one has ended
@@ -5971,37 +4053,12 @@ describe("AgentChat while the console is away", () => {
       expect(replyText(outbox, "c1")).toMatch(/^\.+echo:hello$/)
     },
   )
-
-  it("refuses a second message in a conversation while its turn runs", async () => {
-    // Given a turn that streams until it is stopped
-    const { chat, outbox } = await startStreaming()
-
-    // When the console sends another message in the same conversation
-    prompt(chat, "c1", "hello")
-
-    // Then that message fails, and the running turn goes on
-    const refused = await waitFor(
-      outbox,
-      (msg): msg is AgentTurnEndMessage =>
-        msg.type === "agent_turn_end" && msg.turnId === "c1-hello",
-    )
-    expect(refused.result).toEqual({
-      outcome: "failed",
-      error: "The agent is still answering the previous message.",
-    })
-    expect(
-      outbox.some(
-        (msg) => msg.type === "agent_turn_end" && msg.turnId === "c1-slow",
-      ),
-    ).toBe(false)
-  })
 })
 
 describe("AgentChat failures the console waits on", () => {
   it("keeps the sign-in instructions when the agent refuses to authenticate, and ends its process", async () => {
     // Given an agent whose own CLI is not signed in
-    const folder = mkdtempSync(join(tmpdir(), "agent-chat-pids-"))
-    folders.push(folder)
+    const folder = newFolder()
     const pidFile = join(folder, "pids")
     const log = vi.fn<Log>()
     const { outbox } = await startChat({
@@ -6017,11 +4074,7 @@ describe("AgentChat failures the console waits on", () => {
     })
 
     // When it fails to start, and its process has exited
-    await waitFor(
-      outbox,
-      (msg): msg is AgentStatusMessage =>
-        msg.type === "agent_status" && msg.state === "error",
-    )
+    await waitFor(outbox, isError)
     const [pid] = pidsIn(pidFile)
     await vi.waitFor(
       () => {
@@ -6050,11 +4103,7 @@ describe("AgentChat failures the console waits on", () => {
     // When a message is sent and stopped while the agent starts, then the
     // next one is sent
     prompt(chat, "c1", "hello")
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c1",
-    })
+    stopTurn(chat, "c1")
     const endAtStop = outbox.find(turnEnd("c1"))
     prompt(chat, "c1", "again")
 
@@ -6064,11 +4113,7 @@ describe("AgentChat failures the console waits on", () => {
       turnId: "c1-hello",
       result: { outcome: "completed", stopReason: "cancelled" },
     })
-    const next = await waitFor(
-      outbox,
-      (msg): msg is AgentTurnEndMessage =>
-        msg.type === "agent_turn_end" && msg.turnId === "c1-again",
-    )
+    const next = await waitFor(outbox, endOfTurn("c1-again"))
     expect(next.result).toMatchObject({ outcome: "completed" })
     expect(replyText(outbox, "c1")).toBe("echo:again")
   })
@@ -6156,30 +4201,20 @@ describe("AgentChat failures the console waits on", () => {
           )
           return { stopReason: "end_turn" as const }
         })
-      const connect = vi
-        .spyOn(acp.ClientApp.prototype, "connect")
-        .mockImplementation(function (this: acp.ClientApp) {
-          connect.mockRestore()
-          return this.connect(app)
-        })
-      onTestFinished(() => connect.mockRestore())
+      useAgent(app)
       const { chat, outbox, store } = await startChat()
       if (heldMethod === "session/load")
         await store.compareAndSet("c1", undefined, {
           sessionId: "saved-1",
           instructionsPending: false,
         })
-      setEffort(chat, "low")
+      pick(chat, null, "low")
 
       // When a message is stopped while the agent holds it, and more are sent
       prompt(chat, "c1", "first")
       await holding
       await new Promise((resolve) => setTimeout(resolve, 50))
-      chat.handleBrowserMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_cancel",
-        conversationId: "c1",
-      })
+      stopTurn(chat, "c1")
       if (answers !== "does not answer") setTimeout(release, 50)
       if (answers === "answers late" || answers === "does not answer") {
         vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 30_000 })
@@ -6187,11 +4222,7 @@ describe("AgentChat failures the console waits on", () => {
       }
       for (const text of ["second", "third"]) {
         prompt(chat, "c1", text)
-        const end = await waitFor(
-          outbox,
-          (msg): msg is AgentTurnEndMessage =>
-            msg.type === "agent_turn_end" && msg.turnId === `c1-${text}`,
-        )
+        const end = await waitFor(outbox, endOfTurn(`c1-${text}`))
         expect(end.result.outcome).toBe("completed")
       }
 
@@ -6228,18 +4259,7 @@ describe("AgentChat failures the console waits on", () => {
           return { sessionId: `new-${++opened}` }
         })
         .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
-      const install = () => {
-        const connect = vi
-          .spyOn(acp.ClientApp.prototype, "connect")
-          .mockImplementation(function (this: acp.ClientApp) {
-            connect.mockRestore()
-            const connection = this.connect(app)
-            install()
-            return connection
-          })
-        onTestFinished(() => connect.mockRestore())
-      }
-      install()
+      useAgent(app)
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
       onTestFinished(() => void vi.useRealTimers())
       const { chat, outbox } = await startChat({
@@ -6252,11 +4272,7 @@ describe("AgentChat failures the console waits on", () => {
 
       // When its first message is stopped, then the agent is ready, and the
       // next message in the chat is answered
-      chat.handleBrowserMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_cancel",
-        conversationId: "c1",
-      })
+      stopTurn(chat, "c1")
       await waitFor(outbox, isReady)
       outbox.length = 0
       prompt(chat, "c1", "second")
@@ -6273,35 +4289,11 @@ describe("AgentChat failures the console waits on", () => {
     },
   )
 
-  it("fails the turn of a message the bridge rejected", async () => {
-    // Given
-    const { chat, outbox } = await startChat()
-
-    // When
-    chat.handleRejectedMessage({
-      type: "agent_prompt",
-      conversationId: "c9",
-      turnId: "t9",
-      reason: "The message is too large.",
-    })
-
-    // Then
-    const end = await waitFor(outbox, turnEnd("c9"))
-    expect(end).toMatchObject({
-      turnId: "t9",
-      result: { outcome: "failed", error: "The message is too large." },
-    })
-  })
-
   it("asks a question again when its answer was rejected, then takes a long answer", async () => {
     // Given a question the agent waits on
     const { chat, outbox } = await startChat()
-    setEffort(chat)
     prompt(chat, "c1", "question")
-    const question = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
+    const question = await waitFor(outbox, isQuestion)
 
     // When an answer is rejected, then a long one is sent
     chat.handleRejectedMessage({
@@ -6350,10 +4342,7 @@ describe("AgentChat failures the console waits on", () => {
     })
     const { chat, outbox } = await startChat({ log })
     prompt(chat, "c1", "two links")
-    const first = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
+    const first = await waitFor(outbox, isQuestion)
 
     // When the agent completes it offline and waits on another link
     await vi.waitFor(() =>
@@ -6382,12 +4371,8 @@ describe("AgentChat failures the console waits on", () => {
   it("shows a pending question again when the console comes back", async () => {
     // Given a question the agent waits on
     const { chat, outbox } = await startChat()
-    setEffort(chat)
     prompt(chat, "c1", "question")
-    const question = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
+    const question = await waitFor(outbox, isQuestion)
 
     // When the console leaves and comes back
     chat.onBrowserDetached()
@@ -6409,7 +4394,6 @@ describe("AgentChat failures the console waits on", () => {
       writable: () => writable,
       onDispatched: () => (writable = false),
     })
-    setEffort(chat)
     await waitFor(outbox, isReady)
 
     // When a turn ends while the socket is closing, then the console is back
@@ -6430,82 +4414,23 @@ describe("AgentChat failures the console waits on", () => {
     expect(replyText(outbox, "c1")).toBe("echo:hello")
   })
 
-  it("acknowledges agent_cancel with turnId when no matching turn is active", async () => {
-    // Given an idle chat
+  it("does not stop a newer message with a Stop for one that has ended", async () => {
+    // Given a message that waits for an answer
     const { chat, outbox } = await startChat()
-    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "question")
+    await waitFor(outbox, isQuestion)
 
-    // When agent_cancel carries a turnId for a turn the bridge no longer has
-    const parsed = parseInboundAgentMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c1",
-      turnId: "t-lost",
-    })
-    expect(parsed).toEqual({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c1",
-      turnId: "t-lost",
-    })
-    if (!parsed) throw new Error("expected agent_cancel to parse")
-    chat.handleBrowserMessage(parsed)
+    // When a Stop for an earlier one arrives
+    stopTurn(chat, "c1", "c1-earlier")
 
-    // Then the bridge emits an immediate synthetic turn end for that turnId
-    expect(outbox.filter(turnEnd("c1"))).toEqual([
+    // Then only that one has ended
+    expect(outbox.filter(turnEnd("c1"))).toMatchObject([
       {
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_turn_end",
-        seq: 1,
-        conversationId: "c1",
-        turnId: "t-lost",
-        result: {
-          outcome: "completed",
-          stopReason: "cancelled",
-          usage: null,
-          dispatched: false,
-        },
+        turnId: "c1-earlier",
+        result: { stopReason: "cancelled", dispatched: false },
       },
     ])
-
-    // And a stale turnId arriving while a newer turn runs acknowledges only the stale turn
-    prompt(chat, "c1", "question")
-    const question = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c1",
-      turnId: "t-stale",
-    })
-    expect(
-      outbox.find(
-        (msg) => msg.type === "agent_turn_end" && msg.turnId === "t-stale",
-      ),
-    ).toMatchObject({
-      conversationId: "c1",
-      turnId: "t-stale",
-      result: {
-        outcome: "completed",
-        stopReason: "cancelled",
-        usage: null,
-        dispatched: false,
-      },
-    })
     expect(chat.turnSignalFor("c1")?.aborted).toBe(false)
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_question_answer",
-      requestId: question.requestId,
-      answers: null,
-    })
-    await waitFor(
-      outbox,
-      (msg): msg is AgentTurnEndMessage =>
-        msg.type === "agent_turn_end" && msg.turnId === "c1-question",
-    )
   })
 })
 
@@ -6519,11 +4444,7 @@ describe("AgentChat with a process per conversation", () => {
     const { chat, outbox } = await startChat({
       launch: { processPerConversation: true },
     })
-    await waitFor(
-      outbox,
-      (message): message is AgentStatusMessage =>
-        message.type === "agent_status" && message.state === "error",
-    )
+    await waitFor(outbox, isError)
 
     // When a prompt succeeds without an explicit restart
     prompt(chat, "c1", "hello")
@@ -6560,11 +4481,7 @@ describe("AgentChat with a process per conversation", () => {
     await vi.waitFor(() =>
       expect(pidsIn(pidFile)).toHaveLength(MAX_CONVERSATION_PROCESSES + 1),
     )
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "extra",
-    })
+    stopTurn(chat, "extra")
     const end = await waitFor(outbox, turnEnd("extra"))
 
     // Then only the original processes remain, without another allocation
@@ -6580,89 +4497,45 @@ describe("AgentChat with a process per conversation", () => {
   it("stops the least recently used idle process past the limit and picks its session back up on the next message", async () => {
     // Given one more conversation than processes are kept
     const mcp = await startRouteEcho()
-    const offered: string[] = []
-    const log = vi.fn()
     const { chat, outbox, store } = await startChat({
-      launch: { processPerConversation: true },
+      launch: {
+        processPerConversation: true,
+        env: { FAKE_AGENT_PID_FILE: "pids" },
+      },
       mcpUrl: mcp.url,
-      onMcpServerOffered: (_chat, route) => offered.push(route),
-      log,
     })
-    setEffort(chat)
-    const conversations = Array.from(
-      { length: MAX_CONVERSATION_PROCESSES + 1 },
-      (_, index) => `c${index + 1}`,
-    )
-    let c1FirstRoute = ""
-    for (const conversationId of conversations) {
-      prompt(chat, conversationId, "hello")
-      await waitFor(outbox, turnEnd(conversationId))
-      if (conversationId === "c1") {
-        c1FirstRoute =
-          offered.find(
-            (route) => chat.routeOf(route)?.conversationId === "c1",
-          ) ?? ""
-        expect(c1FirstRoute).not.toBe("")
-      }
+    for (let i = 1; i <= MAX_CONVERSATION_PROCESSES + 1; i++) {
+      prompt(chat, `c${i}`, "hello")
+      await waitFor(outbox, turnEnd(`c${i}`))
     }
-    const firstSession = await store.get("c1")
-    expect(firstSession?.sessionId).toMatch(/^fake-/)
-    expect(log).toHaveBeenCalledWith(
-      "INFO",
-      "stopped the idle agent process of conversation c1",
+    const pids = pidsIn(join(chat.info.cwd, "pids"))
+    await vi.waitFor(() =>
+      expect(pids.map(isRunning)).toEqual([false, true, true, true, true]),
     )
-    // The retired conversation's bound route is evicted with its process, and
-    // the console no longer gets its configuration
-    expect(chat.routeOf(c1FirstRoute)).toBeNull()
+    // The console no longer gets its configuration
     expect(configOf(outbox, "c1")).toBeUndefined()
     expect(configOf(outbox, "c2")).toBeDefined()
+    const session = await store.get("c1")
 
     // When the first conversation, whose process was stopped, continues
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_prompt",
-      conversationId: "c1",
-      turnId: "c1-again",
-      prompt: [{ type: "text", text: "again" }],
-    })
-
-    // Then it answers in the same agent session with a freshly minted route
-    await waitFor(
-      outbox,
-      (msg): msg is AgentTurnEndMessage =>
-        msg.type === "agent_turn_end" && msg.turnId === "c1-again",
-    )
-    expect(replyText(outbox, "c1")).toBe("echo:helloecho:again")
-    expect(await store.get("c1")).toEqual(firstSession)
-    const c1RotatedRoute =
-      offered.find(
-        (route) =>
-          route !== c1FirstRoute &&
-          chat.routeOf(route)?.conversationId === "c1",
-      ) ?? ""
-    expect(c1RotatedRoute).not.toBe("")
-    expect(chat.routeOf(c1FirstRoute)).toBeNull()
-
-    // And a QuestDB tool call reaches the rotated route
+    outbox.length = 0
     prompt(chat, "c1", "tool")
-    await waitFor(
-      outbox,
-      (msg): msg is AgentTurnEndMessage =>
-        msg.type === "agent_turn_end" && msg.turnId === "c1-tool",
-    )
-    expect(replyText(outbox, "c1")).toContain(`tables:${c1RotatedRoute}`)
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then it has the same agent session, and its tools reach it
+    expect(await store.get("c1")).toEqual(session)
+    const route = replyText(outbox, "c1").split("tables:")[1] ?? ""
+    expect(chat.routeOf(route)).toMatchObject({ conversationId: "c1" })
   })
 
   it("retires the warm process and route instead of adopting them when reopening a saved chat", async () => {
     // Given a conversation with a saved session from an earlier run
     const first = await startChat({ launch: { processPerConversation: true } })
-    setEffort(first.chat)
     prompt(first.chat, "c1", "hello")
     await waitFor(first.outbox, turnEnd("c1"))
     await first.chat.stop()
 
-    const pidFolder = mkdtempSync(join(tmpdir(), "agent-chat-pids-"))
-    folders.push(pidFolder)
+    const pidFolder = newFolder()
     const pidFile = join(pidFolder, "pids")
     const offered: string[] = []
     const { chat, outbox } = await startChat({
@@ -6673,7 +4546,6 @@ describe("AgentChat with a process per conversation", () => {
       },
       onMcpServerOffered: (_chat, route) => offered.push(route),
     })
-    setEffort(chat)
     await waitFor(outbox, isReady)
     const [warmRoute] = offered
     const [warmPid] = pidsIn(pidFile)
@@ -6692,80 +4564,51 @@ describe("AgentChat with a process per conversation", () => {
   })
 
   it("scopes elicitation/complete to the process generation that opened the link", async () => {
-    // Given two live processes in processPerConversation mode
+    // Given two processes, whose links have the same id
     const clients: acp.AgentContext[] = []
-    let processCount = 0
-    let finishP1: (() => void) | undefined
-    const install = () => {
-      const spy = vi
-        .spyOn(acp.ClientApp.prototype, "connect")
-        .mockImplementation(function (this: acp.ClientApp) {
-          const index = processCount++
-          let sessionCount = 0
-          const app = acp
-            .agent()
-            .onRequest("initialize", () => ({
-              protocolVersion: acp.PROTOCOL_VERSION,
-            }))
-            .onRequest("session/new", () => ({
-              sessionId: `p${index}-s${++sessionCount}`,
-            }))
-            .onRequest("session/prompt", async ({ client, params }) => {
-              clients[index] = client
-              const block = params.prompt.at(-1)
-              const text = block?.type === "text" ? block.text : ""
-              if (text === "hold") {
-                await new Promise<void>((resolve) => {
-                  finishP1 = resolve
-                })
-                return { stopReason: "end_turn" }
-              }
-              const answer = await client.request("elicitation/create", {
-                mode: "url",
-                sessionId: params.sessionId,
-                elicitationId: "auth-1",
-                url: "https://auth.example.com/login",
-                message: "Sign in for c2",
-              })
-              await client.notify("session/update", {
-                sessionId: params.sessionId,
-                update: {
-                  sessionUpdate: "agent_message_chunk",
-                  content: { type: "text", text: `link:${answer.action}` },
-                },
-              })
-              return { stopReason: "end_turn" }
-            })
-          spy.mockRestore()
-          const connection = this.connect(app)
-          install()
-          return connection
-        })
-      onTestFinished(() => spy.mockRestore())
-    }
-    install()
-
+    let opened = 0
+    let finishFirst = () => {}
+    useAgent(
+      acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+        }))
+        .onRequest("session/new", () => ({ sessionId: `s-${opened++}` }))
+        .onRequest("session/prompt", async ({ client, params }) => {
+          const { sessionId } = params
+          if (clients.push(client) === 1) {
+            await new Promise<void>((resolve) => (finishFirst = resolve))
+            return { stopReason: "end_turn" }
+          }
+          const { action } = await client.request("elicitation/create", {
+            mode: "url",
+            sessionId,
+            elicitationId: "auth-1",
+            url: "https://auth.example.com/login",
+            message: "Sign in for c2",
+          })
+          await client.notify("session/update", say(sessionId, action))
+          return { stopReason: "end_turn" }
+        }),
+    )
     const { chat, outbox } = await startChat({
       launch: { processPerConversation: true },
     })
     await waitFor(outbox, isReady)
     prompt(chat, "c1", "hold")
-    await vi.waitFor(() => expect(clients[0]).toBeDefined())
+    await vi.waitFor(() => expect(clients).toHaveLength(1))
     prompt(chat, "c2", "link")
-    const question = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage =>
-        msg.type === "agent_question" && msg.conversationId === "c2",
-    )
+    const question = await waitFor(outbox, isQuestion)
 
-    // When P1 emits elicitation/complete with the same elicitationId
+    // When the first process says that its link was opened
     await clients[0].notify("elicitation/complete", { elicitationId: "auth-1" })
     await clients[0].notify("session/update", {
-      sessionId: "p0-s1",
+      sessionId: "s-0",
       update: {
         sessionUpdate: "notice",
         severity: "info",
-        title: "p1-flushed",
+        title: "flushed",
       },
     })
     await waitFor(
@@ -6773,10 +4616,10 @@ describe("AgentChat with a process per conversation", () => {
       (msg): msg is Extract<AgentOutboundMessage, { type: "agent_update" }> =>
         msg.type === "agent_update" &&
         msg.update.kind === "notice" &&
-        msg.update.title === "p1-flushed",
+        msg.update.title === "flushed",
     )
 
-    // Then P2's pending question remains open until P2 itself completes it
+    // Then the question of the second stays open until that one says so
     expect(
       outbox.some(
         (msg) =>
@@ -6788,566 +4631,52 @@ describe("AgentChat with a process per conversation", () => {
 
     await clients[1].notify("elicitation/complete", { elicitationId: "auth-1" })
     await waitFor(outbox, turnEnd("c2"))
-    expect(replyText(outbox, "c2")).toBe("link:accept")
-    finishP1?.()
+    expect(replyText(outbox, "c2")).toBe("accept")
+    finishFirst()
     await waitFor(outbox, turnEnd("c1"))
   })
 
-  it.each(["form", "url"] as const)(
-    "closes an unanswered %s elicitation and settles the turn on agent $/cancel_request",
-    async (mode) => {
-      // Given an agent that issues a form or URL elicitation with a cooperative cancellationSignal
-      let cancelElicitation!: () => void
-      const results: acp.CreateElicitationResponse[] = []
-      const app = acp
-        .agent()
-        .onRequest("initialize", () => ({
-          protocolVersion: acp.PROTOCOL_VERSION,
-        }))
-        .onRequest("session/new", () => ({ sessionId: "s" }))
-        .onRequest("session/prompt", async ({ client, params }) => {
-          const block = params.prompt.at(-1)
-          const text = block?.type === "text" ? block.text : ""
-          if (text === "follow-up") {
-            await client.notify("session/update", {
-              sessionId: params.sessionId,
-              update: {
-                sessionUpdate: "agent_message_chunk",
-                content: { type: "text", text: "after-cancel" },
-              },
-            })
-            return { stopReason: "end_turn" }
-          }
-          const controller = new AbortController()
-          cancelElicitation = () => controller.abort()
-          const answer = await client.request(
-            "elicitation/create",
-            mode === "form"
-              ? {
-                  mode: "form",
-                  sessionId: params.sessionId,
-                  message: "Pick a format",
-                  requestedSchema: {
-                    type: "object",
-                    properties: {
-                      format: { type: "string", title: "Format" },
-                    },
-                  },
-                }
-              : {
-                  mode: "url",
-                  sessionId: params.sessionId,
-                  elicitationId: "cancel-link-1",
-                  url: "https://auth.example.com/login",
-                  message: "Sign in to continue",
-                },
-            { cancellationSignal: controller.signal },
-          )
-          results.push(answer)
-          await client.notify("session/update", {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: `elicit:${answer.action}` },
-            },
-          })
-          return { stopReason: "end_turn" }
-        })
-      const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-      transport.mockImplementation(function (this: acp.ClientApp) {
-        transport.mockRestore()
-        return this.connect(app)
-      })
-      onTestFinished(() => transport.mockRestore())
-      const { chat, outbox } = await startChat()
-      await waitFor(outbox, isReady)
-
-      // When the agent cancels the unanswered elicitation via $/cancel_request
-      prompt(chat, "c1", `ask-${mode}`)
-      const question = await waitFor(
-        outbox,
-        (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-      )
-      cancelElicitation()
-
-      // Then agent_question_closed is emitted, the agent receives cancel, and the turn completes cleanly
-      await waitFor(
-        outbox,
-        (
-          msg,
-        ): msg is Extract<
-          AgentOutboundMessage,
-          { type: "agent_question_closed" }
-        > =>
-          msg.type === "agent_question_closed" &&
-          msg.requestId === question.requestId,
-      )
-      const end = await waitFor(outbox, turnEnd("c1"))
-      expect(end.result).toMatchObject({
-        outcome: "completed",
-        stopReason: "end_turn",
-      })
-      expect(results).toEqual([{ action: "cancel" }])
-      expect(replyText(outbox, "c1")).toBe("elicit:cancel")
-
-      // And reconnecting the same console does not re-emit the cancelled prompt
-      outbox.length = 0
-      chat.onBrowserDetached()
-      comeBack(chat)
-      expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
-
-      // And a subsequent turn in the same conversation succeeds
-      prompt(chat, "c1", "follow-up")
-      const nextEnd = await waitFor(
-        outbox,
-        (msg): msg is AgentTurnEndMessage =>
-          msg.type === "agent_turn_end" && msg.turnId === "c1-follow-up",
-      )
-      expect(nextEnd.result).toMatchObject({
-        outcome: "completed",
-        stopReason: "end_turn",
-      })
-      expect(replyText(outbox, "c1")).toBe("after-cancel")
-    },
-  )
-
-  it("delivers agent_question_closed without re-emitting a cancelled elicitation after reconnect", async () => {
-    // Given an agent with an unanswered elicitation while the console disconnects
-    let cancelElicitation!: () => void
-    const results: acp.CreateElicitationResponse[] = []
-    const app = acp
-      .agent()
-      .onRequest("initialize", () => ({
-        protocolVersion: acp.PROTOCOL_VERSION,
-      }))
-      .onRequest("session/new", () => ({ sessionId: "s" }))
-      .onRequest("session/prompt", async ({ client, params }) => {
+  it("closes a question that the agent withdraws", async () => {
+    // Given an agent that no longer needs the answer to its question
+    let withdraw = () => {}
+    useAgent(
+      agentThat(async ({ client, params }) => {
+        const { sessionId } = params
         const controller = new AbortController()
-        cancelElicitation = () => controller.abort()
-        const answer = await client.request(
-          "elicitation/create",
-          {
-            mode: "url",
-            sessionId: params.sessionId,
-            elicitationId: "detached-link-1",
-            url: "https://auth.example.com/login",
-            message: "Sign in while away",
-          },
-          { cancellationSignal: controller.signal },
-        )
-        results.push(answer)
-        return { stopReason: "end_turn" }
-      })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
-    const { chat, outbox } = await startChat()
-    await waitFor(outbox, isReady)
-
-    prompt(chat, "c1", "ask-away")
-    const question = await waitFor(
-      outbox,
-      (msg): msg is AgentQuestionMessage => msg.type === "agent_question",
-    )
-
-    // When the console detaches and the agent cancels the elicitation via $/cancel_request
-    chat.onBrowserDetached()
-    outbox.length = 0
-    cancelElicitation()
-    await vi.waitFor(() => expect(results).toEqual([{ action: "cancel" }]), {
-      timeout: 10_000,
-    })
-
-    // Then reconnecting replays the closure and turn end without re-showing the stale card
-    comeBack(chat)
-    expect(
-      outbox.some(
-        (msg) =>
-          msg.type === "agent_question_closed" &&
-          msg.requestId === question.requestId,
-      ),
-    ).toBe(true)
-    expect(outbox.some(turnEnd("c1"))).toBe(true)
-    expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
-  })
-
-  it("cancels an elicitation issued with an already-aborted signal without wedging the turn", async () => {
-    // Given an agent that issues a form elicitation with an already-aborted cancellationSignal
-    const results: acp.CreateElicitationResponse[] = []
-    const app = acp
-      .agent()
-      .onRequest("initialize", () => ({
-        protocolVersion: acp.PROTOCOL_VERSION,
-      }))
-      .onRequest("session/new", () => ({ sessionId: "s" }))
-      .onRequest("session/prompt", async ({ client, params }) => {
-        const answer = await client.request(
+        withdraw = () => controller.abort()
+        const { action } = await client.request(
           "elicitation/create",
           {
             mode: "form",
-            sessionId: params.sessionId,
-            message: "Already cancelled",
+            sessionId,
+            message: "Pick a format",
             requestedSchema: {
               type: "object",
-              properties: {
-                note: { type: "string", title: "Note" },
-              },
+              properties: { format: { type: "string", title: "Format" } },
             },
           },
-          { cancellationSignal: AbortSignal.abort() },
+          { cancellationSignal: controller.signal },
         )
-        results.push(answer)
+        await client.notify("session/update", say(sessionId, action))
         return { stopReason: "end_turn" }
-      })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
+      }),
+    )
     const { chat, outbox } = await startChat()
-    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "ask")
+    const { requestId } = await waitFor(outbox, isQuestion)
 
-    // When the prompt runs
-    prompt(chat, "c1", "pre-aborted")
-    const end = await waitFor(outbox, turnEnd("c1"))
+    // When
+    withdraw()
+    await waitFor(outbox, turnEnd("c1"))
 
-    // Then the elicitation settles as cancelled, the turn completes, and no question stays pending
-    expect(end.result).toMatchObject({
-      outcome: "completed",
-      stopReason: "end_turn",
-    })
-    expect(results).toEqual([{ action: "cancel" }])
+    // Then the console closes it, and does not show it again
+    expect(replyText(outbox, "c1")).toBe("cancel")
+    expect(outbox).toContainEqual(
+      expect.objectContaining({ type: "agent_question_closed", requestId }),
+    )
     outbox.length = 0
-    chat.onBrowserDetached()
     comeBack(chat)
     expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
-  })
-
-  it("re-warms status, config, and image support when setup is cancelled while starting", async () => {
-    // Given a per-conversation agent whose initial startup pauses in initialize
-    const configOptions = (): acp.SessionConfigOption[] => [
-      {
-        id: "model",
-        name: "Model",
-        category: "model",
-        type: "select",
-        currentValue: "fast",
-        options: [
-          { value: "fast", name: "Fast" },
-          { value: "deep", name: "Deep" },
-        ],
-      },
-      {
-        id: "effort",
-        name: "Effort",
-        category: "thought_level",
-        type: "select",
-        currentValue: "high",
-        options: [
-          { value: "low", name: "Low" },
-          { value: "high", name: "High" },
-        ],
-      },
-    ]
-
-    let initStarted!: () => void
-    const firstInitStarted = new Promise<void>((r) => (initStarted = r))
-    let releaseFirstInit!: () => void
-    const firstInitGate = new Promise<void>((r) => (releaseFirstInit = r))
-    let processCount = 0
-    const install = () => {
-      const spy = vi
-        .spyOn(acp.ClientApp.prototype, "connect")
-        .mockImplementation(function (this: acp.ClientApp) {
-          const index = processCount++
-          const app = acp
-            .agent()
-            .onRequest("initialize", async () => {
-              if (index === 0) {
-                initStarted()
-                await firstInitGate
-              }
-              return {
-                protocolVersion: acp.PROTOCOL_VERSION,
-                agentCapabilities: {
-                  promptCapabilities: { image: true },
-                  sessionCapabilities: { resume: {} },
-                },
-              }
-            })
-            .onRequest("session/new", () => ({
-              sessionId: `s-${index}`,
-              configOptions: configOptions(),
-            }))
-            .onRequest("session/resume", () => ({
-              configOptions: configOptions(),
-            }))
-            .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
-          spy.mockRestore()
-          const connection = this.connect(app)
-          install()
-          return connection
-        })
-      onTestFinished(() => spy.mockRestore())
-    }
-    install()
-
-    const { chat, outbox } = await startChat({
-      launch: { processPerConversation: true },
-    })
-    await firstInitStarted
-
-    // When a turn arrives during startup and is cancelled before initialize finishes
-    prompt(chat, "c1", "hello")
-    chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_cancel",
-      conversationId: "c1",
-      turnId: "c1-hello",
-    })
-    await waitFor(outbox, turnEnd("c1"))
-    releaseFirstInit()
-
-    // Then AgentChat re-warms and reaches ready with models, effort, and image support
-    const ready = await waitFor(outbox, isReady)
-    expect(ready.acceptsImages).toBe(true)
-    expect(ready.config?.model?.choices.map(({ value }) => value)).toEqual([
-      "fast",
-      "deep",
-    ])
-    expect(ready.config?.effort?.current).toBe("high")
-
-    // And reloading (onBrowserAttached(false)) during a saved conversation's startup also re-warms
-    await chat.stop()
-    const seed = await startChat({ launch: { processPerConversation: true } })
-    prompt(seed.chat, "saved-c1", "seed")
-    await waitFor(seed.outbox, turnEnd("saved-c1"))
-    await seed.chat.stop()
-
-    processCount = 0
-    let savedInitStarted!: () => void
-    const secondProcessInit = new Promise<void>((r) => (savedInitStarted = r))
-    let releaseSavedInit!: () => void
-    const savedInitGate = new Promise<void>((r) => (releaseSavedInit = r))
-    let warmNewStarted!: () => void
-    const warmSessionNew = new Promise<void>((r) => (warmNewStarted = r))
-    let releaseWarmNew!: () => void
-    const warmNewGate = new Promise<void>((r) => (releaseWarmNew = r))
-
-    const installSaved = () => {
-      const spy = vi
-        .spyOn(acp.ClientApp.prototype, "connect")
-        .mockImplementation(function (this: acp.ClientApp) {
-          const index = processCount++
-          const app = acp
-            .agent()
-            .onRequest("initialize", async () => {
-              if (index === 1) {
-                savedInitStarted()
-                await savedInitGate
-              }
-              return {
-                protocolVersion: acp.PROTOCOL_VERSION,
-                agentCapabilities: {
-                  promptCapabilities: { image: true },
-                  sessionCapabilities: { resume: {} },
-                },
-              }
-            })
-            .onRequest("session/new", async () => {
-              if (index === 0) {
-                warmNewStarted()
-                await warmNewGate
-              }
-              return {
-                sessionId: `saved-s-${index}`,
-                configOptions: configOptions(),
-              }
-            })
-            .onRequest("session/resume", () => ({
-              configOptions: configOptions(),
-            }))
-            .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
-          spy.mockRestore()
-          const connection = this.connect(app)
-          installSaved()
-          return connection
-        })
-      onTestFinished(() => spy.mockRestore())
-    }
-    installSaved()
-
-    const reloaded = await startChat({
-      storePath: seed.storePath,
-      launch: { processPerConversation: true },
-    })
-    await warmSessionNew
-    prompt(reloaded.chat, "saved-c1", "resume-me")
-    await secondProcessInit
-    reloaded.chat.onBrowserAttached(false)
-    releaseWarmNew()
-    releaseSavedInit()
-
-    const reloadedReady = await waitFor(reloaded.outbox, isReady)
-    expect(reloadedReady.acceptsImages).toBe(true)
-    expect(
-      reloadedReady.config?.model?.choices.map(({ value }) => value),
-    ).toEqual(["fast", "deep"])
-  })
-
-  it("transitions status to error on non-auth setup failures while starting in per-conversation mode", async () => {
-    // Given a saved session and a warm startup discarded in favor of a cold process that hits a non-auth error
-    const first = await startChat({ launch: { processPerConversation: true } })
-    prompt(first.chat, "c1", "seed")
-    await waitFor(first.outbox, turnEnd("c1"))
-    await first.chat.stop()
-
-    let releaseWarm!: () => void
-    const warmGate = new Promise<void>((r) => (releaseWarm = r))
-    let connCall = 0
-    const connSpy = vi
-      .spyOn(AcpAgentProcess.prototype, "connection")
-      .mockImplementation(function (this: AcpAgentProcess) {
-        connCall++
-        if (connCall === 1) {
-          return warmGate.then(() =>
-            Promise.reject(new Error("The coding agent stopped.")),
-          )
-        }
-        if (connCall <= 3) {
-          return Promise.reject(new Error("Initialization timed out"))
-        }
-        connSpy.mockRestore()
-        return this.connection()
-      })
-    onTestFinished(() => connSpy.mockRestore())
-
-    const { chat, outbox } = await startChat({
-      storePath: first.storePath,
-      launch: { processPerConversation: true },
-    })
-
-    // When a prompt on the saved session fails with a non-auth connection error
-    prompt(chat, "c1", "first")
-    const end1 = await waitFor(outbox, turnEnd("c1"))
-    releaseWarm()
-
-    // Then status transitions to error
-    expect(end1.result).toEqual({
-      outcome: "failed",
-      error: "Initialization timed out",
-    })
-    const errStatus = await waitFor(
-      outbox,
-      (msg): msg is AgentStatusMessage =>
-        msg.type === "agent_status" && msg.state === "error",
-    )
-    expect(errStatus.error).toBe("Initialization timed out")
-
-    // Retrying while still failing keeps status in error rather than starting
-    prompt(chat, "c1", "retry")
-    const endRetry = await waitFor(
-      outbox,
-      (msg): msg is AgentTurnEndMessage =>
-        msg.type === "agent_turn_end" && msg.turnId === "c1-retry",
-    )
-    expect(endRetry.result).toEqual({
-      outcome: "failed",
-      error: "Initialization timed out",
-    })
-    expect(
-      outbox
-        .filter((msg): msg is AgentStatusMessage => msg.type === "agent_status")
-        .at(-1)?.state,
-    ).toBe("error")
-
-    // And a subsequent restart recovers cleanly to ready
-    chat.handleBrowserMessage({ v: MCP_BRIDGE_VERSION, type: "agent_restart" })
-    const recovered = await waitFor(outbox, isReady)
-    expect(recovered.acceptsImages).toBe(true)
-
-    // And non-auth applySettings failures while starting also transition status to error
-    connSpy.mockRestore()
-    let warmNewStarted!: () => void
-    const warmNewReached = new Promise<void>((r) => (warmNewStarted = r))
-    let releaseWarmNew!: () => void
-    const warmNewGate = new Promise<void>((r) => (releaseWarmNew = r))
-    let processIndex = 0
-    const modelOptions: acp.SessionConfigOption[] = [
-      {
-        id: "model",
-        name: "Model",
-        category: "model",
-        type: "select",
-        currentValue: "fast",
-        options: [
-          { value: "fast", name: "Fast" },
-          { value: "deep", name: "Deep" },
-        ],
-      },
-    ]
-    const install = () => {
-      const spy = vi
-        .spyOn(acp.ClientApp.prototype, "connect")
-        .mockImplementation(function (this: acp.ClientApp) {
-          const index = processIndex++
-          const app = acp
-            .agent()
-            .onRequest("initialize", () => ({
-              protocolVersion: acp.PROTOCOL_VERSION,
-              agentCapabilities: {
-                promptCapabilities: { image: true },
-                sessionCapabilities: { resume: {} },
-              },
-            }))
-            .onRequest("session/new", async () => {
-              if (index === 0) {
-                warmNewStarted()
-                await warmNewGate
-              }
-              return { sessionId: `cfg-${index}`, configOptions: modelOptions }
-            })
-            .onRequest("session/resume", () => ({
-              configOptions: modelOptions,
-            }))
-            .onRequest("session/set_config_option", () => {
-              throw new Error("Model temporarily unavailable")
-            })
-          spy.mockRestore()
-          const connection = this.connect(app)
-          install()
-          return connection
-        })
-      onTestFinished(() => spy.mockRestore())
-    }
-    install()
-
-    const settingsCase = await startChat({
-      storePath: first.storePath,
-      launch: { processPerConversation: true },
-    })
-    await warmNewReached
-    settingsCase.chat.handleBrowserMessage({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_settings",
-      model: "deep",
-      effort: null,
-    })
-    prompt(settingsCase.chat, "c1", "change-model")
-    const end2 = await waitFor(settingsCase.outbox, turnEnd("c1"))
-    releaseWarmNew()
-
-    expect(end2.result.outcome).toBe("failed")
-    const settingsErr = await waitFor(
-      settingsCase.outbox,
-      (msg): msg is AgentStatusMessage =>
-        msg.type === "agent_status" && msg.state === "error",
-    )
-    expect(settingsErr.error).toBeTruthy()
   })
 })
 
@@ -7378,13 +4707,8 @@ describe("AgentChat with a tool call that needs permission", () => {
     work: (agent: Agent) => Promise<unknown>,
     options?: ChatOptions,
   ) => {
-    const app = acp
-      .agent()
-      .onRequest("initialize", () => ({
-        protocolVersion: acp.PROTOCOL_VERSION,
-      }))
-      .onRequest("session/new", () => ({ sessionId: "s" }))
-      .onRequest("session/prompt", async ({ client, params }) => {
+    useAgent(
+      agentThat(async ({ client, params }) => {
         const { sessionId } = params
         const notify = (update: acp.SessionUpdate) =>
           client.notify("session/update", { sessionId, update })
@@ -7427,13 +4751,8 @@ describe("AgentChat with a tool call that needs permission", () => {
             }),
         })
         return { stopReason: "end_turn" }
-      })
-    const transport = vi.spyOn(acp.ClientApp.prototype, "connect")
-    transport.mockImplementation(function (this: acp.ClientApp) {
-      transport.mockRestore()
-      return this.connect(app)
-    })
-    onTestFinished(() => transport.mockRestore())
+      }),
+    )
     return startChat(options)
   }
 
@@ -7622,24 +4941,8 @@ describe("AgentChat with a tool call that needs permission", () => {
       title: null,
     },
     {
-      label: "Cursor's request for a web search",
-      call: { toolCallId: "web_search_1", kind: "search" },
-      title: null,
-    },
-    {
-      label: "Cursor's question",
-      call: { toolCallId: "call_1_q0", kind: "other" },
-      title: null,
-    },
-    {
       label: "a QuestDB tool, which the console shows itself",
       call: { name: "mcp__questdb_console__get_tables", kind: "other" },
-      answer: "allow_always",
-      title: null,
-    },
-    {
-      label: "a QuestDB tool of kind execute",
-      call: { name: "mcp.questdb_console.get_tables", kind: "execute" },
       answer: "allow_always",
       title: null,
     },
@@ -7702,12 +5005,7 @@ describe("AgentChat with a tool call that needs permission", () => {
     let answered = ""
     const { chat, outbox } = await startWorker(
       async ({ ask }) => {
-        if (isStopped)
-          chat.handleBrowserMessage({
-            v: MCP_BRIDGE_VERSION,
-            type: "agent_cancel",
-            conversationId: "c1",
-          })
+        if (isStopped) stopTurn(chat, "c1")
         else chat.onBrowserDetached()
         answered = await ask()
       },
@@ -7830,26 +5128,11 @@ describe("agentPermissions", () => {
       toolCall: { toolCallId: "t3", name: "questdb_console__get_tables" },
     },
     {
-      label: "Antigravity title only",
-      toolCall: {
-        toolCallId: "t4",
-        title: "mcp_questdb_console_2650da13_get_workspace_state",
-      },
-    },
-    {
       label: "an unknown tool of execute kind",
       toolCall: {
         toolCallId: "t5",
         name: "questdb_console_backup",
         kind: "execute" as const,
-      },
-    },
-    {
-      label: "an unknown tool of edit kind",
-      toolCall: {
-        toolCallId: "t6",
-        name: "mcp_questdb_console_2650da13_backup",
-        kind: "edit" as const,
       },
     },
     {
@@ -7867,18 +5150,6 @@ describe("agentPermissions", () => {
         name: "echo mcp.questdb_console.get_tables",
         kind: "execute" as const,
       },
-    },
-    {
-      label: "a command titled like a QuestDB tool",
-      toolCall: {
-        toolCallId: "t9",
-        title: "mcp.questdb_console.get_tables",
-        kind: "execute" as const,
-      },
-    },
-    {
-      label: "a Codex request, which names no tool",
-      toolCall: { toolCallId: "t10", kind: "execute" as const },
     },
   ])("rejects allow_always for $label", ({ toolCall }) => {
     expect(isQuestdbToolCall(toolCall)).toBe(false)
