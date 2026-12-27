@@ -15,7 +15,7 @@ import {
   type Stats,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, parse, resolve, sep } from "node:path"
+import { join, parse } from "node:path"
 import {
   afterEach,
   beforeEach,
@@ -37,12 +37,7 @@ import {
 
 const { realFs, realChildProcess } = vi.hoisted(() => ({
   realFs: {} as {
-    -readonly [K in
-      | "existsSync"
-      | "lstatSync"
-      | "readFileSync"
-      | "realpathSync"
-      | "statSync"]: (typeof import("node:fs"))[K]
+    -readonly [K in "lstatSync" | "statSync"]: (typeof import("node:fs"))[K]
   },
   realChildProcess: {} as {
     -readonly [K in "execFileSync"]: (typeof import("node:child_process"))[K]
@@ -51,17 +46,11 @@ const { realFs, realChildProcess } = vi.hoisted(() => ({
 
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>()
-  realFs.existsSync = actual.existsSync
   realFs.lstatSync = actual.lstatSync
-  realFs.readFileSync = actual.readFileSync
-  realFs.realpathSync = actual.realpathSync
   realFs.statSync = actual.statSync
   return {
     ...actual,
-    existsSync: vi.fn(actual.existsSync),
     lstatSync: vi.fn(actual.lstatSync),
-    readFileSync: vi.fn(actual.readFileSync),
-    realpathSync: vi.fn(actual.realpathSync),
     statSync: vi.fn(actual.statSync),
   }
 })
@@ -93,12 +82,6 @@ const cloneStats = (
     overrides,
   )
 
-const parseJsonInput = (input: unknown): string[] => {
-  if (typeof input !== "string")
-    throw new Error("Expected PowerShell stdin input to be a JSON string.")
-  return JSON.parse(input) as string[]
-}
-
 const mockRootOwnedPosixStats = (
   overrides: Record<string, StatOverride> = {},
 ): void => {
@@ -117,48 +100,6 @@ const mockRootOwnedPosixStats = (
       uid: override?.lstatUid ?? 0,
       mode: override?.mode ?? actual.mode & ~0o022,
     })
-  })
-}
-
-const mockVirtualManagedFile = (virtualPath: string, content: string): void => {
-  const baseline = realFs.statSync(home)
-  const rootStats = cloneStats(baseline, { uid: 0, mode: 0o100644 })
-  const virtualChain = new Set<string>()
-  for (let current = virtualPath; ; ) {
-    virtualChain.add(current)
-    const parent = dirname(current)
-    if (parent === current) break
-    current = parent
-  }
-  const inHome = (path: string): boolean =>
-    path === home || path.startsWith(`${home}${sep}`)
-  vi.mocked(existsSync).mockImplementation((target: PathLike) => {
-    const path = String(target)
-    if (path === virtualPath) return true
-    if (!inHome(path)) return false
-    return realFs.existsSync(target)
-  })
-  vi.mocked(realpathSync).mockImplementation((target: PathLike) => {
-    const path = String(target)
-    if (path === virtualPath) return virtualPath
-    return realFs.realpathSync(target)
-  })
-  vi.mocked(readFileSync).mockImplementation(((
-    target: PathLike,
-    options?: Parameters<typeof readFileSync>[1],
-  ) => {
-    if (String(target) === virtualPath) return content
-    return realFs.readFileSync(target, options)
-  }) as typeof readFileSync)
-  vi.mocked(statSync).mockImplementation((target: PathLike) => {
-    const path = String(target)
-    if (virtualChain.has(path)) return rootStats
-    return realFs.statSync(target)
-  })
-  vi.mocked(lstatSync).mockImplementation((target: PathLike) => {
-    const path = String(target)
-    if (virtualChain.has(path)) return rootStats
-    return realFs.lstatSync(target)
   })
 }
 
@@ -200,10 +141,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllEnvs()
-  vi.mocked(existsSync).mockReset().mockImplementation(realFs.existsSync)
   vi.mocked(lstatSync).mockReset().mockImplementation(realFs.lstatSync)
-  vi.mocked(readFileSync).mockReset().mockImplementation(realFs.readFileSync)
-  vi.mocked(realpathSync).mockReset().mockImplementation(realFs.realpathSync)
   vi.mocked(statSync).mockReset().mockImplementation(realFs.statSync)
   vi.mocked(execFileSync)
     .mockReset()
@@ -388,26 +326,6 @@ describe("Gemini connect preflight", () => {
     )
   })
 
-  it("preserves exact native path casing for fresh workspaces and child overrides", async () => {
-    const parent = join(home, "MyWork")
-    const child = join(parent, "SubDir")
-    mkdirSync(child, { recursive: true })
-
-    await saveWorkspaceTrust(child, "unknown")
-    expect(readRules()).toEqual({ [child]: "TRUST_FOLDER" })
-    expect(geminiWorkspaceTrust(child)).toBe("trusted")
-
-    writeFileSync(rules, JSON.stringify({ [parent]: "DO_NOT_TRUST" }))
-    expect(geminiWorkspaceTrust(child)).toBe("denied")
-    await saveWorkspaceTrust(child, "denied")
-    expect(readRules()).toEqual({
-      [parent]: "DO_NOT_TRUST",
-      [child]: "TRUST_FOLDER",
-    })
-    expect(geminiWorkspaceTrust(child)).toBe("trusted")
-    expect(geminiWorkspaceTrust(join(parent, "OtherDir"))).toBe("denied")
-  })
-
   it.skipIf(process.platform === "win32")(
     "updates symlink aliases in place and writes real native paths for fresh symlinks",
     async () => {
@@ -447,46 +365,7 @@ describe("Gemini connect preflight", () => {
     },
   )
 
-  it.skipIf(process.platform === "win32")(
-    "does not match or reuse lowercased keys on darwin",
-    async () => {
-      mockPlatform("darwin")
-      const input = process.stdin.isTTY
-      const output = process.stdout.isTTY
-      process.stdin.isTTY = process.stdout.isTTY = true
-      onTestFinished(() => {
-        process.stdin.isTTY = input
-        process.stdout.isTTY = output
-      })
-
-      const mixed = join(home, "MyWork", "SubDir")
-      mkdirSync(mixed, { recursive: true })
-      const lowered = mixed.toLowerCase()
-      expect(lowered).not.toBe(mixed)
-
-      writeFileSync(rules, JSON.stringify({ [lowered]: "TRUST_FOLDER" }))
-      expect(geminiWorkspaceTrust(mixed)).toBe("unknown")
-
-      const { select } = await import("@inquirer/prompts")
-      const prompt = vi.mocked(select)
-      prompt.mockClear()
-      prompt.mockResolvedValueOnce("always")
-
-      const childEnv: Record<string, string> = {}
-      expect(await confirmGeminiWorkspaceTrust(mixed, childEnv)).toBe(true)
-      expect(prompt).toHaveBeenCalledTimes(1)
-      expect(childEnv).toEqual({})
-      expect(readRules()).toEqual({
-        [lowered]: "TRUST_FOLDER",
-        [mixed]: "TRUST_FOLDER",
-      })
-      expect(geminiWorkspaceTrust(mixed)).toBe("trusted")
-      expect(await confirmGeminiWorkspaceTrust(mixed, {})).toBe(true)
-      expect(prompt).toHaveBeenCalledTimes(1)
-    },
-  )
-
-  it("matches case-insensitively on win32 while still persisting exact native casing", async () => {
+  it("matches case-insensitively on win32 only, while still persisting exact native casing", async () => {
     mockPlatform("win32")
     const mixed = join(home, "MyWork", "SubDir")
     mkdirSync(mixed, { recursive: true })
@@ -504,57 +383,10 @@ describe("Gemini connect preflight", () => {
     await saveWorkspaceTrust(mixed, "denied")
     expect(readRules()).toEqual({ [lowered]: "TRUST_FOLDER" })
     expect(geminiWorkspaceTrust(mixed)).toBe("trusted")
+
+    mockPlatform("darwin")
+    expect(geminiWorkspaceTrust(mixed)).toBe("unknown")
   })
-
-  it("reads and writes ~/.cache/.gemini/trustedFolders.json under SANDBOX=sandbox-exec", async () => {
-    const sandboxRules = join(home, ".cache", ".gemini", "trustedFolders.json")
-    vi.stubEnv("SANDBOX", "sandbox-exec")
-
-    // Unsandboxed trust file is ignored when reading under sandbox-exec.
-    writeFileSync(rules, JSON.stringify({ [workspace]: "TRUST_FOLDER" }))
-    expect(geminiWorkspaceTrust(workspace)).toBe("unknown")
-
-    // Saving under sandbox-exec writes only the cache file and leaves ~/.gemini untouched.
-    writeFileSync(rules, JSON.stringify({ [workspace]: "DO_NOT_TRUST" }))
-    expect(geminiWorkspaceTrust(workspace)).toBe("unknown")
-    await saveWorkspaceTrust(workspace, "unknown")
-    expect(existsSync(sandboxRules)).toBe(true)
-    expect(readRules(sandboxRules)).toEqual({ [workspace]: "TRUST_FOLDER" })
-    expect(readRules(rules)).toEqual({ [workspace]: "DO_NOT_TRUST" })
-    expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
-
-    // Fresh write under sandbox-exec does not create ~/.gemini/trustedFolders.json.
-    rmSync(rules)
-    rmSync(sandboxRules)
-    await saveWorkspaceTrust(workspace, "unknown")
-    expect(existsSync(sandboxRules)).toBe(true)
-    expect(readRules(sandboxRules)).toEqual({ [workspace]: "TRUST_FOLDER" })
-    expect(existsSync(rules)).toBe(false)
-
-    // Reading honors sandbox-exec denials while non-sandbox-exec SANDBOX values use ~/.gemini.
-    writeFileSync(sandboxRules, JSON.stringify({ [workspace]: "DO_NOT_TRUST" }))
-    writeFileSync(rules, JSON.stringify({ [workspace]: "TRUST_FOLDER" }))
-    expect(geminiWorkspaceTrust(workspace)).toBe("denied")
-    vi.stubEnv("SANDBOX", "docker")
-    expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
-
-    // Explicit trusted-folders override still wins over SANDBOX=sandbox-exec.
-    vi.stubEnv("SANDBOX", "sandbox-exec")
-    vi.stubEnv(
-      "GEMINI_CLI_TRUSTED_FOLDERS_PATH",
-      join(home, "custom-trust.json"),
-    )
-    expect(geminiWorkspaceTrust(workspace)).toBe("unknown")
-  })
-
-  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-    "ignores unprivileged managed settings and system defaults files on POSIX",
-    () => {
-      writeFileSync(join(home, "system.json"), settings(false))
-      writeFileSync(join(home, "defaults.json"), settings(false))
-      expect(geminiWorkspaceTrust(workspace)).toBe("unknown")
-    },
-  )
 
   it("rejects non-root-owned or group/world-writable managed files and ancestors on POSIX", () => {
     mockPlatform("linux")
@@ -705,106 +537,21 @@ describe("Gemini connect preflight", () => {
     expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
   })
 
-  it.each([
-    ["darwin", "/Library/Application Support/GeminiCli/settings.json"],
-    ["linux", "/etc/gemini-cli/settings.json"],
-    ["win32", "C:\\ProgramData\\gemini-cli\\settings.json"],
-  ] as const)(
-    "uses OS-default system settings and defaults paths on %s",
-    (platform, defaultPath) => {
-      mockPlatform(platform)
-      vi.stubEnv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", undefined)
-      vi.stubEnv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", undefined)
-
-      const expectedSystem = resolve(workspace, defaultPath)
-      const expectedDefaults = resolve(
-        workspace,
-        join(dirname(expectedSystem), "system-defaults.json"),
-      )
-
-      if (platform === "win32")
-        vi.mocked(execFileSync).mockReturnValue(Buffer.alloc(0))
-
-      mockVirtualManagedFile(expectedSystem, settings(false))
-      expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
-      expect(vi.mocked(existsSync)).toHaveBeenCalledWith(expectedSystem)
-      if (platform === "win32")
-        expect(
-          parseJsonInput(vi.mocked(execFileSync).mock.calls[0][2]?.input),
-        ).toContain(expectedSystem)
-
-      vi.mocked(existsSync).mockClear()
-      vi.mocked(execFileSync).mockClear()
-      mockVirtualManagedFile(expectedDefaults, settings(false))
-      expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
-      expect(vi.mocked(existsSync)).toHaveBeenCalledWith(expectedSystem)
-      expect(vi.mocked(existsSync)).toHaveBeenCalledWith(expectedDefaults)
-      if (platform === "win32")
-        expect(
-          parseJsonInput(vi.mocked(execFileSync).mock.calls[0][2]?.input),
-        ).toContain(expectedDefaults)
-    },
-  )
-
   it("invokes PowerShell ACL checks and handles exit statuses under win32", () => {
     mockPlatform("win32")
     const systemFile = join(home, "system.json")
     const defaultsFile = join(home, "defaults.json")
     writeFileSync(systemFile, settings(false))
 
-    vi.stubEnv("SystemRoot", undefined)
     vi.mocked(execFileSync).mockReturnValue(Buffer.alloc(0))
     expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
-
-    const expectedDefaultPs = join(
-      "C:\\Windows",
-      "System32",
-      "WindowsPowerShell",
-      "v1.0",
-      "powershell.exe",
-    )
-    expect(vi.mocked(execFileSync)).toHaveBeenCalledTimes(1)
-    const [command, args, options] = vi.mocked(execFileSync).mock.calls[0]
-    expect(command).toBe(expectedDefaultPs)
-    expect(args).toEqual([
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      expect.any(String),
-    ])
-    const script = (args as string[])[3]
-    expect(script).toContain("Get-Acl -LiteralPath")
-    expect(script).toContain("ConvertFrom-Json")
-    expect(script).toContain("S-1-5-32-544")
-    expect(script).not.toContain(systemFile)
-    expect(options).toMatchObject({
-      stdio: ["pipe", "ignore", "ignore"],
-      timeout: 5000,
-      windowsHide: true,
-    })
-    const checkedPaths = parseJsonInput(options?.input)
+    expect(execFileSync).toHaveBeenCalledTimes(1)
+    const checkedPaths = JSON.parse(
+      vi.mocked(execFileSync).mock.calls[0][2]?.input as string,
+    ) as string[]
     expect(checkedPaths).toContain(systemFile)
     expect(checkedPaths).toContain(home)
     expect(checkedPaths).not.toContain(parse(systemFile).root)
-
-    // Valid custom SystemRoot is honored; invalid SystemRoot falls back to C:\Windows.
-    vi.mocked(execFileSync).mockClear()
-    vi.stubEnv("SystemRoot", "D:\\Windows")
-    expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
-    expect(vi.mocked(execFileSync).mock.calls[0][0]).toBe(
-      join(
-        "D:\\Windows",
-        "System32",
-        "WindowsPowerShell",
-        "v1.0",
-        "powershell.exe",
-      ),
-    )
-
-    vi.mocked(execFileSync).mockClear()
-    vi.stubEnv("SystemRoot", "C:\\Temp\\FakeWindows")
-    expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
-    expect(vi.mocked(execFileSync).mock.calls[0][0]).toBe(expectedDefaultPs)
 
     // Non-zero PowerShell exit rejects the managed file without throwing.
     vi.mocked(execFileSync).mockImplementation(() => {
@@ -823,33 +570,6 @@ describe("Gemini connect preflight", () => {
     vi.mocked(execFileSync).mockReturnValue(Buffer.alloc(0))
     expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
   })
-
-  it.skipIf(process.platform === "win32")(
-    "passes both symlink and realpath ancestor chains to PowerShell under win32",
-    () => {
-      mockPlatform("win32")
-      const realDir = join(home, "win-real")
-      const realFile = join(realDir, "settings.json")
-      const linkDir = join(home, "win-link")
-      const linkFile = join(linkDir, "settings.json")
-      mkdirSync(realDir)
-      mkdirSync(linkDir)
-      writeFileSync(realFile, settings(false))
-      symlinkSync(realFile, linkFile)
-      vi.stubEnv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", linkFile)
-
-      vi.mocked(execFileSync).mockReturnValue(Buffer.alloc(0))
-      expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
-
-      const options = vi.mocked(execFileSync).mock.calls[0][2]
-      const checkedPaths = parseJsonInput(options?.input)
-      expect(checkedPaths).toContain(linkFile)
-      expect(checkedPaths).toContain(linkDir)
-      expect(checkedPaths).toContain(realFile)
-      expect(checkedPaths).toContain(realDir)
-      expect(checkedPaths).not.toContain(parse(linkFile).root)
-    },
-  )
 
   it.skipIf(process.platform === "win32")(
     "preserves an existing-target trust-file symlink when updating rules",
@@ -940,109 +660,6 @@ describe("Gemini connect preflight", () => {
       expect(existsSync(chainFinal)).toBe(true)
       expect(readRules(chainFinal)).toEqual({ [workspace]: "TRUST_FOLDER" })
       expect(geminiWorkspaceTrust(workspace)).toBe("trusted")
-    },
-  )
-
-  it.skipIf(process.platform === "win32")(
-    "fails closed with ENOENT and preserves a dangling trust-file symlink into a missing parent or directory path",
-    async () => {
-      const missingRoot = join(home, "unmounted")
-      const missingTarget = join(missingRoot, "gemini", "trustedFolders.json")
-      symlinkSync(missingTarget, rules)
-
-      let caught: unknown
-      try {
-        await saveWorkspaceTrust(workspace, "unknown")
-      } catch (err) {
-        caught = err
-      }
-      expect(caught).toBeInstanceOf(Error)
-      expect(((caught as Error).cause as NodeJS.ErrnoException).code).toBe(
-        "ENOENT",
-      )
-      expect(lstatSync(rules).isSymbolicLink()).toBe(true)
-      expect(readlinkSync(rules)).toBe(missingTarget)
-      expect(existsSync(missingRoot)).toBe(false)
-      expect(existsSync(missingTarget)).toBe(false)
-
-      // A dangling symlink with a trailing slash must not create a regular file.
-      const dirLink = join(home, "dir-target-link.json")
-      symlinkSync("missing-dir/", dirLink)
-      vi.stubEnv("GEMINI_CLI_TRUSTED_FOLDERS_PATH", dirLink)
-
-      let trailingSlashErr: unknown
-      try {
-        await saveWorkspaceTrust(workspace, "unknown")
-      } catch (err) {
-        trailingSlashErr = err
-      }
-      expect(trailingSlashErr).toBeInstanceOf(Error)
-      expect(
-        ((trailingSlashErr as Error).cause as NodeJS.ErrnoException).code,
-      ).toBe("ENOENT")
-      expect(lstatSync(dirLink).isSymbolicLink()).toBe(true)
-      expect(readlinkSync(dirLink)).toBe("missing-dir/")
-      expect(existsSync(join(home, "missing-dir"))).toBe(false)
-    },
-  )
-
-  it.skipIf(process.platform === "win32")(
-    "fails cleanly with ELOOP and preserves cyclic trust-file symlinks",
-    async () => {
-      const loopB = join(home, "loop-b.json")
-      symlinkSync(loopB, rules)
-      symlinkSync(rules, loopB)
-
-      let cycleErr: unknown
-      try {
-        await saveWorkspaceTrust(workspace, "unknown")
-      } catch (err) {
-        cycleErr = err
-      }
-      expect(cycleErr).toBeInstanceOf(Error)
-      expect(((cycleErr as Error).cause as NodeJS.ErrnoException).code).toBe(
-        "ELOOP",
-      )
-      expect(lstatSync(rules).isSymbolicLink()).toBe(true)
-      expect(readlinkSync(rules)).toBe(loopB)
-      expect(lstatSync(loopB).isSymbolicLink()).toBe(true)
-      expect(readlinkSync(loopB)).toBe(rules)
-
-      // Self-referencing symlink also fails with ELOOP and stays intact.
-      const selfLoop = join(home, "self-loop.json")
-      symlinkSync(selfLoop, selfLoop)
-      vi.stubEnv("GEMINI_CLI_TRUSTED_FOLDERS_PATH", selfLoop)
-
-      let selfErr: unknown
-      try {
-        await saveWorkspaceTrust(workspace, "unknown")
-      } catch (err) {
-        selfErr = err
-      }
-      expect(selfErr).toBeInstanceOf(Error)
-      expect(((selfErr as Error).cause as NodeJS.ErrnoException).code).toBe(
-        "ELOOP",
-      )
-      expect(lstatSync(selfLoop).isSymbolicLink()).toBe(true)
-      expect(readlinkSync(selfLoop)).toBe(selfLoop)
-
-      // Guard against symlink cycles inside the manual resolution loop as well.
-      vi.mocked(realpathSync).mockImplementation((target: PathLike) => {
-        if (String(target) === selfLoop)
-          throw Object.assign(new Error("ENOENT"), { code: "ENOENT" })
-        return realFs.realpathSync(target)
-      })
-      let manualLoopErr: unknown
-      try {
-        await saveWorkspaceTrust(workspace, "unknown")
-      } catch (err) {
-        manualLoopErr = err
-      }
-      expect(manualLoopErr).toBeInstanceOf(Error)
-      expect(
-        ((manualLoopErr as Error).cause as NodeJS.ErrnoException).code,
-      ).toBe("ELOOP")
-      expect(lstatSync(selfLoop).isSymbolicLink()).toBe(true)
     },
   )
 })

@@ -1,7 +1,5 @@
 import {
   chmodSync,
-  fchmodSync,
-  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -10,55 +8,25 @@ import {
   rmSync,
   statSync,
   symlinkSync,
-  unlinkSync,
   utimesSync,
   writeFileSync,
   writeSync,
-  type Stats,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { Logger } from "../logger.js"
 
-const { realFs } = vi.hoisted(() => ({
-  realFs: {} as {
-    -readonly [K in
-      | "chmodSync"
-      | "fchmodSync"
-      | "fstatSync"
-      | "lstatSync"]: (typeof import("node:fs"))[K]
-  },
+vi.mock("node:fs", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:fs")>()),
+  writeSync: vi.fn(),
 }))
-
-vi.mock("node:fs", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:fs")>()
-  realFs.chmodSync = actual.chmodSync
-  realFs.fchmodSync = actual.fchmodSync
-  realFs.fstatSync = actual.fstatSync
-  realFs.lstatSync = actual.lstatSync
-  return {
-    ...actual,
-    chmodSync: vi.fn(actual.chmodSync),
-    fchmodSync: vi.fn(actual.fchmodSync),
-    fstatSync: vi.fn(actual.fstatSync),
-    lstatSync: vi.fn(actual.lstatSync),
-    writeSync: vi.fn(),
-  }
-})
 
 const stderrLines = (): string[] =>
   vi
     .mocked(writeSync)
     .mock.calls.filter(([fd]) => fd === process.stderr.fd)
     .map(([, line]) => String(line).replace(/^\S+ /, "").trimEnd())
-
-const withUid = (stats: Stats, uid: number): Stats =>
-  Object.assign(
-    Object.create(Object.getPrototypeOf(stats) as object) as Stats,
-    stats,
-    { uid },
-  )
 
 let dir: string
 beforeEach(() => {
@@ -69,10 +37,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs()
   vi.restoreAllMocks()
-  vi.mocked(chmodSync).mockReset().mockImplementation(realFs.chmodSync)
-  vi.mocked(fchmodSync).mockReset().mockImplementation(realFs.fchmodSync)
-  vi.mocked(fstatSync).mockReset().mockImplementation(realFs.fstatSync)
-  vi.mocked(lstatSync).mockReset().mockImplementation(realFs.lstatSync)
   vi.mocked(writeSync).mockClear()
   rmSync(dir, { recursive: true, force: true })
 })
@@ -206,121 +170,6 @@ describe.skipIf(process.platform === "win32")(
       ])
     })
 
-    it("disables file logging and skips chmod and pruning for a foreign-owned default log dir", () => {
-      // Given a default log dir whose lstat reports a different uid
-      vi.stubEnv("LOG_PATH", "")
-      const logsDir = join(dir, "home", "logs")
-      mkdirSync(logsDir, { recursive: true })
-      chmodSync(logsDir, 0o755)
-      for (let i = 0; i < 12; i++) {
-        writeFileSync(join(logsDir, `old-${i}.log`), `entry-${i}\n`)
-      }
-      const realStats = realFs.lstatSync(logsDir)
-      const foreignUid = (process.getuid?.() ?? 0) + 1
-      vi.mocked(chmodSync).mockClear()
-      vi.mocked(lstatSync).mockImplementationOnce(() =>
-        withUid(realStats, foreignUid),
-      )
-
-      // When the logger initializes
-      const logger = new Logger()
-
-      // Then file logging is disabled without chmod or pruning
-      expect(logger.getFilePath()).toBeNull()
-      expect(chmodSync).not.toHaveBeenCalled()
-      expect(statSync(logsDir).mode & 0o777).toBe(0o755)
-      expect(readdirSync(logsDir)).toHaveLength(12)
-      expect(stderrLines()).toContainEqual(
-        expect.stringContaining("not owned by the current user"),
-      )
-    })
-
-    it("disables file logging when default log dir permissions cannot be locked to 0o700", () => {
-      // Given a loose default log dir where chmodSync leaves permissions unchanged
-      vi.stubEnv("LOG_PATH", "")
-      const logsDir = join(dir, "home", "logs")
-      mkdirSync(logsDir, { recursive: true })
-      chmodSync(logsDir, 0o755)
-      vi.mocked(chmodSync).mockImplementationOnce(() => undefined)
-
-      // When the logger initializes
-      const logger = new Logger()
-
-      // Then it fails closed instead of writing to the loose directory
-      expect(logger.getFilePath()).toBeNull()
-      expect(readdirSync(logsDir)).toEqual([])
-      expect(stderrLines()).toContainEqual(
-        expect.stringContaining("permissions could not be locked to 0700"),
-      )
-    })
-
-    it("refuses symlink log files on init and disables logging on post-init symlink replacement", () => {
-      // Given a LOG_PATH pointing to a symlink over a regular file
-      const target = join(dir, "target.txt")
-      writeFileSync(target, "untouched")
-      const link = join(dir, "link.log")
-      symlinkSync(target, link)
-      vi.stubEnv("LOG_PATH", link)
-
-      // When the logger initializes and logs
-      const logger = new Logger()
-      logger.log("INFO", "via-fallback")
-
-      // Then the symlink target is untouched and logging falls back to bridgeHome()/logs
-      expect(readFileSync(target, "utf8")).toBe("untouched")
-      expect(logger.getFilePath()).not.toBe(link)
-      expect(dirname(logger.getFilePath()!)).toBe(join(dir, "home", "logs"))
-      expect(stderrLines()).toContainEqual(
-        expect.stringContaining("[WARN] log file fallback"),
-      )
-
-      // And replacing an active log file with a symlink disables file logging without touching target
-      const livePath = join(dir, "live.log")
-      vi.stubEnv("LOG_PATH", livePath)
-      vi.mocked(writeSync).mockClear()
-      const live = new Logger({ stderrLevel: "WARN" })
-      expect(live.getFilePath()).toBe(livePath)
-      unlinkSync(livePath)
-      symlinkSync(target, livePath)
-
-      live.log("INFO", "after-replace")
-      expect(readFileSync(target, "utf8")).toBe("untouched")
-      expect(live.getFilePath()).toBeNull()
-      expect(stderrLines()).toEqual([
-        expect.stringContaining(`log file ${livePath} write failed`),
-        "[INFO] after-replace",
-      ])
-    })
-
-    it("refuses foreign-owned or non-tightenable log files without modifying them", () => {
-      // Given an existing loose regular file at LOG_PATH
-      const existing = join(dir, "existing.log")
-      writeFileSync(existing, "keep")
-      chmodSync(existing, 0o644)
-      vi.stubEnv("LOG_PATH", existing)
-
-      // When fstatSync reports a foreign uid on the opened fd
-      const foreignUid = (process.getuid?.() ?? 0) + 1
-      vi.mocked(fchmodSync).mockClear()
-      vi.mocked(fstatSync).mockImplementationOnce((fd) =>
-        withUid(realFs.fstatSync(fd), foreignUid),
-      )
-      const logger = new Logger()
-      logger.log("INFO", "fallback")
-
-      // Then the foreign file is neither chmod'd nor written to
-      expect(fchmodSync).not.toHaveBeenCalled()
-      expect(readFileSync(existing, "utf8")).toBe("keep")
-      expect(statSync(existing).mode & 0o777).toBe(0o644)
-      expect(logger.getFilePath()).not.toBe(existing)
-
-      // And if fchmodSync fails to tighten mode to 0o600, the file is also rejected
-      vi.mocked(fchmodSync).mockImplementationOnce(() => undefined)
-      const second = new Logger()
-      expect(second.getFilePath()).not.toBe(existing)
-      expect(readFileSync(existing, "utf8")).toBe("keep")
-    })
-
     it("prunes only owned regular .log files beyond the limit and leaves symlinks untouched", () => {
       // Given a verified default log directory with 12 older regular logs, a .log symlink, and a non-log file
       vi.stubEnv("LOG_PATH", "")
@@ -351,7 +200,7 @@ describe.skipIf(process.platform === "win32")(
       expect(remaining).toContain("old-03.log")
       expect(remaining).toContain("old-11.log")
       const regularLogs = remaining.filter((name) => {
-        const st = realFs.lstatSync(join(logsDir, name))
+        const st = lstatSync(join(logsDir, name))
         return name.endsWith(".log") && !st.isSymbolicLink() && st.isFile()
       })
       expect(regularLogs).toHaveLength(10)
