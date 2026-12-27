@@ -1,0 +1,598 @@
+import { writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { describe, expect, it, onTestFinished, vi } from "vitest"
+import type {
+  AgentStatusMessage,
+  AgentTurnEndMessage,
+} from "../../agentProtocol.js"
+import { AcpAgentProcess } from "../../agent/acpAgentProcess.js"
+import type { Log } from "../../types.js"
+import {
+  AgentProcesses,
+  MAX_CONVERSATION_PROCESSES,
+} from "../../agent/agentProcesses.js"
+import {
+  FAKE_AGENT,
+  startChat,
+  newFolder,
+  stopTurn,
+  restartAgent,
+  prompt,
+  waitFor,
+  turnEnd,
+  isReady,
+  isError,
+  endOfTurn,
+  configOf,
+  replyText,
+  isRunning,
+  pidsIn,
+  startRouteEcho,
+} from "./harness.js"
+
+describe("AgentChat", () => {
+  it("signs in with the agent's auth method before it opens a session", async () => {
+    // Given an agent that refuses sessions until the client authenticates
+    const env = { FAKE_AGENT_AUTH_METHOD: "fake_login" }
+    const signedIn = await startChat({
+      launch: { env, authMethodId: "fake_login" },
+    })
+    const notSignedIn = await startChat({ launch: { env } })
+
+    // When
+    prompt(signedIn.chat, "c1", "hello")
+
+    // Then
+    await waitFor(signedIn.outbox, turnEnd("c1"))
+    expect(replyText(signedIn.outbox, "c1")).toBe("echo:hello")
+    const failed = await waitFor(notSignedIn.outbox, isError)
+    expect(failed.error).toMatch(/in your terminal and sign in/)
+  })
+
+  it.each(["right away", "after starting it again"])(
+    "goes on once the user signs in, when the agent refused to open a session, with a message sent %s",
+    async (when) => {
+      // Given an agent that reads its credentials once, at start, like Gemini
+      // CLI, and found none
+      const signInFile = join(newFolder(), "creds")
+      const { chat, outbox } = await startChat({
+        launch: {
+          env: {
+            FAKE_AGENT_SIGN_IN_FILE: signInFile,
+            FAKE_AGENT_SIGN_IN_CHECK: "session",
+            FAKE_AGENT_PID_FILE: "pids",
+          },
+        },
+      })
+      const failed = await waitFor(outbox, isError)
+
+      // When the user signs in, then sends a message
+      writeFileSync(signInFile, "signed in")
+      if (when === "after starting it again") {
+        restartAgent(chat)
+        await waitFor(outbox, isReady)
+      }
+      prompt(chat, "c1", "hello")
+
+      // Then one new process answers it
+      expect(failed.error).toMatch(/in your terminal and sign in/)
+      await waitFor(outbox, turnEnd("c1"))
+      expect(replyText(outbox, "c1")).toBe("echo:hello")
+      expect(pidsIn(join(chat.info.cwd, "pids"))).toHaveLength(2)
+    },
+  )
+
+  it("goes on in the same conversation once the user signs in, when the agent refused a message", async () => {
+    // Given an agent that opens sessions but refuses messages until signed
+    // in, like Claude Code with an expired sign-in
+    const folder = newFolder()
+    const signInFile = join(folder, "creds")
+    const { chat, outbox } = await startChat({
+      launch: {
+        env: {
+          FAKE_AGENT_SIGN_IN_FILE: signInFile,
+          FAKE_AGENT_SIGN_IN_CHECK: "prompt",
+        },
+      },
+    })
+    prompt(chat, "c1", "first")
+    const refused = await waitFor(outbox, turnEnd("c1"))
+    const afterRefusal = chat.lastMessage
+
+    // When the user signs in, then sends the message again
+    writeFileSync(signInFile, "signed in")
+    const before = outbox.length
+    prompt(chat, "c1", "again")
+
+    // Then
+    expect(refused.result).toMatchObject({ outcome: "failed" })
+    expect(afterRefusal).toBe("failed")
+    await waitFor(
+      outbox,
+      (msg): msg is AgentTurnEndMessage =>
+        outbox.indexOf(msg) >= before && turnEnd("c1")(msg),
+    )
+    expect(replyText(outbox.slice(before), "c1")).toBe("echo:again")
+    expect(chat.lastMessage).toBe("answered")
+  })
+
+  it("keeps the sign-in instructions when the agent refuses to authenticate, and ends its process", async () => {
+    // Given an agent whose own CLI is not signed in
+    const folder = newFolder()
+    const pidFile = join(folder, "pids")
+    const log = vi.fn<Log>()
+    const { outbox } = await startChat({
+      log,
+      launch: {
+        env: {
+          FAKE_AGENT_AUTH_METHOD: "fake_login",
+          FAKE_AGENT_AUTH_REJECTS: "1",
+          FAKE_AGENT_PID_FILE: pidFile,
+        },
+        authMethodId: "fake_login",
+      },
+    })
+
+    // When it fails to start, and its process has exited
+    await waitFor(outbox, isError)
+    const [pid] = pidsIn(pidFile)
+    await vi.waitFor(
+      () => {
+        if (pid === undefined || isRunning(pid)) throw new Error("running")
+        expect(log).toHaveBeenCalledWith(
+          "WARN",
+          expect.stringMatching(/^agent process exited /),
+        )
+      },
+      { timeout: 10_000 },
+    )
+
+    // Then the last status still says how to sign in
+    const statuses = outbox.filter(
+      (msg): msg is AgentStatusMessage => msg.type === "agent_status",
+    )
+    expect(statuses.at(-1)?.error).toMatch(/in your terminal and sign in/)
+  })
+})
+
+describe("AgentChat restart", () => {
+  it.each([
+    ["is stopped", "ready"],
+    ["fails", "error"],
+  ] as const)(
+    "does not keep starting when a message %s before the old process has ended",
+    async (message, expected) => {
+      // Given an agent that is not signed in, and whose process ends slowly
+      const folder = newFolder()
+      const signInFile = join(folder, "creds")
+      const { chat, outbox } = await startChat({
+        launch: { env: { FAKE_AGENT_SIGN_IN_FILE: signInFile } },
+        onMcpServerOffered: (chat) => {
+          if (message === "is stopped") stopTurn(chat, "c1")
+        },
+      })
+      const lastState = () =>
+        outbox.filter((msg) => msg.type === "agent_status").at(-1)?.state
+      await vi.waitFor(() => expect(lastState()).toBe("error"))
+      let endOldProcess = () => {}
+      const ended = new Promise<void>((resolve) => (endOldProcess = resolve))
+      const stop = vi
+        .spyOn(AcpAgentProcess.prototype, "stop")
+        .mockImplementation(function (this: AcpAgentProcess) {
+          stop.mockRestore()
+          return Promise.all([this.stop(), ended]).then(() => undefined)
+        })
+      onTestFinished(() => {
+        endOldProcess()
+        stop.mockRestore()
+      })
+
+      // When it is started again, and a message ends before the old process
+      if (message === "is stopped") writeFileSync(signInFile, "signed in")
+      restartAgent(chat)
+      prompt(chat, "c1", "hello")
+      await waitFor(outbox, turnEnd("c1"))
+      endOldProcess()
+
+      // Then the console learns whether the agent works
+      await vi.waitFor(() => expect(lastState()).toBe(expected), {
+        timeout: 4_000,
+      })
+    },
+  )
+
+  it("replaces an agent that is still starting with exactly one new process, and stops it", async () => {
+    // Given a message for an agent that takes a moment to start
+    const folder = newFolder()
+    const pidFile = join(folder, "pids")
+    const { chat, outbox } = await startChat({
+      launch: {
+        env: {
+          FAKE_AGENT_START_DELAY_MS: "1000",
+          FAKE_AGENT_PID_FILE: pidFile,
+        },
+      },
+    })
+    prompt(chat, "early", "hello")
+    await vi.waitFor(() => {
+      if (pidsIn(pidFile).length === 0) throw new Error("not spawned yet")
+    })
+
+    // When the user starts it again before it is ready, then sends another
+    restartAgent(chat)
+    const early = await waitFor(outbox, turnEnd("early"))
+    expect(early.result).toEqual({
+      outcome: "failed",
+      error: "The coding agent stopped.",
+    })
+    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then one process replaced the first, and stopping the chat ends it
+    const pids = pidsIn(pidFile)
+    expect(pids).toHaveLength(2)
+    await chat.stop()
+    await vi.waitFor(() => {
+      if (pids.some(isRunning)) throw new Error("still running")
+    })
+  })
+
+  it("evicts bound routes on restart and rotates to a fresh route on the next turn", async () => {
+    // Given a conversation with a bound MCP route
+    const mcp = await startRouteEcho()
+    const offered: string[] = []
+    const { chat, outbox } = await startChat({
+      mcpUrl: mcp.url,
+      onMcpServerOffered: (_chat, route) => offered.push(route),
+    })
+    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+    const firstBoundRoute = offered[0]
+    expect(chat.routeOf(firstBoundRoute)).toMatchObject({
+      conversationId: "c1",
+    })
+
+    // When the agent restarts
+    outbox.length = 0
+    restartAgent(chat)
+    await waitFor(outbox, isReady)
+
+    // Then the retired bound route is evicted
+    expect(chat.routeOf(firstBoundRoute)).toBeNull()
+
+    // And the next turn mints and uses a fresh route for c1
+    prompt(chat, "c1", "tool")
+    await waitFor(outbox, turnEnd("c1"))
+    const usedRoute = replyText(outbox, "c1").split("tables:")[1] ?? ""
+    expect(usedRoute).not.toBe("")
+    expect(usedRoute).not.toBe(firstBoundRoute)
+    expect(chat.routeOf(usedRoute)).toMatchObject({ conversationId: "c1" })
+    expect(chat.routeOf(firstBoundRoute)).toBeNull()
+  })
+
+  it("keeps a conversation's QuestDB tools after the page reloads, with an agent that ignores a new route", async () => {
+    // Given a chat that starts before the console pairs, as connect does, with
+    // an agent that, like Codex, keeps the MCP servers of an open session
+    const mcp = await startRouteEcho()
+    const { chat, outbox } = await startChat({
+      launch: { env: { FAKE_AGENT_RESUME_KEEPS_MCP: "1" } },
+      mcpUrl: mcp.url,
+      isPaired: false,
+    })
+    chat.onBrowserAttached(false)
+    prompt(chat, "c1", "tool")
+    await waitFor(outbox, turnEnd("c1"))
+    const first = replyText(outbox, "c1")
+
+    // When the page reloads
+    outbox.length = 0
+    chat.onBrowserDetached()
+    chat.onBrowserAttached(false)
+    prompt(chat, "c1", "tool")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then its tool calls still reach it on the route its session holds
+    expect(replyText(outbox, "c1")).toBe(first)
+    const route = first.split("tables:")[1]
+    expect(chat.routeOf(route)).toMatchObject({ conversationId: "c1" })
+  })
+
+  it("keeps a conversation's QuestDB tools when Stop interrupts reopening its session", async () => {
+    // Given a saved conversation, and an agent that, like Codex, keeps the
+    // MCP servers of an open session
+    const mcp = await startRouteEcho()
+    const offered: string[] = []
+    const { chat, outbox, store } = await startChat({
+      launch: { env: { FAKE_AGENT_RESUME_KEEPS_MCP: "1" } },
+      mcpUrl: mcp.url,
+      onMcpServerOffered: (chat, route) => {
+        offered.push(route)
+        // The first route is the warm session's, the second the reopened one's
+        if (offered.length !== 2) return
+        stopTurn(chat, "c1")
+      },
+    })
+    await waitFor(outbox, isReady)
+    await store.compareAndSet("c1", undefined, {
+      sessionId: "saved-1",
+      instructionsPending: false,
+    })
+
+    // When a message is stopped while the session reopens, and another is sent
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+    outbox.length = 0
+    prompt(chat, "c1", "tool")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then its tool calls arrive on a route that still belongs to it
+    const usedRoute = replyText(outbox, "c1").split("tables:")[1] ?? ""
+    expect(usedRoute).toBe(offered[1])
+    expect(chat.routeOf(usedRoute)).toMatchObject({ conversationId: "c1" })
+  })
+
+  it.each(["agent_restart", "stop"] as const)(
+    "reports the agent stopped rather than raw ACP connection closed when %s interrupts an active turn",
+    async (action) => {
+      // Given a running turn on a real ACP process
+      const { chat, outbox } = await startChat()
+      await waitFor(outbox, isReady)
+      prompt(chat, "c1", "slow")
+      await vi.waitFor(() => {
+        if (replyText(outbox, "c1").length < 1) throw new Error("not streaming")
+      })
+
+      // When agent_restart or chat.stop() ends the process mid-turn
+      if (action === "agent_restart") {
+        restartAgent(chat)
+      } else {
+        await chat.stop()
+      }
+
+      // Then the turn fails with user-facing wording and never leaks "ACP connection closed"
+      const end = await waitFor(outbox, turnEnd("c1"))
+      expect(end.result).toEqual({
+        outcome: "failed",
+        error: "The coding agent stopped.",
+      })
+      expect(JSON.stringify(outbox)).not.toContain("ACP connection closed")
+    },
+  )
+
+  it("does not spawn a new process when chat.stop() interrupts a turn waiting for the agent a stopped one started, or receives post-stop prompts", async () => {
+    // Given a slow-starting agent with Turn 1 cancelled during setup and Turn 2 waiting for the same start
+    const folder = newFolder()
+    const pidFile = join(folder, "pids")
+    const { chat, outbox } = await startChat({
+      launch: {
+        env: {
+          FAKE_AGENT_START_DELAY_MS: "5000",
+          FAKE_AGENT_PID_FILE: pidFile,
+        },
+      },
+    })
+    await vi.waitFor(() => {
+      if (pidsIn(pidFile).length === 0) throw new Error("not spawned yet")
+    })
+    const [pid1] = pidsIn(pidFile)
+
+    prompt(chat, "c1", "first")
+    stopTurn(chat, "c1", "c1-first")
+    await waitFor(outbox, endOfTurn("c1-first"))
+    prompt(chat, "c1", "second")
+
+    const connSpy = vi.spyOn(AcpAgentProcess.prototype, "connection")
+    onTestFinished(() => connSpy.mockRestore())
+
+    // When chat.stop() runs and late messages/lifecycle calls arrive afterwards
+    await chat.stop()
+    prompt(chat, "c1", "after-stop")
+    restartAgent(chat)
+    chat.start()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Then Turn 2 failed with agent-stopped, pid1 exited, and no new process was spawned
+    expect(outbox.find(endOfTurn("c1-second"))?.result).toEqual({
+      outcome: "failed",
+      error: "The coding agent stopped.",
+    })
+    expect(isRunning(pid1)).toBe(false)
+    expect(pidsIn(pidFile)).toEqual([pid1])
+    expect(connSpy).not.toHaveBeenCalled()
+  })
+
+  it("AgentProcesses.stopAll awaits in-flight retireExtra stops and refuses further spawns", async () => {
+    // Given an AgentProcesses pool retiring an idle process whose stop is in flight
+    let releaseRetiredStop!: () => void
+    const retiredStopGate = new Promise<void>((r) => (releaseRetiredStop = r))
+    const stopSpy = vi
+      .spyOn(AcpAgentProcess.prototype, "stop")
+      .mockImplementationOnce(() => retiredStopGate)
+      .mockResolvedValue(undefined)
+    onTestFinished(() => stopSpy.mockRestore())
+
+    const folder = newFolder()
+    const processes = new AgentProcesses({
+      launch: {
+        id: "fake",
+        label: "Fake Agent",
+        command: process.execPath,
+        args: [FAKE_AGENT],
+        env: {},
+        processPerConversation: true,
+      },
+      cwd: folder,
+      handlers: {
+        onSessionUpdate: () => undefined,
+        requestPermission: () =>
+          Promise.resolve({ outcome: { outcome: "cancelled" } }),
+        elicit: () => Promise.resolve({ action: "cancel" }),
+        onElicitationComplete: () => undefined,
+        onExit: () => undefined,
+      },
+      log: () => undefined,
+      isBusy: (id) => id !== "c0",
+      onRetired: () => undefined,
+    })
+
+    const kept = processes.forConversation("c0")
+    for (let i = 1; i <= MAX_CONVERSATION_PROCESSES; i++) {
+      processes.forConversation(`c${i}`)
+    }
+
+    // When stopAll() runs while the retired process is still stopping
+    let stopAllSettled = false
+    const stopping = processes.stopAll().then(() => {
+      stopAllSettled = true
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Then stopAll() waits for the retired stop, rejects new allocations, and disposes existing handles
+    expect(stopAllSettled).toBe(false)
+    expect(() => processes.forWarmSession()).toThrow(
+      "The coding agent stopped.",
+    )
+    expect(() => processes.forConversation("c-new")).toThrow(
+      "The coding agent stopped.",
+    )
+    await expect(kept.connection()).rejects.toThrow("The coding agent stopped.")
+
+    releaseRetiredStop()
+    await stopping
+    expect(stopAllSettled).toBe(true)
+  })
+})
+
+describe("AgentChat with a process per conversation", () => {
+  it("advertises image support when a prompt recovers from a failed warm start", async () => {
+    // Given a failed initialization, then an image-capable process
+    const opening = vi
+      .spyOn(AcpAgentProcess.prototype, "connection")
+      .mockRejectedValueOnce(new Error("Initialization timed out"))
+    onTestFinished(() => opening.mockRestore())
+    const { chat, outbox } = await startChat({
+      launch: { processPerConversation: true },
+    })
+    await waitFor(outbox, isError)
+
+    // When a prompt succeeds without an explicit restart
+    prompt(chat, "c1", "hello")
+    const end = await waitFor(outbox, turnEnd("c1"))
+
+    // Then the console learns the recovered process's capabilities
+    expect(end.result.outcome).toBe("completed")
+    expect(outbox.filter(isReady).at(-1)?.acceptsImages).toBe(true)
+  })
+
+  it("returns to the process limit after Stop during setup without interrupting busy agents", async () => {
+    // Given every process is waiting for the user to answer, with agents
+    // that are slow to start
+    const { chat, outbox } = await startChat({
+      launch: {
+        processPerConversation: true,
+        env: { FAKE_AGENT_PID_FILE: "pids", FAKE_AGENT_START_DELAY_MS: "300" },
+      },
+    })
+    for (let i = 0; i < MAX_CONVERSATION_PROCESSES; i++) {
+      prompt(chat, `busy-${i}`, "question")
+    }
+    const questions = () =>
+      outbox.filter((msg) => msg.type === "agent_question")
+    await vi.waitFor(
+      () => expect(questions()).toHaveLength(MAX_CONVERSATION_PROCESSES),
+      { timeout: 10_000 },
+    )
+    const pidFile = join(chat.info.cwd, "pids")
+    const busy = pidsIn(pidFile)
+
+    // When another conversation stops while its agent starts
+    prompt(chat, "extra", "hello")
+    await vi.waitFor(() =>
+      expect(pidsIn(pidFile)).toHaveLength(MAX_CONVERSATION_PROCESSES + 1),
+    )
+    stopTurn(chat, "extra")
+    const end = await waitFor(outbox, turnEnd("extra"))
+
+    // Then only the original processes remain, without another allocation
+    expect(end.result).toMatchObject({
+      stopReason: "cancelled",
+      dispatched: false,
+    })
+    const pids = pidsIn(pidFile)
+    expect(pids).toHaveLength(MAX_CONVERSATION_PROCESSES + 1)
+    await vi.waitFor(() => expect(pids.filter(isRunning)).toEqual(busy))
+  })
+
+  it("stops the least recently used idle process past the limit and picks its session back up on the next message", async () => {
+    // Given one more conversation than processes are kept
+    const mcp = await startRouteEcho()
+    const { chat, outbox, store } = await startChat({
+      launch: {
+        processPerConversation: true,
+        env: { FAKE_AGENT_PID_FILE: "pids" },
+      },
+      mcpUrl: mcp.url,
+    })
+    for (let i = 1; i <= MAX_CONVERSATION_PROCESSES + 1; i++) {
+      prompt(chat, `c${i}`, "hello")
+      await waitFor(outbox, turnEnd(`c${i}`))
+    }
+    const pids = pidsIn(join(chat.info.cwd, "pids"))
+    await vi.waitFor(() =>
+      expect(pids.map(isRunning)).toEqual([false, true, true, true, true]),
+    )
+    // The console no longer gets its configuration
+    expect(configOf(outbox, "c1")).toBeUndefined()
+    expect(configOf(outbox, "c2")).toBeDefined()
+    const session = await store.get("c1")
+
+    // When the first conversation, whose process was stopped, continues
+    outbox.length = 0
+    prompt(chat, "c1", "tool")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then it has the same agent session, and its tools reach it
+    expect(await store.get("c1")).toEqual(session)
+    const route = replyText(outbox, "c1").split("tables:")[1] ?? ""
+    expect(chat.routeOf(route)).toMatchObject({ conversationId: "c1" })
+  })
+
+  it("retires the warm process and route instead of adopting them when reopening a saved chat", async () => {
+    // Given a conversation with a saved session from an earlier run
+    const first = await startChat({ launch: { processPerConversation: true } })
+    prompt(first.chat, "c1", "hello")
+    await waitFor(first.outbox, turnEnd("c1"))
+    await first.chat.stop()
+
+    const pidFolder = newFolder()
+    const pidFile = join(pidFolder, "pids")
+    const offered: string[] = []
+    const { chat, outbox } = await startChat({
+      storePath: first.storePath,
+      launch: {
+        processPerConversation: true,
+        env: { FAKE_AGENT_PID_FILE: pidFile },
+      },
+      onMcpServerOffered: (_chat, route) => offered.push(route),
+    })
+    await waitFor(outbox, isReady)
+    const [warmRoute] = offered
+    const [warmPid] = pidsIn(pidFile)
+    expect(chat.routeOf(warmRoute)).toMatchObject({ conversationId: null })
+
+    // When the first prompt reopens that saved conversation
+    prompt(chat, "c1", "again")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then the warm route is deleted, the warm process is replaced, and c1 runs on its own route
+    expect(chat.routeOf(warmRoute)).toBeNull()
+    expect(pidsIn(pidFile)).toHaveLength(2)
+    await vi.waitFor(() => expect(isRunning(warmPid)).toBe(false))
+    expect(chat.routeOf(offered[1])).toMatchObject({ conversationId: "c1" })
+    expect(replyText(outbox, "c1")).toBe("echo:again")
+  })
+})
