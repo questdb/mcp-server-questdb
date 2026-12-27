@@ -595,6 +595,22 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
     },
   )
 
+  it("does not end the next message when the limit of a stopped one passes", async () => {
+    // Given a message that the agent ended at once after Stop
+    const { chat, outbox } = await startHanging({}, ["c2"])
+    stop(chat, "c2")
+    await vi.waitFor(() => expect(endOf(outbox, "c2-question")).toHaveLength(1))
+
+    // When the next one is still running at the limit of the first
+    prompt(chat, "c2", "hang")
+    await vi.waitFor(() => expect(replyText(outbox, "c2")).toMatch(/working$/))
+    await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
+
+    // Then it goes on
+    expect(endOf(outbox, "c2-hang")).toEqual([])
+    expect(chat.turnSignalFor("c2")?.aborted).toBe(false)
+  })
+
   it("holds only its own chat's next message until the other chats are done", async () => {
     // Given a stopped message that hangs beside one of another chat
     const { chat, outbox, pids, finish } = await startHanging({}, ["busy"])
@@ -689,7 +705,7 @@ describe("AgentChat with an agent that does not end a stopped message", () => {
     // Given two stopped messages that hang, beside one of another chat
     const { chat, outbox, pids, finish } = await startHanging({}, ["busy"])
     prompt(chat, "c2", "hang")
-    await vi.waitFor(() => expect(replyText(outbox, "c2")).toBe("working"))
+    await vi.waitFor(() => expect(replyText(outbox, "c2")).toMatch(/working$/))
     stop(chat)
     stop(chat, "c2")
     await vi.advanceTimersByTimeAsync(STOP_LIMIT_MS)
