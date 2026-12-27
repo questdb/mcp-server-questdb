@@ -520,8 +520,10 @@ describe("AgentChat", () => {
   })
 
   it("closes a question that the agent withdraws", async () => {
-    // Given an agent that no longer needs the answer to its question
+    // Given an agent that no longer needs the answer to its question, and
+    // goes on with its reply
     let withdraw = () => {}
+    let finish = () => {}
     useAgent(
       agentThat(async ({ client, params }) => {
         const { sessionId } = params
@@ -541,6 +543,7 @@ describe("AgentChat", () => {
           { cancellationSignal: controller.signal },
         )
         await client.notify("session/update", say(sessionId, action))
+        await new Promise<void>((resolve) => (finish = resolve))
         return { stopReason: "end_turn" }
       }),
     )
@@ -550,15 +553,16 @@ describe("AgentChat", () => {
 
     // When
     withdraw()
-    await waitFor(outbox, turnEnd("c1"))
+    await vi.waitFor(() => expect(replyText(outbox, "c1")).toBe("cancel"))
 
     // Then the console closes it, and does not show it again
-    expect(replyText(outbox, "c1")).toBe("cancel")
     expect(outbox).toContainEqual(
       expect.objectContaining({ type: "agent_question_closed", requestId }),
     )
     outbox.length = 0
     comeBack(chat)
     expect(outbox.some((msg) => msg.type === "agent_question")).toBe(false)
+    finish()
+    await waitFor(outbox, turnEnd("c1"))
   })
 })

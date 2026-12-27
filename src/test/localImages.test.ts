@@ -190,7 +190,7 @@ describe("inlineLocalImages", () => {
     expect(text).toBe("![big](big.png)")
   })
 
-  it("confines images to cwd and tmpdir, rejects symlinks, and validates magic bytes", () => {
+  it("confines images to cwd, tmpdir and /tmp, rejects symlinks, and validates magic bytes", () => {
     // Given workspace, tmpdir, and outside directories outside /tmp plus invalid/symlinked files
     const base = mkTempOutsidePosixTmp("local-images-roots-")
     cleanupDirs.push(base)
@@ -267,7 +267,7 @@ describe("inlineLocalImages", () => {
     const validOut = inlineLocalImages(valid, workspace)
     const rejectedOut = inlineLocalImages(rejected, workspace)
 
-    // Then valid images inside workspace or tmpdir are inlined with matching MIME types
+    // Then valid images inside workspace, tmpdir or /tmp are inlined with matching MIME types
     expect(validOut).toBe(
       [
         `![png](${PNG_DATA})`,

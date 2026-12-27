@@ -24,6 +24,7 @@ import {
   turnEnd,
   dispatchedTurns,
   isReady,
+  isError,
   endOfTurn,
   replyText,
   pidsIn,
@@ -123,6 +124,10 @@ describe("AgentChat", () => {
       )
       expect(dispatchedTurns(outbox)).toEqual(dispatched)
       expect(sent()).toHaveLength(dispatched.length)
+      if (result === agentStopped && !processPerConversation)
+        expect(outbox.filter(isError).at(-1)?.error).toBe(
+          "The agent stopped. Start it again to continue.",
+        )
 
       // And the next message is answered in the session that was opened
       outbox.length = 0
