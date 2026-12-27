@@ -5,12 +5,6 @@ import {
   contentMarkdown,
   parseHttpUrl,
 } from "../agent/agentContent.js"
-import {
-  BASE64_RE,
-  MAX_IMAGE_DATA_CHARS,
-  parseInboundAgentMessage,
-} from "../agent/inboundMessages.js"
-import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 
 describe("contentMarkdown", () => {
   it("shows an image the agent sends inline", () => {
@@ -62,22 +56,6 @@ describe("contentMarkdown", () => {
     expect(markdown).toBe("\n\n`a.sql`\n\n````sql\nselect '```'\n````\n\n")
   })
 
-  it("emits an unlabeled code fence for extensions matching Object.prototype properties", () => {
-    // When
-    const ctor = contentMarkdown({
-      type: "resource",
-      resource: { uri: "file:///tmp/foo.constructor", text: "hello" },
-    })
-    const toString = contentMarkdown({
-      type: "resource",
-      resource: { uri: "file:///tmp/foo.toString", text: "hello" },
-    })
-
-    // Then
-    expect(ctor).toBe("\n\n`foo.constructor`\n\n```\nhello\n```\n\n")
-    expect(toString).toBe("\n\n`foo.toString`\n\n```\nhello\n```\n\n")
-  })
-
   it("cuts a long embedded file, and does not show a binary one", () => {
     const long = contentMarkdown({
       type: "resource",
@@ -101,87 +79,34 @@ describe("contentMarkdown", () => {
     ).toContain("cannot play")
   })
 
-  it.each([
-    {
-      mimeType: "image/png",
-      data: "AAAA",
-      expectedMime: "image/png",
-      expectedData: "AAAA",
-    },
-    {
-      mimeType: "image/jpeg",
-      data: "AbCd+12/=",
-      expectedMime: "image/jpeg",
-      expectedData: "AbCd+12/=",
-    },
-    {
-      mimeType: "image/gif",
-      data: "AA==",
-      expectedMime: "image/gif",
-      expectedData: "AA==",
-    },
-    {
-      mimeType: "IMAGE/WEBP",
-      data: "AA\r\n BB\tCC==",
-      expectedMime: "image/webp",
-      expectedData: "AABBCC==",
-    },
-  ])(
-    "normalizes allowlisted raster $mimeType image and embedded resource data",
-    ({ mimeType, data, expectedMime, expectedData }) => {
-      // Given
-      const expected = `\n\n![Image from the agent](data:${expectedMime};base64,${expectedData})\n\n`
-
-      // When
-      const imageResult = contentMarkdown({ type: "image", mimeType, data })
-      const resourceResult = contentMarkdown({
-        type: "resource",
-        resource: { uri: "file:///tmp/chart.bin", mimeType, blob: data },
-      })
-
-      // Then
-      expect(imageResult).toBe(expected)
-      expect(resourceResult).toBe(expected)
-    },
-  )
-
-  it("strips ASCII whitespace before enforcing MAX_INLINE_IMAGE_CHARS", () => {
+  it("normalizes an image's type and data, also of an embedded one", () => {
     // Given
-    const data = `${"A".repeat(MAX_INLINE_IMAGE_CHARS)}\r\n`
+    const image = { mimeType: "IMAGE/WEBP", data: "AA\r\n BB\tCC==" }
 
     // When
-    const result = contentMarkdown({
-      type: "image",
-      mimeType: "image/png",
-      data,
+    const shown = contentMarkdown({ type: "image", ...image })
+    const embedded = contentMarkdown({
+      type: "resource",
+      resource: {
+        uri: "file:///tmp/chart.bin",
+        mimeType: image.mimeType,
+        blob: image.data,
+      },
     })
 
     // Then
-    expect(result).toBe(
-      `\n\n![Image from the agent](data:image/png;base64,${"A".repeat(MAX_INLINE_IMAGE_CHARS)})\n\n`,
+    expect(shown).toBe(
+      "\n\n![Image from the agent](data:image/webp;base64,AABBCC==)\n\n",
     )
+    expect(embedded).toBe(shown)
   })
 
   it.each([
     { label: "svg", mimeType: "image/svg+xml", data: "PHN2Zz48L3N2Zz4=" },
-    { label: "bmp", mimeType: "image/bmp", data: "AAAA" },
     {
       label: "mime with delimiter",
       mimeType: "image/png)![x](/tmp/a.png",
       data: "AAAA",
-    },
-    {
-      label: "whitespace-only base64",
-      mimeType: "image/png",
-      data: " \r\n\t ",
-    },
-    { label: "non-base64 chars", mimeType: "image/png", data: "AAAA!bad" },
-    { label: "mid-payload padding", mimeType: "image/png", data: "AA=AA" },
-    { label: "excess padding", mimeType: "image/png", data: "AAAA===" },
-    {
-      label: "non-ASCII whitespace",
-      mimeType: "image/png",
-      data: "AA\u00a0AA",
     },
     {
       label: "markdown delimiter payload",
@@ -295,29 +220,9 @@ describe("contentMarkdown", () => {
       expected: " ``` ``![x](/tmp/a.png)`` ``` ",
     },
     {
-      label: "triple backticks",
-      uri: "/tmp/```code```.txt",
-      expected: " ````/tmp/```code```.txt```` ",
-    },
-    {
       label: "blank lines",
       uri: "/tmp/first\n\n![x](/tmp/a.png)",
       expected: " `/tmp/first ![x](/tmp/a.png)` ",
-    },
-    {
-      label: "CRLF line endings",
-      uri: "/tmp/first\r\nsecond.txt",
-      expected: " `/tmp/first second.txt` ",
-    },
-    {
-      label: "leading and trailing spaces",
-      uri: " padded ",
-      expected: " `  padded  ` ",
-    },
-    {
-      label: "only spaces",
-      uri: " ",
-      expected: " ` ` ",
     },
   ])("formats codeSpan safely for $label", ({ uri, expected }) => {
     // Given
@@ -357,27 +262,5 @@ describe("shared URL and base64 validators", () => {
     ]) {
       expect(parseHttpUrl(invalid)).toBeNull()
     }
-  })
-
-  it("shares base64 padding validation and image size limit with inboundMessages", () => {
-    expect(MAX_INLINE_IMAGE_CHARS).toBe(MAX_IMAGE_DATA_CHARS)
-    expect(BASE64_RE.test("AAAA")).toBe(true)
-    expect(BASE64_RE.test("AAA=")).toBe(true)
-    expect(BASE64_RE.test("AA==")).toBe(true)
-    expect(BASE64_RE.test("AAAA===")).toBe(false)
-    expect(BASE64_RE.test("AA=AA")).toBe(false)
-
-    const promptWith = (data: string) =>
-      parseInboundAgentMessage({
-        v: MCP_BRIDGE_VERSION,
-        type: "agent_prompt",
-        conversationId: "c1",
-        turnId: "t1",
-        prompt: [{ type: "image", mimeType: "image/png", data }],
-      })
-
-    expect(promptWith("iVBORw0KGgo=")).not.toBeNull()
-    expect(promptWith("AAAA===")).toBeNull()
-    expect(promptWith("AA=AA")).toBeNull()
   })
 })

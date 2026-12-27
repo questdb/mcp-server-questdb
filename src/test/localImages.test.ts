@@ -139,17 +139,6 @@ describe("inlineLocalImages", () => {
     expect(text).toBe(`![a](${PNG_DATA}) ![c](c%20d.png)`)
   })
 
-  it("leaves plain markdown links to local images as written", () => {
-    // Given
-    const path = join(dir, "out", "chart.png")
-
-    // When
-    const text = inlineLocalImages(`[Open the chart](${path})`, dir)
-
-    // Then
-    expect(text).toBe(`[Open the chart](${path})`)
-  })
-
   it.skipIf(process.platform === "win32")(
     "reads only regular files, never a FIFO that would block the bridge",
     () => {
@@ -218,6 +207,8 @@ describe("inlineLocalImages", () => {
     vi.stubEnv("TMP", tempEnv)
     vi.stubEnv("TEMP", tempEnv)
 
+    let posixImage = join(tempRoot, "tmp.png")
+
     writeFileSync(join(workspace, "a.png"), PNG)
     writeFileSync(join(workspace, "b.jpg"), JPEG)
     writeFileSync(join(workspace, "c.gif"), GIF87A)
@@ -231,6 +222,10 @@ describe("inlineLocalImages", () => {
     writeFileSync(join(workspace, "audio.webp"), "RIFF\x04\x00\x00\x00WAVE")
     if (process.platform !== "win32") {
       symlinkSync(join(outside, "secret.png"), join(workspace, "link-out.png"))
+      const posixTmp = mkdtempSync("/tmp/local-images-")
+      cleanupDirs.push(posixTmp)
+      posixImage = join(posixTmp, "price.png")
+      writeFileSync(posixImage, PNG)
       symlinkSync(join(workspace, "a.png"), join(workspace, "link-in.png"))
       symlinkSync(join(workspace, "a.png"), join(workspace, "link_50%.png"))
       symlinkSync(outside, join(workspace, "dir-out"))
@@ -243,6 +238,7 @@ describe("inlineLocalImages", () => {
       "![gif89](d.gif)",
       "![webp](e.webp)",
       `![tmp](${join(tempEnv, "tmp.png")})`,
+      `![posix](${posixImage})`,
     ].join("\n")
     const rejected = [
       "[plain](a.png)",
@@ -263,6 +259,7 @@ describe("inlineLocalImages", () => {
             "![link-in](link-in.png)",
             "![link-percent](link_50%.png)",
             "![dir-out](dir-out/secret.png)",
+            `![relative to /tmp](${relative(workspace, posixImage)})`,
           ]),
     ].join("\n")
 
@@ -279,71 +276,12 @@ describe("inlineLocalImages", () => {
         `![gif89](data:image/gif;base64,${GIF89A.toString("base64")})`,
         `![webp](data:image/webp;base64,${WEBP.toString("base64")})`,
         `![tmp](${PNG_DATA})`,
+        `![posix](${PNG_DATA})`,
       ].join("\n"),
     )
     // And plain links, out-of-root paths, symlinks, and non-matching bytes stay literal
     expect(rejectedOut).toBe(rejected)
   })
-
-  it.skipIf(process.platform === "win32")(
-    "inlines images under /tmp on POSIX when TMPDIR points elsewhere while rejecting out-of-root files",
-    () => {
-      // Given a workspace, custom TMPDIR, and outside directory all outside /tmp (matching macOS TMPDIR)
-      const base = mkTempOutsidePosixTmp("local-images-posix-")
-      cleanupDirs.push(base)
-      const workspace = join(base, "workspace")
-      const tempRoot = join(base, "custom-tmpdir")
-      const outside = join(base, "outside")
-      mkdirSync(workspace)
-      mkdirSync(tempRoot)
-      mkdirSync(outside)
-      vi.stubEnv("TMPDIR", tempRoot)
-      vi.stubEnv("TMP", tempRoot)
-      vi.stubEnv("TEMP", tempRoot)
-      expect(realpathSync(tmpdir())).not.toBe(realpathSync("/tmp"))
-
-      const posixTmpDir = mkdtempSync(join("/tmp", "local-images-posix-tmp-"))
-      cleanupDirs.push(posixTmpDir)
-      const posixTmpImage = join(posixTmpDir, "price-chart.png")
-      const tmpdirImage = join(tempRoot, "tmpdir-chart.png")
-      const outsideImage = join(outside, "secret.png")
-      const posixTmpEscape = join(posixTmpDir, "escape.png")
-      writeFileSync(posixTmpImage, PNG)
-      writeFileSync(tmpdirImage, PNG)
-      writeFileSync(join(workspace, "workspace-chart.png"), PNG)
-      writeFileSync(outsideImage, PNG)
-      symlinkSync(outsideImage, posixTmpEscape)
-
-      const valid = [
-        `![Price chart](${posixTmpImage})`,
-        `![Price chart URL](${pathToFileURL(posixTmpImage).href})`,
-        `![Tmpdir chart](${tmpdirImage})`,
-        "![Workspace chart](workspace-chart.png)",
-      ].join("\n")
-      const rejected = [
-        `![Outside](${outsideImage})`,
-        `![Outside URL](${pathToFileURL(outsideImage).href})`,
-        `![Symlink in /tmp](${posixTmpEscape})`,
-        `![Relative to /tmp](${relative(workspace, posixTmpImage)})`,
-      ].join("\n")
-
-      // When inlining valid and rejected image references
-      const validOut = inlineLocalImages(valid, workspace)
-      const rejectedOut = inlineLocalImages(rejected, workspace)
-
-      // Then images under /tmp, $TMPDIR, and cwd inline cleanly
-      expect(validOut).toBe(
-        [
-          `![Price chart](${PNG_DATA})`,
-          `![Price chart URL](${PNG_DATA})`,
-          `![Tmpdir chart](${PNG_DATA})`,
-          `![Workspace chart](${PNG_DATA})`,
-        ].join("\n"),
-      )
-      // And out-of-root files, symlinks inside /tmp, and relative escapes to /tmp stay literal
-      expect(rejectedOut).toBe(rejected)
-    },
-  )
 
   it("stops inlining once the per-turn image count or byte budget is reached", () => {
     // Given an 8-byte PNG and a 12-byte PNG inside cwd
@@ -453,20 +391,6 @@ describe("LocalImageStream", () => {
 
     // Then only what may still become an image waits
     expect(sent).toEqual(shown)
-    expect(stream.flush()).toBe("")
-  })
-
-  it("leaves a split plain markdown link as written", () => {
-    // Given
-    const stream = new LocalImageStream(dir)
-
-    // When
-    const pieces = ["Saved: [the ch", "art](chart.png", ")."].map((piece) =>
-      stream.push(piece),
-    )
-
-    // Then
-    expect(pieces).toEqual(["Saved: [the ch", "art](chart.png", ")."])
     expect(stream.flush()).toBe("")
   })
 

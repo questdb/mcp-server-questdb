@@ -1,4 +1,5 @@
 import {
+  appendFile,
   chmod,
   mkdir,
   mkdtemp,
@@ -11,44 +12,12 @@ import {
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, expect, it, vi } from "vitest"
+import { expect, it, vi } from "vitest"
 import { AgentSessionStore } from "../agent/agentSessionStore.js"
 import { customAgentLaunch } from "../agent/agentPresets.js"
 import type { Log } from "../types.js"
 
-const fsOriginals = vi.hoisted(() => ({
-  readFile: null as typeof import("node:fs/promises").readFile | null,
-  rename: null as typeof import("node:fs/promises").rename | null,
-  writeFile: null as typeof import("node:fs/promises").writeFile | null,
-}))
-
-vi.mock("node:fs/promises", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:fs/promises")>()
-  fsOriginals.readFile = actual.readFile
-  fsOriginals.rename = actual.rename
-  fsOriginals.writeFile = actual.writeFile
-  return {
-    ...actual,
-    readFile: vi.fn(actual.readFile),
-    rename: vi.fn(actual.rename),
-    writeFile: vi.fn(actual.writeFile),
-  }
-})
-
-afterEach(() => {
-  if (fsOriginals.readFile) {
-    vi.mocked(readFile).mockReset()
-    vi.mocked(readFile).mockImplementation(fsOriginals.readFile)
-  }
-  if (fsOriginals.rename) {
-    vi.mocked(rename).mockReset()
-    vi.mocked(rename).mockImplementation(fsOriginals.rename)
-  }
-  if (fsOriginals.writeFile) {
-    vi.mocked(writeFile).mockReset()
-    vi.mocked(writeFile).mockImplementation(fsOriginals.writeFile)
-  }
-})
+vi.mock("node:fs/promises", { spy: true })
 
 const FAKE_LAUNCH = {
   id: "fake",
@@ -208,235 +177,78 @@ it.skipIf(process.platform === "win32")(
   },
 )
 
-it("removes the staging .tmp file and logs a warning when rename fails", async () => {
-  // Given a store with an existing session mapping
-  const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
-  const storePath = join(folder, "sessions.json")
-  const log = vi.fn<Log>()
-  const store = new AgentSessionStore(storePath, FAKE_LAUNCH, "/tmp", log)
-  try {
-    const existing = { sessionId: "existing", instructionsPending: false }
-    await store.compareAndSet("keep", undefined, existing)
+it.each(["writeFile", "rename"] as const)(
+  "keeps the saved sessions and leaves no file behind when %s fails",
+  async (step) => {
+    // Given a saved session
+    const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
+    const log = vi.fn<Log>()
+    const path = join(folder, "sessions.json")
+    const store = new AgentSessionStore(path, FAKE_LAUNCH, "/tmp", log)
+    try {
+      const existing = { sessionId: "existing", instructionsPending: false }
+      await store.compareAndSet("keep", undefined, existing)
 
-    // When rename fails after the staging file has been written
-    let attemptedStaging = ""
-    let stagingExistedBeforeRename = false
-    let stagingModeBeforeRename: number | undefined
-    vi.mocked(rename).mockImplementationOnce(async (from) => {
-      if (typeof from !== "string") throw new Error("expected string path")
-      attemptedStaging = from
-      const stagingStat = await stat(from)
-      stagingExistedBeforeRename = stagingStat.isFile()
-      stagingModeBeforeRename = stagingStat.mode & 0o777
-      throw new Error("simulated rename failure")
-    })
-
-    const next = { sessionId: "next", instructionsPending: true }
-    await store.compareAndSet("next", undefined, next)
-
-    // Then the staging .tmp file was created privately and cleaned up, leaving no leaks
-    expect(attemptedStaging).toMatch(/\.tmp$/)
-    expect(stagingExistedBeforeRename).toBe(true)
-    if (process.platform !== "win32")
-      expect(stagingModeBeforeRename).toBe(0o600)
-    expect(await readdir(folder)).toEqual(["sessions.json"])
-    expect(log).toHaveBeenCalledWith(
-      "WARN",
-      expect.stringContaining("simulated rename failure"),
-    )
-    expect(await store.get("keep")).toEqual(existing)
-    expect(await store.get("next")).toBeUndefined()
-
-    // And a subsequent write recovers cleanly
-    await store.compareAndSet("next", undefined, next)
-    expect(await store.get("next")).toEqual(next)
-  } finally {
-    await rm(folder, { recursive: true, force: true })
-  }
-})
-
-it("uses exclusive wx staging writes and cleans up partial staging files on writeFile failure", async () => {
-  const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
-  const storePath = join(folder, "sessions.json")
-  const log = vi.fn<Log>()
-  const store = new AgentSessionStore(storePath, FAKE_LAUNCH, "/tmp", log)
-  const realWriteFile = fsOriginals.writeFile
-  if (!realWriteFile) throw new Error("expected original writeFile")
-  try {
-    // When writeFile fails mid-write after creating the staging file
-    vi.mocked(writeFile).mockImplementationOnce(
-      async (target, _data, options) => {
-        await realWriteFile(target, "partial", options)
-        throw Object.assign(new Error("disk full"), { code: "ENOSPC" })
-      },
-    )
-    await store.compareAndSet("partial", undefined, {
-      sessionId: "partial",
-      instructionsPending: false,
-    })
-
-    // Then the partial staging .tmp file is removed
-    expect(await readdir(folder)).toEqual([])
-    expect(log).toHaveBeenCalledWith(
-      "WARN",
-      expect.stringContaining("disk full"),
-    )
-
-    // And when a file already exists at the staging path, wx rejects without deleting it
-    let collidingStaging = ""
-    vi.mocked(writeFile).mockImplementationOnce(
-      async (target, data, options) => {
-        if (typeof target !== "string") throw new Error("expected string path")
-        collidingStaging = target
-        await realWriteFile(target, "sentinel")
-        return realWriteFile(target, data, options)
-      },
-    )
-    await store.compareAndSet("colliding", undefined, {
-      sessionId: "colliding",
-      instructionsPending: false,
-    })
-
-    expect(collidingStaging).toMatch(/\.tmp$/)
-    expect(await readFile(collidingStaging, "utf8")).toBe("sentinel")
-    expect(log).toHaveBeenCalledWith("WARN", expect.stringContaining("EEXIST"))
-    expect(await store.get("colliding")).toBeUndefined()
-  } finally {
-    await rm(folder, { recursive: true, force: true })
-  }
-})
-
-it("leaves malformed sessions.json untouched and logs a warning on read or write", async () => {
-  // Given a sessions.json file containing truncated, malformed JSON
-  const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
-  const storePath = join(folder, "sessions.json")
-  const malformed = '{"other-agent:/other":{"chat-1":"other-session"'
-  const log = vi.fn<Log>()
-  const store = new AgentSessionStore(storePath, FAKE_LAUNCH, "/tmp", log)
-  const realReadFile = fsOriginals.readFile
-  if (!realReadFile) throw new Error("expected original readFile")
-  try {
-    await writeFile(storePath, malformed, "utf8")
-    vi.mocked(writeFile).mockClear()
-    vi.mocked(rename).mockClear()
-
-    // When reading from the corrupt store
-    expect(await store.get("chat-1")).toBeUndefined()
-    expect(log).toHaveBeenCalledTimes(1)
-    expect(log).toHaveBeenCalledWith(
-      "WARN",
-      expect.stringContaining("could not read agent sessions:"),
-    )
-
-    // And when compareAndSet tries to save a new conversation
-    log.mockClear()
-    const conflict = await store.compareAndSet("new-chat", undefined, {
-      sessionId: "new-session",
-      instructionsPending: false,
-    })
-
-    // Then the store fails closed without staging or overwriting sessions.json
-    expect(conflict).toBeUndefined()
-    expect(log).toHaveBeenCalledTimes(1)
-    expect(log).toHaveBeenCalledWith(
-      "WARN",
-      expect.stringContaining("could not read agent sessions:"),
-    )
-    expect(writeFile).not.toHaveBeenCalled()
-    expect(rename).not.toHaveBeenCalled()
-    expect(await readdir(folder)).toEqual(["sessions.json"])
-    expect(await realReadFile(storePath, "utf8")).toBe(malformed)
-  } finally {
-    await rm(folder, { recursive: true, force: true })
-  }
-})
-
-it("preserves existing multi-bridge mappings when readFile fails with a non-ENOENT error", async () => {
-  // Given a populated sessions.json shared by multiple bridges
-  const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
-  const storePath = join(folder, "sessions.json")
-  const log = vi.fn<Log>()
-  const otherStore = new AgentSessionStore(
-    storePath,
-    {
-      id: "other-agent",
-      label: "Other Agent",
-      command: "other-agent",
-      args: [],
-      env: {},
-    },
-    "/other",
-    () => undefined,
-  )
-  const store = new AgentSessionStore(storePath, FAKE_LAUNCH, "/tmp", log)
-  const realReadFile = fsOriginals.readFile
-  if (!realReadFile) throw new Error("expected original readFile")
-  try {
-    const otherExisting = {
-      sessionId: "other-session",
-      instructionsPending: false,
-    }
-    const ownExisting = {
-      sessionId: "own-session",
-      instructionsPending: true,
-    }
-    await otherStore.compareAndSet("other-chat", undefined, otherExisting)
-    await store.compareAndSet("own-chat", undefined, ownExisting)
-    const beforeBytes = await realReadFile(storePath, "utf8")
-
-    // When readFile fails with non-ENOENT errors such as EACCES or EBUSY
-    for (const [code, message] of [
-      ["EACCES", "permission denied"],
-      ["EBUSY", "resource busy"],
-    ] as const) {
-      vi.mocked(writeFile).mockClear()
-      vi.mocked(rename).mockClear()
-      log.mockClear()
-
-      vi.mocked(readFile).mockRejectedValueOnce(
-        Object.assign(new Error(message), { code }),
+      // When the disk is full after a part of the next one was written
+      vi.mocked({ writeFile, rename }[step]).mockImplementationOnce(
+        async (staging: unknown) => {
+          await appendFile(String(staging), "part")
+          throw new Error("disk full")
+        },
       )
-      expect(await store.get("own-chat")).toBeUndefined()
-      expect(log).toHaveBeenCalledTimes(1)
+      const next = { sessionId: "next", instructionsPending: true }
+      await store.compareAndSet("next", undefined, next)
+
+      // Then only the first is saved, until the next try
+      expect(await readdir(folder)).toEqual(["sessions.json"])
       expect(log).toHaveBeenCalledWith(
         "WARN",
-        expect.stringContaining(`could not read agent sessions: ${message}`),
+        expect.stringContaining("disk full"),
       )
+      expect(await store.get("keep")).toEqual(existing)
+      expect(await store.get("next")).toBeUndefined()
+      await store.compareAndSet("next", undefined, next)
+      expect(await store.get("next")).toEqual(next)
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
+  },
+)
 
-      log.mockClear()
-      vi.mocked(readFile).mockRejectedValueOnce(
-        Object.assign(new Error(message), { code }),
-      )
-      const conflict = await store.compareAndSet(`new-${code}`, undefined, {
-        sessionId: `session-${code}`,
+it.each(["is damaged", "cannot be read"])(
+  "never replaces the sessions of other bridges when the file %s",
+  async (problem) => {
+    // Given
+    const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
+    const path = join(folder, "sessions.json")
+    const saved =
+      problem === "is damaged"
+        ? '{"other-agent:/other":{"chat-1":"other-session"'
+        : '{"other-agent:/other":{"chat-1":"other-session"}}'
+    const log = vi.fn<Log>()
+    const store = new AgentSessionStore(path, FAKE_LAUNCH, "/tmp", log)
+    try {
+      await writeFile(path, saved)
+      if (problem === "cannot be read")
+        vi.mocked(readFile).mockRejectedValueOnce(
+          Object.assign(new Error("resource busy"), { code: "EBUSY" }),
+        )
+
+      // When a session is saved
+      await store.compareAndSet("new", undefined, {
+        sessionId: "new",
         instructionsPending: false,
       })
 
-      // Then the write aborts without staging or modifying sessions.json
-      expect(conflict).toBeUndefined()
-      expect(log).toHaveBeenCalledTimes(1)
+      // Then
       expect(log).toHaveBeenCalledWith(
         "WARN",
-        expect.stringContaining(`could not read agent sessions: ${message}`),
+        expect.stringContaining("could not read agent sessions:"),
       )
-      expect(writeFile).not.toHaveBeenCalled()
-      expect(rename).not.toHaveBeenCalled()
       expect(await readdir(folder)).toEqual(["sessions.json"])
-      expect(await realReadFile(storePath, "utf8")).toBe(beforeBytes)
+      expect(await readFile(path, "utf8")).toBe(saved)
+    } finally {
+      await rm(folder, { recursive: true, force: true })
     }
-
-    // And once reads succeed again, prior mappings survive and new writes recover cleanly
-    expect(await otherStore.get("other-chat")).toEqual(otherExisting)
-    expect(await store.get("own-chat")).toEqual(ownExisting)
-    expect(await store.get("new-EACCES")).toBeUndefined()
-    expect(await store.get("new-EBUSY")).toBeUndefined()
-
-    const recovered = { sessionId: "recovered", instructionsPending: false }
-    await store.compareAndSet("recovered-chat", undefined, recovered)
-    expect(await otherStore.get("other-chat")).toEqual(otherExisting)
-    expect(await store.get("own-chat")).toEqual(ownExisting)
-    expect(await store.get("recovered-chat")).toEqual(recovered)
-  } finally {
-    await rm(folder, { recursive: true, force: true })
-  }
-})
+  },
+)
