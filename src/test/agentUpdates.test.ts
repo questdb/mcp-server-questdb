@@ -81,6 +81,79 @@ describe("what a reply and a notice show", () => {
       ...notice,
     })
   })
+
+  it.each<{
+    label: string
+    update: Extract<acp.SessionUpdate, { sessionUpdate: "notice" }>
+    expected: ReturnType<typeof toAgentUpdate>
+  }>([
+    {
+      label: "redacts credentials, keys, auth headers and stack frames",
+      update: {
+        sessionUpdate: "notice",
+        severity: "warning",
+        title:
+          "Proxy http://alice:placeholder@proxy.test:8080/ failed\n    at open (node:fs:1:2)\n",
+        description:
+          "Authorization: Bearer abcdef123456 with sk-proj-abcdefghijklmnop1234 and api_key=placeholder123",
+      },
+      expected: {
+        kind: "notice",
+        severity: "warning",
+        title: "Proxy http://[redacted]@proxy.test:8080/ failed",
+        description:
+          "Authorization: Bearer [redacted] with [redacted] and api_key=[redacted]",
+      },
+    },
+    {
+      label: "caps oversized title and description at 1,000 characters",
+      update: {
+        sessionUpdate: "notice",
+        severity: "error",
+        title: "t".repeat(1_500),
+        description: "d".repeat(1_500),
+      },
+      expected: {
+        kind: "notice",
+        severity: "error",
+        title: `${"t".repeat(1_000)}…`,
+        description: `${"d".repeat(1_000)}…`,
+      },
+    },
+    {
+      label:
+        "normalizes unknown severity and falls back when title is blank after redaction",
+      update: {
+        sessionUpdate: "notice",
+        severity: "unknown",
+        title: "   \n    at open (node:fs:1:2)\n",
+        description: "Retry with http://alice:placeholder@proxy.test/",
+      },
+      expected: {
+        kind: "notice",
+        severity: "info",
+        title: "Agent notice",
+        description: "Retry with http://[redacted]@proxy.test/",
+      },
+    },
+    {
+      label:
+        "drops a notice whose title and description are empty after redaction",
+      update: {
+        sessionUpdate: "notice",
+        severity: "warning",
+        title: "    at open (node:fs:1:2)\n",
+        description: "   ",
+      },
+      expected: null,
+    },
+  ])("sanitizes a notice: $label", ({ update, expected }) => {
+    // When
+    const result = toAgentUpdate(update)
+
+    // Then
+    expect(result).toEqual(expected)
+  })
 })
 
 describe("what a tool call shows", () => {

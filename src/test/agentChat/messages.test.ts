@@ -459,100 +459,189 @@ describe("AgentChat", () => {
   it.each([
     "tools startup tool_call",
     "tools startup notice",
+    "warm start error",
+    "setting refusal",
     "reopenSession error",
-    "agent notice log",
-  ] as const)("redacts credentials in %s error and log sinks", async (sink) => {
-    // Given an agent reporting a benign synthetic proxy URL with userinfo
-    const raw = "Proxy http://alice:placeholder@proxy.test:8080/ refused"
-    const redacted = "Proxy http://[redacted]@proxy.test:8080/ refused"
-    let opened = 0
-    const app = acp
-      .agent()
-      .onRequest("initialize", () => ({
-        protocolVersion: acp.PROTOCOL_VERSION,
-        agentCapabilities: { sessionCapabilities: { resume: {} } },
-      }))
-      .onRequest("session/new", async ({ client }) => {
-        const sessionId = `s-${++opened}`
-        if (sink === "tools startup tool_call") {
-          await client.notify("session/update", {
+    "turn error",
+    "active-turn notice",
+    "reopened-session notice",
+    "rejected link",
+  ] as const)(
+    "redacts credentials across %s log and console sinks",
+    async (sink) => {
+      // Given an agent reporting a benign synthetic credential in the sink
+      const raw = "Proxy http://alice:placeholder@proxy.test:8080/ refused"
+      const redacted = "Proxy http://[redacted]@proxy.test:8080/ refused"
+      const badLink = "ftp://proxy.test/auth?key=placeholder123"
+      const redactedLink = "ftp://proxy.test/auth?key=[redacted]"
+      let opened = 0
+      const app = acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+          agentCapabilities: { sessionCapabilities: { resume: {} } },
+        }))
+        .onRequest("session/new", async ({ client }) => {
+          if (sink === "warm start error") throw new Error(raw)
+          const sessionId = `s-${++opened}`
+          if (sink === "tools startup tool_call") {
+            await client.notify("session/update", {
+              sessionId,
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: "startup-1",
+                title: "mcp__questdb_console__startup",
+                status: "failed",
+                content: [
+                  { type: "content", content: { type: "text", text: raw } },
+                ],
+              },
+            })
+          } else if (sink === "tools startup notice") {
+            await client.notify("session/update", {
+              sessionId,
+              update: {
+                sessionUpdate: "notice",
+                severity: "error",
+                title: "MCP server questdb_console failed to start",
+                description: raw,
+              },
+            })
+          }
+          return {
             sessionId,
-            update: {
-              sessionUpdate: "tool_call",
-              toolCallId: "startup-1",
-              title: "mcp__questdb_console__startup",
-              status: "failed",
-              content: [
-                { type: "content", content: { type: "text", text: raw } },
+            ...(sink === "setting refusal" && {
+              configOptions: [
+                {
+                  id: "model",
+                  name: "Model",
+                  category: "model",
+                  type: "select" as const,
+                  currentValue: "fast",
+                  options: [
+                    { value: "fast", name: "Fast" },
+                    { value: "deep", name: "Deep" },
+                  ],
+                },
               ],
-            },
-          })
-        } else if (sink === "tools startup notice") {
-          await client.notify("session/update", {
-            sessionId,
-            update: {
-              sessionUpdate: "notice",
-              severity: "error",
-              title: "MCP server questdb_console failed to start",
-              description: raw,
-            },
-          })
-        }
-        return { sessionId }
-      })
-      .onRequest("session/resume", () => {
-        throw new Error(raw)
-      })
-      .onRequest("session/prompt", async ({ client, params }) => {
-        if (sink === "agent notice log") {
-          await client.notify("session/update", {
-            sessionId: params.sessionId,
-            update: {
-              sessionUpdate: "notice",
-              severity: "warning",
-              title: "Proxy warning",
-              description: raw,
-            },
-          })
-        }
-        return { stopReason: "end_turn" }
-      })
-    useAgent(app)
-    const log = vi.fn<Log>()
-    const { chat, outbox, store } = await startChat({ log })
+            }),
+          }
+        })
+        .onRequest("session/set_config_option", () => {
+          if (sink === "setting refusal") throw new Error(raw)
+          return { configOptions: [] }
+        })
+        .onRequest("session/resume", () => {
+          if (sink === "reopenSession error") throw new Error(raw)
+          return {}
+        })
+        .onRequest("session/prompt", async ({ client, params }) => {
+          if (sink === "turn error") throw new Error(raw)
+          if (
+            sink === "active-turn notice" ||
+            sink === "reopened-session notice"
+          ) {
+            await client.notify("session/update", {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "notice",
+                severity: "warning",
+                title: `Warning: ${raw}`,
+                description: raw,
+              },
+            })
+          } else if (sink === "rejected link") {
+            await client.request("elicitation/create", {
+              mode: "url",
+              sessionId: params.sessionId,
+              elicitationId: "bad-link",
+              url: badLink,
+              message: "Open link",
+            })
+          }
+          return { stopReason: "end_turn" }
+        })
+      useAgent(app)
+      const log = vi.fn<Log>()
+      const { chat, outbox, store } = await startChat({ log })
 
-    // When the path runs
-    if (sink === "reopenSession error") {
-      await waitFor(outbox, isReady)
-      await store.compareAndSet("c1", undefined, {
-        sessionId: "saved-1",
-        instructionsPending: false,
-      })
-      prompt(chat, "c1", "hello")
-      await waitFor(outbox, turnEnd("c1"))
-    } else if (sink === "agent notice log") {
-      await waitFor(outbox, isReady)
-      prompt(chat, "c1", "hello")
-      await waitFor(outbox, turnEnd("c1"))
-    } else {
-      await waitFor(outbox, isError)
-      prompt(chat, "c1", "hello")
-      await waitFor(outbox, turnEnd("c1"))
-    }
+      // When the path runs
+      if (sink === "warm start error") {
+        await waitFor(outbox, isError)
+      } else if (sink === "setting refusal") {
+        await waitFor(outbox, isReady)
+        pick(chat, "deep", null)
+        await vi.waitFor(() =>
+          expect(log).toHaveBeenCalledWith(
+            "WARN",
+            expect.stringContaining("agent refused a setting:"),
+          ),
+        )
+      } else if (
+        sink === "reopenSession error" ||
+        sink === "reopened-session notice"
+      ) {
+        await waitFor(outbox, isReady)
+        await store.compareAndSet("c1", undefined, {
+          sessionId: "saved-1",
+          instructionsPending: false,
+        })
+        prompt(chat, "c1", "hello")
+        await waitFor(outbox, turnEnd("c1"))
+      } else if (
+        sink === "tools startup tool_call" ||
+        sink === "tools startup notice"
+      ) {
+        await waitFor(outbox, isError)
+        prompt(chat, "c1", "hello")
+        await waitFor(outbox, turnEnd("c1"))
+      } else {
+        await waitFor(outbox, isReady)
+        prompt(chat, "c1", "hello")
+        await waitFor(outbox, turnEnd("c1"))
+      }
 
-    // Then every log sink redacts the credentials, and tools-failure errors do too
-    const logged = JSON.stringify(log.mock.calls)
-    expect(logged).toContain(redacted)
-    expect(logged).not.toContain("placeholder")
-    if (sink === "tools startup tool_call" || sink === "tools startup notice") {
-      expect(outbox.find(isError)?.error).toContain(redacted)
-      expect(outbox.find(turnEnd("c1"))?.result).toMatchObject({
-        outcome: "failed",
-        error: expect.stringContaining(redacted) as unknown,
-      })
-      expect(JSON.stringify(outbox)).not.toContain("placeholder")
-    }
-  })
+      // Then neither log nor console frames leak the credential
+      const expected = sink === "rejected link" ? redactedLink : redacted
+      const logged = JSON.stringify(log.mock.calls)
+      const sent = JSON.stringify(outbox)
+      expect(logged).toContain(expected)
+      expect(logged).not.toContain("placeholder")
+      expect(sent).not.toContain("placeholder")
+
+      if (
+        sink === "tools startup tool_call" ||
+        sink === "tools startup notice"
+      ) {
+        expect(outbox.find(isError)?.error).toContain(redacted)
+        expect(outbox.find(turnEnd("c1"))?.result).toMatchObject({
+          outcome: "failed",
+          error: expect.stringContaining(redacted) as unknown,
+        })
+        expect(noticesOf(outbox, "c1")).toEqual([])
+      } else if (sink === "warm start error") {
+        expect(outbox.find(isError)?.error).toContain(redacted)
+      } else if (sink === "turn error") {
+        expect(outbox.find(turnEnd("c1"))?.result).toEqual({
+          outcome: "failed",
+          error: redacted,
+        })
+      } else if (sink === "active-turn notice") {
+        expect(noticesOf(outbox, "c1")).toEqual([
+          {
+            kind: "notice",
+            severity: "warning",
+            title: `Warning: ${redacted}`,
+            description: redacted,
+          },
+        ])
+      } else if (sink === "reopened-session notice") {
+        expect(noticesOf(outbox, "c1")).toEqual([])
+      } else if (sink === "rejected link") {
+        expect(outbox.some(isQuestion)).toBe(false)
+      }
+    },
+  )
 
   it("says once that an agent answered without asking for the QuestDB tools", async () => {
     // Given an agent that does not load them, and a command, which can run

@@ -6,12 +6,29 @@ import type {
   AgentUpdate,
 } from "../agentProtocol.js"
 import { contentMarkdown } from "./agentContent.js"
+import { showable } from "./agentErrors.js"
 
 const NOTICE_SEVERITIES: ReadonlySet<string> = new Set([
   "info",
   "warning",
   "error",
 ])
+
+const showableNotice = (
+  update: Extract<acp.SessionUpdate, { sessionUpdate: "notice" }>,
+): Extract<AgentUpdate, { kind: "notice" }> | null => {
+  const title = showable(update.title)
+  const description = update.description ? showable(update.description) : ""
+  if (!title && !description) return null
+  return {
+    kind: "notice",
+    severity: NOTICE_SEVERITIES.has(update.severity)
+      ? (update.severity as AgentNoticeSeverity)
+      : "info",
+    title: title || "Agent notice",
+    description: description || null,
+  }
+}
 
 // What the console gets of each session update. Every kind ACP defines is
 // listed: one added to ACP fails to compile here until it is handled or
@@ -71,14 +88,7 @@ export const toAgentUpdate = (
         })),
       }
     case "notice":
-      return {
-        kind: "notice",
-        severity: NOTICE_SEVERITIES.has(update.severity)
-          ? (update.severity as AgentNoticeSeverity)
-          : "info",
-        title: update.title,
-        description: update.description ?? null,
-      }
+      return showableNotice(update)
     // Dropped on purpose:
     // - user_message_chunk: the user's own message, replayed when a session
     //   is reopened;

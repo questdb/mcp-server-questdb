@@ -4,6 +4,7 @@ import {
   AgentUnusable,
   describeAgentError,
   needsFreshProcess,
+  toolsFailureIn,
 } from "../agent/agentErrors.js"
 
 describe("agent errors", () => {
@@ -202,9 +203,27 @@ describe("agent errors", () => {
       new Error(reason),
       new AgentUnusable(reason),
     ].map((error) => describeAgentError(error, launch("claude", "Claude Code")))
+    const startupTool = toolsFailureIn({
+      sessionUpdate: "tool_call",
+      toolCallId: "startup-1",
+      title: "mcp__questdb_console__startup",
+      status: "failed",
+      content: [{ type: "content", content: { type: "text", text: reason } }],
+    })
+    const startupNotice = toolsFailureIn({
+      sessionUpdate: "notice",
+      severity: "error",
+      title: "MCP server questdb_console failed to start",
+      description: reason,
+    })
+    const prefixed = `MCP server questdb_console failed to start: ${expected}`
+    const expectedNotice =
+      prefixed.length > 1_000 ? `${prefixed.slice(0, 1_000)}…` : prefixed
 
     // Then
     expect(messages).toEqual([expected, expected, expected])
+    expect(startupTool).toBe(expected)
+    expect(startupNotice).toBe(expectedNotice)
   })
 
   it.each([

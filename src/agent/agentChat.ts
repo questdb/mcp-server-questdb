@@ -15,6 +15,7 @@ import type {
   AgentResume,
   AgentState,
   AgentTurnResult,
+  AgentUpdate,
 } from "../agentProtocol.js"
 import { questionAnswerError } from "../agentProtocol.js"
 import type { Log } from "../types.js"
@@ -1813,13 +1814,13 @@ export class AgentChat implements AgentChannel {
     // Notices are logged; those during a turn are also shown in its reply,
     // unless they are about reopening the session.
     const session = this.sessions.get(conversationId)
+    let notice: AgentUpdate | null = null
     if (notification.update.sessionUpdate === "notice") {
-      const { severity, title, description } = notification.update
-      const safeTitle = showable(title)
-      const safeDescription = description ? showable(description) : ""
+      notice = toAgentUpdate(notification.update, this.config.launch.id)
+      if (notice?.kind !== "notice") return
       this.config.log(
-        severity === "info" ? "INFO" : "WARN",
-        `agent notice: ${safeTitle}${safeDescription ? ` (${safeDescription})` : ""}`,
+        notice.severity === "info" ? "INFO" : "WARN",
+        `agent notice: ${notice.title}${notice.description ? ` (${notice.description})` : ""}`,
       )
       if (session?.reopened) return
     } else if (session?.reopened) {
@@ -1839,13 +1840,15 @@ export class AgentChat implements AgentChannel {
       if (request && sent.sessionUpdate === "tool_call_update")
         this.showRequested(request, generation, turn)
     }
-    const parsed = toAgentUpdate(
-      sent.sessionUpdate === "tool_call" &&
-        turn.requestedToolCalls.has(sent.toolCallId)
-        ? { ...sent, sessionUpdate: "tool_call_update" }
-        : sent,
-      this.config.launch.id,
-    )
+    const parsed =
+      notice ??
+      toAgentUpdate(
+        sent.sessionUpdate === "tool_call" &&
+          turn.requestedToolCalls.has(sent.toolCallId)
+          ? { ...sent, sessionUpdate: "tool_call_update" }
+          : sent,
+        this.config.launch.id,
+      )
     if (!parsed) return
     let update = parsed
     if (update.kind === "tool_call" || update.kind === "tool_call_update") {
@@ -2070,7 +2073,7 @@ export class AgentChat implements AgentChannel {
     if (!address) {
       this.config.log(
         "WARN",
-        `agent asked to open a link that is not a web page: ${redactUrlCredentials(url)}`,
+        `agent asked to open a link that is not a web page: ${showable(redactUrlCredentials(url))}`,
       )
       return { action: "decline" }
     }
