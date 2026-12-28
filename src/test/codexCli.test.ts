@@ -183,12 +183,6 @@ describe("isWindowsCommandNotFound", () => {
 })
 
 describe("winQuote", () => {
-  it("doubles percent signs so cmd.exe does not expand env references", () => {
-    expect(winQuote("LOG_PATH=%TEMP%\\bridge.log")).toBe(
-      '"LOG_PATH=%%TEMP%%\\bridge.log"',
-    )
-  })
-
   it("quotes paths containing parentheses", () => {
     expect(winQuote("C:\\QuestDB(test)\\mcp-server-questdb-0.4.0.mjs")).toBe(
       '"C:\\QuestDB(test)\\mcp-server-questdb-0.4.0.mjs"',
@@ -217,6 +211,10 @@ describe("winQuote", () => {
     ["backslash-quote", 'a\\"b'],
     ["leading uneven quote", '"a'],
     ["trailing uneven quote", 'a"'],
+    ["percent env reference", "LOG_PATH=%TEMP%\\bridge.log"],
+    ["percent encoding", "http://127.0.0.1:9000/a%20b"],
+    ["delayed expansion", "LOG_PATH=!TEMP!\\bridge.log"],
+    ["literal exclamation", "hello!"],
   ])("rejects %s that cmd.exe cannot quote safely", (_label, value) => {
     expect(() => winQuote(value)).toThrow()
   })

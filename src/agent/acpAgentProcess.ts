@@ -98,11 +98,11 @@ export const windowsTaskkillPath = (
 // Windows .cmd/.bat shims cannot be spawned directly without a shell; with a
 // shell enabled, Node joins the command and args with spaces without quoting
 // them, so quote anything cmd.exe would mangle. cmd.exe terminates commands on
-// CR/LF even inside quotes and treats `"` (not `\"`) as toggling quote mode, so
-// line breaks, NUL bytes, and literal quotes cannot be forwarded safely through
-// a batch shim and are rejected up front. Percent signs are doubled even inside
-// quotes because cmd.exe expands %NAME% before launching the shim. Parentheses
-// and batch parameter separators (,;=!) are quoted too: legacy cmd shims expand
+// CR/LF even inside quotes, treats `"` (not `\"`) as toggling quote mode, and
+// expands %VAR% (and !VAR! when DelayedExpansion is enabled in the registry)
+// even inside quotes — none of those can be forwarded safely through cmd.exe
+// /d /s /c into a batch shim, so they are rejected up front. Parentheses and
+// batch parameter separators (,;=) are quoted too: legacy cmd shims expand
 // their arguments inside an IF (...) ELSE (...) block, where a bare ")" in a
 // standalone bundle path such as C:\QuestDB(test)\... would terminate the block.
 export const winQuote = (a: string): string => {
@@ -116,8 +116,13 @@ export const winQuote = (a: string): string => {
       'Cannot pass double quotes (") to a Windows .cmd/.bat launcher',
     )
   }
-  return a === "" || /[\s&|<>^%()!;=,]/.test(a)
-    ? `"${a.replace(/%/g, "%%").replace(/(\\+)$/, "$1$1")}"`
+  if (/[%!]/.test(a)) {
+    throw new Error(
+      "Cannot pass percent (%) or exclamation (!) characters to a Windows .cmd/.bat launcher",
+    )
+  }
+  return a === "" || /[\s&|<>^();=,]/.test(a)
+    ? `"${a.replace(/(\\+)$/, "$1$1")}"`
     : a
 }
 
@@ -130,8 +135,9 @@ export const needsWindowsShell = (
 ): boolean => platform === "win32" && /\.(cmd|bat)$/i.test(command)
 
 // The command to spawn. Through a shell, Node joins the command and its
-// arguments with spaces and cmd.exe splits them again, so paths with spaces,
-// `%` references, or metacharacters are quoted and escaped to stay whole.
+// arguments with spaces and cmd.exe splits them again, so paths with spaces or
+// metacharacters are quoted to stay whole and unsafe shell characters fail
+// closed in winQuote.
 export const spawnCommandOf = (
   launch: Pick<AgentLaunch, "command" | "shell">,
 ): string => {

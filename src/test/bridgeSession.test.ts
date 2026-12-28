@@ -16,6 +16,7 @@ import {
   CONSOLE_AGENT_CHAT_WAIT_MS,
   watchConsoleAgentChat,
 } from "../agent/connect.js"
+import { describeAgentError } from "../agent/agentErrors.js"
 import type { AgentToolsState, LastMessage } from "../agent/agentChat.js"
 import { WebSocket } from "ws"
 import { createBrowserConn } from "../wsServer.js"
@@ -2342,6 +2343,71 @@ describe("BridgeSession — agent channel", () => {
       )
     },
   )
+
+  it("omits the AI Assistant restart hint when the error requires restarting connect", () => {
+    // Given an Antigravity session using GEMINI_API_KEY
+    const { session } = makeSession()
+    const print = vi.fn<(lines: string[]) => void>()
+    const watched = watchConsoleAgentChat(makeAgentChannel(), print)
+    session.attachAgentChannel(watched)
+    const browser = makeFakeBrowser()
+    session.attachBrowser(browser.conn)
+    sendHello(session)
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_settings",
+      model: null,
+      effort: null,
+    })
+
+    // When the agent fails with the GEMINI_API_KEY error that tells the user to restart connect
+    const apiKeyError = describeAgentError(
+      { code: -32000 },
+      {
+        id: "antigravity",
+        label: "Antigravity",
+        command: "agy",
+        args: [],
+        env: {},
+        authMethodId: "gemini-api-key",
+      },
+    )
+    watched.onAgentStatus(
+      {
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_status",
+        state: "error",
+        error: apiKeyError,
+        config: null,
+      },
+      "unknown",
+      null,
+    )
+
+    // Then the terminal does not contradict the error by offering to restart from the AI Assistant
+    expect(print).toHaveBeenLastCalledWith([
+      `Claude Code does not work in the AI Assistant. ${apiKeyError}`,
+    ])
+
+    // When a regular agent error occurs later
+    watched.onAgentStatus(
+      {
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_status",
+        state: "error",
+        error: "The agent stopped.",
+        config: null,
+      },
+      "unknown",
+      null,
+    )
+
+    // Then the AI Assistant restart hint is still printed
+    expect(print).toHaveBeenLastCalledWith([
+      "Claude Code does not work in the AI Assistant. The agent stopped.",
+      "You can start it again from the AI Assistant.",
+    ])
+  })
 
   it("reports a frame for a closing socket as not sent", () => {
     // Given a paired console whose socket starts to close

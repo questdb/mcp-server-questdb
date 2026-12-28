@@ -11,29 +11,33 @@ const SERVER = escapeRegExp(QUESTDB_MCP_SERVER_NAME)
 // Claude Code and Pi use `mcp__<server>__<tool>`, Codex `mcp.<server>.<tool>`,
 // Antigravity `mcp_<server>_<8hex>_<tool>` (or `mcp_<server>_<tool>`), and
 // OpenCode `<server>_<tool>`.
-const QUESTDB_TOOL_NAME = new RegExp(
-  `^(?:mcp__${SERVER}__|mcp\\.${SERVER}\\.|mcp_${SERVER}_(?:[0-9a-fA-F]{8}_)?|${SERVER}_)([a-z][a-z_]*)$`,
+const MCP_QUESTDB_TOOL_NAME = new RegExp(
+  `^(?:mcp__${SERVER}__|mcp\\.${SERVER}\\.|mcp_${SERVER}_(?:[0-9a-fA-F]{8}_)?)([a-z][a-z_]*)$`,
 )
+const OPENCODE_QUESTDB_TOOL_NAME = new RegExp(`^${SERVER}_([a-z][a-z_]*)$`)
 
 const KNOWN_QUESTDB_TOOLS = new Set(BUNDLED_CHAT_TOOLS.map(({ name }) => name))
 
 // Commands and file changes. The exact name of a known QuestDB tool counts
 // before the kind, as an agent can tag any MCP call as "execute", like Codex.
-// The kind decides only for a QuestDB-shaped name of no known tool. Keep the
-// kinds and this order aligned with the console's `agentToolCalls.ts`.
+// The kind decides only for an explicit MCP-prefixed name of no known tool,
+// failing closed when kind is absent. Keep the kinds and this order aligned
+// with the console's `agentToolCalls.ts`.
 const LOCAL_ACTION_KINDS = new Set(["execute", "edit", "delete", "move"])
 
 // Only the structured tool name identifies a QuestDB tool. The title is free
 // text the agent writes (often the command or file path), so it never counts.
 export const isQuestdbToolCall = (toolCall: acp.ToolCallUpdate): boolean => {
-  const isLocalAction = !!toolCall.kind && LOCAL_ACTION_KINDS.has(toolCall.kind)
+  const isLocalAction = !toolCall.kind || LOCAL_ACTION_KINDS.has(toolCall.kind)
   const metaToolName = (
     toolCall._meta as { toolName?: unknown } | null | undefined
   )?.toolName
   return [toolCall.name, metaToolName].some((name) => {
-    const tool =
-      typeof name === "string" ? QUESTDB_TOOL_NAME.exec(name)?.[1] : undefined
-    return !!tool && (KNOWN_QUESTDB_TOOLS.has(tool) || !isLocalAction)
+    if (typeof name !== "string") return false
+    const mcpTool = MCP_QUESTDB_TOOL_NAME.exec(name)?.[1]
+    if (mcpTool) return KNOWN_QUESTDB_TOOLS.has(mcpTool) || !isLocalAction
+    const openCodeTool = OPENCODE_QUESTDB_TOOL_NAME.exec(name)?.[1]
+    return !!openCodeTool && KNOWN_QUESTDB_TOOLS.has(openCodeTool)
   })
 }
 

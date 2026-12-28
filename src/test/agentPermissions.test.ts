@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest"
-import { autoApprovalOf, isQuestdbToolCall } from "../agent/agentPermissions.js"
+import {
+  autoApprovalOf,
+  canChangeMachine,
+  isQuestdbToolCall,
+} from "../agent/agentPermissions.js"
 
 describe("agent permissions", () => {
   const request = (toolCall: Record<string, unknown>) => ({
@@ -94,4 +98,80 @@ describe("agent permissions", () => {
       }),
     ).toBeNull()
   })
+
+  it.each([
+    {
+      label: "unprefixed unknown questdb_console_ tool with read kind",
+      toolCall: { name: "questdb_console_backup", kind: "read" as const },
+      isQuestdb: false,
+      optionId: "once",
+      changesMachine: false,
+    },
+    {
+      label: "unprefixed unknown questdb_console_ tool with other kind",
+      toolCall: { name: "questdb_console_backup", kind: "other" as const },
+      isQuestdb: false,
+      optionId: "once",
+      changesMachine: false,
+    },
+    {
+      label: "unprefixed unknown questdb_console_ tool without kind",
+      toolCall: { name: "questdb_console_backup" },
+      isQuestdb: false,
+      optionId: "once",
+      changesMachine: true,
+    },
+    {
+      label: "explicit MCP-prefixed unknown tool without kind",
+      toolCall: { name: "mcp__questdb_console__custom" },
+      isQuestdb: false,
+      optionId: "once",
+      changesMachine: true,
+    },
+    {
+      label: "explicit MCP-prefixed unknown tool with explicit read kind",
+      toolCall: {
+        name: "mcp__questdb_console__custom",
+        kind: "read" as const,
+      },
+      isQuestdb: true,
+      optionId: "always",
+      changesMachine: false,
+    },
+    {
+      label: "known unprefixed OpenCode QuestDB tool without kind",
+      toolCall: { name: "questdb_console_get_tables" },
+      isQuestdb: true,
+      optionId: "always",
+      changesMachine: false,
+    },
+    {
+      label: "known unprefixed OpenCode QuestDB tool with execute kind",
+      toolCall: {
+        name: "questdb_console_get_tables",
+        kind: "execute" as const,
+      },
+      isQuestdb: true,
+      optionId: "always",
+      changesMachine: false,
+    },
+  ])(
+    "classifies $label fail-closed",
+    ({ toolCall, isQuestdb, optionId, changesMachine }) => {
+      // Given a permission request for the tool call
+      const call = { toolCallId: "t1", ...toolCall }
+
+      // When checking QuestDB identity, auto-approval, and machine-change risk
+      const recognized = isQuestdbToolCall(call)
+      const approved = autoApprovalOf(request(toolCall))
+      const mutates = canChangeMachine(call)
+
+      // Then unprefixed unknown names and omitted kinds never get allow_always
+      expect(recognized).toBe(isQuestdb)
+      expect(approved).toEqual({
+        outcome: { outcome: "selected", optionId },
+      })
+      expect(mutates).toBe(changesMachine)
+    },
+  )
 })

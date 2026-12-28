@@ -501,25 +501,37 @@ describe("spawnCommandOf", () => {
     expect(spawnCommandOf({ command: "/usr/bin/node" })).toBe("/usr/bin/node")
   })
 
-  it("escapes % and quotes shell arguments and matches Windows .cmd/.bat case-insensitively", () => {
-    // Given a Windows batch launcher path and args with spaces, %, trailing backslash, and empty string
-    const command = "C:\\Users\\My %TEMP%\\agent.cmd"
-    const args = ["--dir", "C:\\Program Files\\My Workspace\\", "%APPDATA%", ""]
+  it("quotes shell arguments, rejects % and ! through cmd.exe, and matches Windows .cmd/.bat case-insensitively", () => {
+    // Given a Windows batch launcher path and args with spaces, trailing backslash, and empty string
+    const command = "C:\\Users\\My (Work)\\agent.cmd"
+    const args = ["--dir", "C:\\Program Files\\My Workspace\\", ""]
+    const unsafeArgs = ["%APPDATA%", "!APPDATA!"]
 
     // When preparing the command and arguments for shell vs direct spawn
     const quotedCommand = spawnCommandOf({ command, shell: true })
     const quotedArgs = spawnArgsOf({ args, shell: true })
-    const rawArgs = spawnArgsOf({ args, shell: false })
+    const rawArgs = spawnArgsOf({ args: unsafeArgs, shell: false })
 
-    // Then shell launches quote and escape every piece, and .cmd/.bat match regardless of case
-    expect(quotedCommand).toBe('"C:\\Users\\My %%TEMP%%\\agent.cmd"')
+    // Then shell launches quote safe pieces, reject %/! fail-closed, and .cmd/.bat match regardless of case
+    expect(quotedCommand).toBe('"C:\\Users\\My (Work)\\agent.cmd"')
     expect(quotedArgs).toEqual([
       "--dir",
       '"C:\\Program Files\\My Workspace\\\\"',
-      '"%%APPDATA%%"',
       '""',
     ])
-    expect(rawArgs).toEqual(args)
+    expect(() =>
+      spawnCommandOf({ command: "C:\\Users\\My %TEMP%\\agent.cmd", shell: true }),
+    ).toThrow()
+    expect(() =>
+      spawnCommandOf({ command: "C:\\Users\\My !TEMP!\\agent.cmd", shell: true }),
+    ).toThrow()
+    expect(() =>
+      spawnArgsOf({ args: ["%APPDATA%"], shell: true }),
+    ).toThrow()
+    expect(() =>
+      spawnArgsOf({ args: ["!APPDATA!"], shell: true }),
+    ).toThrow()
+    expect(rawArgs).toEqual(unsafeArgs)
     expect(needsWindowsShell("C:\\bin\\AGENT.CMD", "win32")).toBe(true)
     expect(needsWindowsShell("C:\\bin\\agent.bat", "win32")).toBe(true)
     expect(needsWindowsShell("C:\\bin\\agent.exe", "win32")).toBe(false)

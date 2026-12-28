@@ -127,6 +127,13 @@ const showable = (reason: string): string => {
     : safe
 }
 
+const ANTIGRAVITY_API_KEY_ERROR =
+  "Check your Google AI Studio API key in GEMINI_API_KEY, then restart the connect command."
+
+export const needsConnectRestart = (
+  error: string | null | undefined,
+): boolean => error === ANTIGRAVITY_API_KEY_ERROR
+
 // Turns an agent failure into a message the console can show as is.
 export const describeAgentError = (
   err: unknown,
@@ -138,7 +145,7 @@ export const describeAgentError = (
   if (isAuthError(err)) {
     if (launch.id === "antigravity")
       return launch.authMethodId === "gemini-api-key"
-        ? "Check your Google AI Studio API key in GEMINI_API_KEY, then restart the connect command."
+        ? ANTIGRAVITY_API_KEY_ERROR
         : "Sign in with agy in your terminal and try again, or export GEMINI_API_KEY and restart the connect command."
     return `Open ${launch.label} in your terminal and sign in, then try again.`
   }

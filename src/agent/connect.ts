@@ -18,6 +18,7 @@ import {
   type AgentToolsState,
   type LastMessage,
 } from "./agentChat.js"
+import { needsConnectRestart } from "./agentErrors.js"
 import {
   AgentNotRunnable,
   resolveAgentLaunch,
@@ -119,11 +120,12 @@ export const watchConsoleAgentChat = (
         "If the Web Console shows a connection dialog, accept it.",
         "If it shows no dialog, it does not support agent chat. Update QuestDB, then open the link again.",
       ]
-    if (status?.state === "error")
-      return [
-        `${label} does not work in the AI Assistant. ${status.error ?? ""}`,
-        "You can start it again from the AI Assistant.",
-      ]
+    if (status?.state === "error") {
+      const headline = `${label} does not work in the AI Assistant.${status.error ? ` ${status.error}` : ""}`
+      return needsConnectRestart(status.error)
+        ? [headline]
+        : [headline, "You can start it again from the AI Assistant."]
+    }
     if (status?.state !== "ready") return null
     // The next message starts it again, which is no news until it is answered.
     if (lastMessage === "failed" || tools === "failed")
