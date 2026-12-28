@@ -48,6 +48,35 @@ describe("AgentChat", () => {
     expect(replyText(outbox, "c1")).toBe("link:accept")
   })
 
+  it("normalizes non-canonical raw link URLs repeated in the elicitation message", async () => {
+    // Given an agent that repeats a non-canonical URL in its elicitation message
+    const rawUrl = "HTTPS://Auth.Example.COM:443?state=abc&code=secret"
+    const canonicalUrl = "https://auth.example.com/?state=abc&code=secret"
+    useAgent(
+      agentThat(async ({ client, params }) => {
+        await client.request("elicitation/create", {
+          mode: "url",
+          sessionId: params.sessionId,
+          elicitationId: "raw-url-link",
+          url: rawUrl,
+          message: `Open ${rawUrl} to sign in.`,
+        })
+        return { stopReason: "end_turn" }
+      }),
+    )
+    const { chat, outbox } = await startChat()
+
+    // When the elicitation is forwarded to the console
+    prompt(chat, "c1", "sign in")
+    const request = await waitFor(outbox, isQuestion)
+    answerQuestion(chat, request.requestId, {})
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then both url and message carry the canonical URL
+    expect(request.url).toBe(canonicalUrl)
+    expect(request.message).toBe(`Open ${canonicalUrl} to sign in.`)
+  })
+
   it.each([
     [
       "https://alice:secret@example.com/authorize",

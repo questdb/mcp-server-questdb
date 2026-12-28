@@ -2077,10 +2077,12 @@ export class AgentChat implements AgentChannel {
       )
       return { action: "decline" }
     }
+    const message =
+      url === address.href ? text : text.replaceAll(url, () => address.href)
     const outcome = await this.askQuestion(
       conversationId,
       generation,
-      text,
+      message,
       [],
       signal,
       {
