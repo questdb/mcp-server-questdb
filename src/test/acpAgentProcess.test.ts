@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it, onTestFinished, vi } from "vitest"
-import { AcpAgentProcess } from "../agent/acpAgentProcess.js"
+import { AcpAgentProcess, spawnEnvOf } from "../agent/acpAgentProcess.js"
 import type { Log } from "../types.js"
 import { isRunning, pidsIn } from "./agentChat/harness.js"
 
@@ -85,6 +85,97 @@ describe("AcpAgentProcess", () => {
       expect(readFileSync(pidFile, "utf8")).toBe(`${expected}\n`)
     },
   )
+
+  it.each<
+    [
+      string,
+      NodeJS.Platform,
+      NodeJS.ProcessEnv,
+      Record<string, string>,
+      NodeJS.ProcessEnv,
+    ]
+  >([
+    [
+      "emits only NO_PROXY when unset on Windows",
+      "win32",
+      { HTTP_PROXY: "http://proxy" },
+      {},
+      { HTTP_PROXY: "http://proxy", NO_PROXY: "127.0.0.1,localhost" },
+    ],
+    [
+      "replaces mixed-case No_Proxy on Windows without emitting no_proxy",
+      "win32",
+      {
+        No_Proxy: "corp.example",
+        HTTP_PROXY: "http://proxy",
+        https_proxy: "https://proxy",
+      },
+      {},
+      {
+        HTTP_PROXY: "http://proxy",
+        https_proxy: "https://proxy",
+        NO_PROXY: "corp.example,127.0.0.1,localhost",
+      },
+    ],
+    [
+      "emits only NO_PROXY and strips proxies when Windows NO_PROXY is *",
+      "win32",
+      {
+        NO_PROXY: "*",
+        HTTP_PROXY: "http://proxy",
+        https_proxy: "https://proxy",
+        ALL_PROXY: "socks5://proxy",
+      },
+      {},
+      { NO_PROXY: "*,127.0.0.1,localhost" },
+    ],
+    [
+      "strips proxies when mixed-case Windows No_Proxy is *",
+      "win32",
+      {
+        No_Proxy: " * ",
+        Http_Proxy: "http://proxy",
+        All_Proxy: "socks5://proxy",
+        PATH: "C:\\Windows",
+      },
+      {},
+      { PATH: "C:\\Windows", NO_PROXY: "*,127.0.0.1,localhost" },
+    ],
+    [
+      "replaces case-variant keys overridden by launch env on Windows",
+      "win32",
+      { no_proxy: "corp.example", Pi_Coding_Agent_Dir: "~/pi" },
+      { PI_CODING_AGENT_DIR: "C:\\Users\\me\\.pi\\agent" },
+      {
+        NO_PROXY: "corp.example,127.0.0.1,localhost",
+        PI_CODING_AGENT_DIR: "C:\\Users\\me\\.pi\\agent",
+      },
+    ],
+    [
+      "keeps dual NO_PROXY and no_proxy on POSIX while stripping mixed-case No_Proxy",
+      "linux",
+      {
+        NO_PROXY: "*",
+        No_Proxy: "stale.example",
+        HTTP_PROXY: "http://proxy",
+        pi_coding_agent_dir: "~/pi",
+      },
+      { PI_CODING_AGENT_DIR: "/home/me/.pi/agent" },
+      {
+        NO_PROXY: "*,127.0.0.1,localhost",
+        no_proxy: "*",
+        pi_coding_agent_dir: "~/pi",
+        PI_CODING_AGENT_DIR: "/home/me/.pi/agent",
+      },
+    ],
+  ])("%s", (_case, platform, env, overrides, expected) => {
+    // Given an inherited environment and launch overrides for the target platform
+    // When preparing the environment block passed to spawn
+    const result = spawnEnvOf(env, overrides, platform)
+
+    // Then the exact expected keys and values are emitted without stale case variants
+    expect(result).toStrictEqual(expected)
+  })
 
   // The bridge can write to a launcher that ended before it learns of the exit.
   it.skipIf(process.platform === "win32").each([

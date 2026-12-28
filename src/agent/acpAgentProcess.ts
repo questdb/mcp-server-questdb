@@ -153,31 +153,74 @@ export const spawnArgsOf = (
 ): string[] => (launch.shell ? launch.args.map(winQuote) : launch.args)
 
 const LOOPBACK_HOSTS = ["127.0.0.1", "localhost"]
+const NO_PROXY_RE = /^no_proxy$/i
+const PROXY_RE = /^(https?|all)_proxy$/i
+
+const exemptLoopback = (value = ""): string => {
+  const hosts = value.split(/[\s,]+/).filter(Boolean)
+  return [...new Set([...hosts, ...LOOPBACK_HOSTS])].join(",")
+}
+
+const windowsNoProxy = (env: NodeJS.ProcessEnv): string | undefined => {
+  const direct = env.NO_PROXY?.trim() || env.no_proxy?.trim()
+  if (direct) return direct
+  for (const [name, value] of Object.entries(env)) {
+    if (NO_PROXY_RE.test(name) && value?.trim()) return value.trim()
+  }
+  return undefined
+}
 
 // The QuestDB tools are on this computer, where an HTTP proxy cannot reach
-// them. Clients read either spelling, so a value set in one is kept in both.
+// them. Clients read either spelling, so a value set in one is kept in both on
+// POSIX; Windows has one case-insensitive spelling, so only NO_PROXY is set.
 // It is also set without a proxy variable: Codex reads the system settings then,
 // and Claude Code can have a proxy in its own settings.
 // The spellings differ for a lone `*`: Codex reads NO_PROXY first and applies
 // `*` to host names only, not to 127.0.0.1. Pi, curl and git take `*` only on
 // its own, and Windows has one spelling, so they get no proxy to use instead.
-const withDirectLoopback = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => {
-  const exempt = (value = ""): string => {
-    const hosts = value.split(/[\s,]+/).filter(Boolean)
-    return [...new Set([...hosts, ...LOOPBACK_HOSTS])].join(",")
-  }
-  const upper = env.NO_PROXY || env.no_proxy
-  const lower = env.no_proxy || env.NO_PROXY
+const withDirectLoopback = (
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): NodeJS.ProcessEnv => {
+  const win32Env = platform === "win32"
+  const upper = win32Env ? windowsNoProxy(env) : env.NO_PROXY || env.no_proxy
+  const lower = win32Env ? upper : env.no_proxy || env.NO_PROXY
   const usesNoProxy = upper?.trim() === "*" && lower?.trim() === "*"
-  return {
-    ...Object.fromEntries(
-      Object.entries(env).filter(
-        ([name]) => !usesNoProxy || !/^(https?|all)_proxy$/i.test(name),
-      ),
+  const base = Object.fromEntries(
+    Object.entries(env).filter(
+      ([name]) =>
+        !NO_PROXY_RE.test(name) && (!usesNoProxy || !PROXY_RE.test(name)),
     ),
-    NO_PROXY: exempt(upper),
-    no_proxy: lower?.trim() === "*" ? "*" : exempt(lower),
+  )
+  return win32Env
+    ? { ...base, NO_PROXY: exemptLoopback(upper) }
+    : {
+        ...base,
+        NO_PROXY: exemptLoopback(upper),
+        no_proxy: lower?.trim() === "*" ? "*" : exemptLoopback(lower),
+      }
+}
+
+export const spawnEnvOf = (
+  env: NodeJS.ProcessEnv,
+  overrides: Record<string, string>,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv => {
+  const direct = withDirectLoopback(env, platform)
+  if (platform !== "win32") return { ...direct, ...overrides }
+  const seen = new Map<string, string>()
+  const merged: NodeJS.ProcessEnv = {}
+  for (const source of [direct, overrides]) {
+    for (const [name, value] of Object.entries(source)) {
+      if (value === undefined) continue
+      const lower = name.toLowerCase()
+      const previous = seen.get(lower)
+      if (previous !== undefined && previous !== name) delete merged[previous]
+      seen.set(lower, name)
+      merged[name] = value
+    }
   }
+  return merged
 }
 
 export const agentStopped = (): Error => new Error("The coding agent stopped.")
@@ -488,7 +531,7 @@ export class AcpAgentProcess {
 
     const child = spawn(spawnCommandOf(launch), spawnArgsOf(launch), {
       cwd,
-      env: { ...withDirectLoopback(process.env), ...launch.env },
+      env: spawnEnvOf(process.env, launch.env),
       stdio: ["pipe", "pipe", "pipe"],
       detached: !isWindows,
       windowsHide: true,
