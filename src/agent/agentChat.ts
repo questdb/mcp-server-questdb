@@ -48,6 +48,7 @@ import {
   AgentUnusable,
   describeAgentError,
   needsFreshProcess,
+  showable,
   toolsFailureIn,
 } from "./agentErrors.js"
 import type { AgentLaunch } from "./agentPresets.js"
@@ -109,7 +110,12 @@ type AgentChatConfig = {
 }
 
 // A request the agent has not answered, and how to stop waiting for it.
-type HeldRequest = { since: number; giveUp: () => void }
+type HeldRequest = {
+  since: number
+  giveUp: () => void
+  limited: boolean
+  timer?: ReturnType<typeof setTimeout>
+}
 
 // Work the agent does for a conversation or a session, one request at a time.
 // When the message that waits for it is stopped it goes on, unless nothing is
@@ -118,6 +124,8 @@ type SharedWork = {
   request?: HeldRequest
   // Whether a message that waited for it was stopped.
   stopped?: boolean
+  // Active messages currently waiting for this work.
+  waiters?: number
 }
 
 // Moves a session to the settings it was last asked to take. A later pick only
@@ -128,6 +136,11 @@ type SettingsChange = SharedWork & {
   // error of that request then only fails those who asked before.
   askedAgain?: boolean
 }
+
+const sameSettings = (
+  a: DesiredAgentConfig | undefined,
+  b: DesiredAgentConfig,
+): boolean => a?.model === b.model && a?.effort === b.effort
 
 type LiveSession = {
   generation: number
@@ -252,8 +265,20 @@ const CANCELLED_ELICITATION: acp.CreateElicitationResponse = {
 const giveUpWhenOld = ({ since, giveUp }: HeldRequest) =>
   setTimeout(giveUp, Math.max(0, since + LEFTOVER_REQUEST_MS - Date.now()))
 
+const syncGiveUpTimer = (work: SharedWork): void => {
+  const { request } = work
+  if (!request) return
+  if (request.limited && (work.waiters ?? 0) > 0) {
+    request.timer ??= giveUpWhenOld(request)
+  } else if (request.timer) {
+    clearTimeout(request.timer)
+    request.timer = undefined
+  }
+}
+
 // The agent's answer to a request of this work, or null once it is given up:
-// by a message that finds it left behind, or by itself when `limited`.
+// by a message that finds it left behind, or by itself while a message waits
+// and `limited`.
 const answerTo = async <T>(
   work: SharedWork,
   answer: Promise<T>,
@@ -263,12 +288,14 @@ const answerTo = async <T>(
   const givenUp = new Promise<null>((resolve) => {
     giveUp = () => resolve(null)
   })
-  const request = (work.request = { since: Date.now(), giveUp })
-  const timer = limited ? giveUpWhenOld(request) : undefined
+  const request: HeldRequest = { since: Date.now(), giveUp, limited }
+  work.request = request
+  syncGiveUpTimer(work)
   try {
     return await Promise.race([answer, givenUp])
   } finally {
-    clearTimeout(timer)
+    clearTimeout(request.timer)
+    request.timer = undefined
     work.request = undefined
   }
 }
@@ -283,21 +310,26 @@ const unlessStopped = async <T>(
   result: Promise<T>,
   signal: AbortSignal,
 ): Promise<T | null> => {
-  const { request, stopped } = work
-  const timer = stopped && request ? giveUpWhenOld(request) : undefined
+  if (signal.aborted) {
+    work.stopped = true
+    return null
+  }
+  work.waiters = (work.waiters ?? 0) + 1
+  if (work.stopped && work.request) work.request.limited = true
+  syncGiveUpTimer(work)
   let onStop = () => {}
   const stop = new Promise<null>((resolve) => {
     onStop = () => {
       work.stopped = true
       resolve(null)
     }
-    if (signal.aborted) onStop()
     signal.addEventListener("abort", onStop, { once: true })
   })
   try {
     return await Promise.race([result, stop])
   } finally {
-    clearTimeout(timer)
+    work.waiters--
+    syncGiveUpTimer(work)
     signal.removeEventListener("abort", onStop)
   }
 }
@@ -870,7 +902,8 @@ export class AgentChat implements AgentChannel {
   // checkTools covers, or once the agent is already reported ready.
   private handleToolsFailure(key: string, reason: string): void {
     const { label } = this.config.launch
-    const error = `${label} could not start the QuestDB tools. Check that no proxy or firewall blocks connections to 127.0.0.1, then try again. ${label} reported: ${reason.slice(0, 300)}`
+    const details = showable(reason).slice(0, 300) || "no reason"
+    const error = `${label} could not start the QuestDB tools. Check that no proxy or firewall blocks connections to 127.0.0.1, then try again. ${label} reported: ${details}`
     this.toolsFailures.set(key, error)
     this.toolsProblem = "failed"
     if (!this.openSessions().some((session) => sessionKey(session) === key))
@@ -965,7 +998,7 @@ export class AgentChat implements AgentChannel {
       if (err instanceof AgentUnusable) throw err
       this.config.log(
         "WARN",
-        `could not reopen agent session ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+        `could not reopen agent session ${sessionId}: ${describeAgentError(err, this.config.launch)}`,
       )
       return null
     } finally {
@@ -1161,6 +1194,10 @@ export class AgentChat implements AgentChannel {
   }: DesiredAgentConfig): Promise<void> {
     if (model === this.settings.model && effort === this.settings.effort) return
     this.settings = { model, effort }
+    if (this.freshProcessNeeded) {
+      this.sendStatus()
+      return
+    }
     const busy = [...this.activeTurns.keys()].map((id) => this.sessions.get(id))
     const idle = this.openSessions().filter((open) => !busy.includes(open))
     // No session reports what a new chat starts with now.
@@ -1172,6 +1209,7 @@ export class AgentChat implements AgentChannel {
   // no message waits for any more: after its turn, and when the agent answers
   // a change that was given up.
   private updateSettingsOf(session: LiveSession): void {
+    if (this.freshProcessNeeded) return
     const conversationId = this.conversationBySession.get(sessionKey(session))
     if (conversationId === undefined || this.activeTurns.has(conversationId))
       return
@@ -1181,7 +1219,21 @@ export class AgentChat implements AgentChannel {
 
   private async takeSettings(session: LiveSession): Promise<void> {
     const { settings } = this
-    await this.applySettingsBetweenTurns(session)
+    try {
+      await this.applySettingsBetweenTurns(session)
+    } catch (err) {
+      if (!this.openSessions().includes(session)) return
+      const error = describeAgentError(err, this.config.launch)
+      this.freshProcessNeeded = true
+      if (
+        this.restartCount === 0 &&
+        (this.status.state !== "error" || this.status.error !== error)
+      ) {
+        this.config.log("WARN", `agent unavailable: ${error}`)
+        this.setStatus({ state: "error", error })
+      }
+      return
+    }
     // A later change reports instead.
     if (this.settings === settings) this.sendStatus()
   }
@@ -1192,6 +1244,7 @@ export class AgentChat implements AgentChannel {
     try {
       await this.applySettings(session, this.settings).done
     } catch (err) {
+      if (needsFreshProcess(err)) throw err
       this.config.log(
         "WARN",
         `agent refused a setting: ${describeAgentError(err, this.config.launch)}`,
@@ -1203,9 +1256,10 @@ export class AgentChat implements AgentChannel {
     session: LiveSession,
     wanted: DesiredAgentConfig,
   ): SettingsChange {
+    const changed = !sameSettings(session.wanted, wanted)
     session.wanted = wanted
     if (session.changing) {
-      session.changing.askedAgain = true
+      if (changed) session.changing.askedAgain = true
       return session.changing
     }
     const change: SettingsChange = { done: Promise.resolve() }
@@ -1234,6 +1288,7 @@ export class AgentChat implements AgentChannel {
         if (!next) return
         const { configId, value } = next
         const setting = `${configId} = ${value}`
+        const alreadyGivenUp = givenUp.has(setting)
         // Asked for again, the agent can still answer the first request first.
         const answer = Promise.race([
           givenUp.get(setting) ?? unanswered(),
@@ -1241,16 +1296,23 @@ export class AgentChat implements AgentChannel {
         ])
         change.askedAgain = false
         try {
-          if (await answerTo(change, answer, change.stopped)) {
+          if (await answerTo(change, answer, Boolean(change.stopped))) {
+            change.stopped = false
             answered.add(configId)
             givenUp.delete(setting)
             this.config.log("INFO", `agent setting: ${setting}`)
           } else {
             givenUp.set(setting, answer)
             this.doubt(session, next)
+            if (alreadyGivenUp) {
+              throw new AgentUnusable(
+                `${this.config.launch.label} did not answer a setting change. Start it again to continue.`,
+              )
+            }
           }
         } catch (err) {
-          if (!change.askedAgain) throw err
+          givenUp.delete(setting)
+          if (needsFreshProcess(err) || !change.askedAgain) throw err
         }
       }
     } finally {
@@ -1711,7 +1773,10 @@ export class AgentChat implements AgentChannel {
     }
     const key = sessionKey({ generation, sessionId: notification.sessionId })
     const toolsFailure = toolsFailureIn(notification.update)
-    if (toolsFailure) this.handleToolsFailure(key, toolsFailure)
+    if (toolsFailure) {
+      this.handleToolsFailure(key, toolsFailure)
+      return
+    }
     if (notification.update.sessionUpdate === "config_option_update") {
       const next = toAgentConfig({
         configOptions: notification.update.configOptions,
@@ -1750,9 +1815,11 @@ export class AgentChat implements AgentChannel {
     const session = this.sessions.get(conversationId)
     if (notification.update.sessionUpdate === "notice") {
       const { severity, title, description } = notification.update
+      const safeTitle = showable(title)
+      const safeDescription = description ? showable(description) : ""
       this.config.log(
         severity === "info" ? "INFO" : "WARN",
-        `agent notice: ${title}${description ? ` (${description})` : ""}`,
+        `agent notice: ${safeTitle}${safeDescription ? ` (${safeDescription})` : ""}`,
       )
       if (session?.reopened) return
     } else if (session?.reopened) {

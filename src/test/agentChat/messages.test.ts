@@ -4,6 +4,7 @@ import type {
   AgentOutboundMessage,
   AgentStatusMessage,
 } from "../../agentProtocol.js"
+import type { Log } from "../../types.js"
 import { AcpAgentProcess } from "../../agent/acpAgentProcess.js"
 import { MCP_BRIDGE_VERSION } from "../../protocolVersion.js"
 import {
@@ -454,6 +455,104 @@ describe("AgentChat", () => {
       )
     },
   )
+
+  it.each([
+    "tools startup tool_call",
+    "tools startup notice",
+    "reopenSession error",
+    "agent notice log",
+  ] as const)("redacts credentials in %s error and log sinks", async (sink) => {
+    // Given an agent reporting a benign synthetic proxy URL with userinfo
+    const raw = "Proxy http://alice:placeholder@proxy.test:8080/ refused"
+    const redacted = "Proxy http://[redacted]@proxy.test:8080/ refused"
+    let opened = 0
+    const app = acp
+      .agent()
+      .onRequest("initialize", () => ({
+        protocolVersion: acp.PROTOCOL_VERSION,
+        agentCapabilities: { sessionCapabilities: { resume: {} } },
+      }))
+      .onRequest("session/new", async ({ client }) => {
+        const sessionId = `s-${++opened}`
+        if (sink === "tools startup tool_call") {
+          await client.notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "startup-1",
+              title: "mcp__questdb_console__startup",
+              status: "failed",
+              content: [
+                { type: "content", content: { type: "text", text: raw } },
+              ],
+            },
+          })
+        } else if (sink === "tools startup notice") {
+          await client.notify("session/update", {
+            sessionId,
+            update: {
+              sessionUpdate: "notice",
+              severity: "error",
+              title: "MCP server questdb_console failed to start",
+              description: raw,
+            },
+          })
+        }
+        return { sessionId }
+      })
+      .onRequest("session/resume", () => {
+        throw new Error(raw)
+      })
+      .onRequest("session/prompt", async ({ client, params }) => {
+        if (sink === "agent notice log") {
+          await client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "notice",
+              severity: "warning",
+              title: "Proxy warning",
+              description: raw,
+            },
+          })
+        }
+        return { stopReason: "end_turn" }
+      })
+    useAgent(app)
+    const log = vi.fn<Log>()
+    const { chat, outbox, store } = await startChat({ log })
+
+    // When the path runs
+    if (sink === "reopenSession error") {
+      await waitFor(outbox, isReady)
+      await store.compareAndSet("c1", undefined, {
+        sessionId: "saved-1",
+        instructionsPending: false,
+      })
+      prompt(chat, "c1", "hello")
+      await waitFor(outbox, turnEnd("c1"))
+    } else if (sink === "agent notice log") {
+      await waitFor(outbox, isReady)
+      prompt(chat, "c1", "hello")
+      await waitFor(outbox, turnEnd("c1"))
+    } else {
+      await waitFor(outbox, isError)
+      prompt(chat, "c1", "hello")
+      await waitFor(outbox, turnEnd("c1"))
+    }
+
+    // Then every log sink redacts the credentials, and tools-failure errors do too
+    const logged = JSON.stringify(log.mock.calls)
+    expect(logged).toContain(redacted)
+    expect(logged).not.toContain("placeholder")
+    if (sink === "tools startup tool_call" || sink === "tools startup notice") {
+      expect(outbox.find(isError)?.error).toContain(redacted)
+      expect(outbox.find(turnEnd("c1"))?.result).toMatchObject({
+        outcome: "failed",
+        error: expect.stringContaining(redacted) as unknown,
+      })
+      expect(JSON.stringify(outbox)).not.toContain("placeholder")
+    }
+  })
 
   it("says once that an agent answered without asking for the QuestDB tools", async () => {
     // Given an agent that does not load them, and a command, which can run

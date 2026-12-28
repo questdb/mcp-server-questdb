@@ -66,28 +66,6 @@ export class AgentUnusable extends Error {}
 export const needsFreshProcess = (err: unknown): boolean =>
   isAuthError(err) || err instanceof AgentUnusable
 
-// Why the agent could not start the QuestDB tools, when the update says so.
-// Codex reports it as a failed tool call, Claude Code as a notice.
-export const toolsFailureIn = (update: acp.SessionUpdate): string | null => {
-  if (update.sessionUpdate === "notice") {
-    const { title, description } = update
-    return title.includes(QUESTDB_MCP_SERVER_NAME) &&
-      /failed to start/i.test(title)
-      ? [title, description].filter(Boolean).join(": ")
-      : null
-  }
-  if (
-    update.sessionUpdate !== "tool_call" ||
-    update.status !== "failed" ||
-    update.title !== `mcp__${QUESTDB_MCP_SERVER_NAME}__startup`
-  )
-    return null
-  const [output] = update.content ?? []
-  return output?.type === "content" && output.content.type === "text"
-    ? output.content.text
-    : "no reason"
-}
-
 const MAX_REASON_CHARS = 1_000
 
 // An indented "at" line with a script's line and column, or a built-in's place.
@@ -114,7 +92,7 @@ const NAMED_SECRETS =
 // The reason as the console, the terminal and the log may show it. It can hold
 // what the agent's CLI printed or a line of its settings, so secrets, stack
 // traces and endless output are taken out.
-const showable = (reason: string): string => {
+export const showable = (reason: string): string => {
   const safe = reason
     .replace(STACK_FRAME, "")
     .replace(URL_CREDENTIALS, "$1[redacted]@")
@@ -125,6 +103,30 @@ const showable = (reason: string): string => {
   return safe.length > MAX_REASON_CHARS
     ? `${safe.slice(0, MAX_REASON_CHARS)}…`
     : safe
+}
+
+// Why the agent could not start the QuestDB tools, when the update says so.
+// Codex reports it as a failed tool call, Claude Code as a notice.
+export const toolsFailureIn = (update: acp.SessionUpdate): string | null => {
+  if (update.sessionUpdate === "notice") {
+    const { title, description } = update
+    return title.includes(QUESTDB_MCP_SERVER_NAME) &&
+      /failed to start/i.test(title)
+      ? showable([title, description].filter(Boolean).join(": ")) || "no reason"
+      : null
+  }
+  if (
+    update.sessionUpdate !== "tool_call" ||
+    update.status !== "failed" ||
+    update.title !== `mcp__${QUESTDB_MCP_SERVER_NAME}__startup`
+  )
+    return null
+  const [output] = update.content ?? []
+  const reason =
+    output?.type === "content" && output.content.type === "text"
+      ? showable(output.content.text)
+      : ""
+  return reason || "no reason"
 }
 
 const ANTIGRAVITY_API_KEY_ERROR =
@@ -139,7 +141,11 @@ export const describeAgentError = (
   err: unknown,
   launch: AgentLaunch,
 ): string => {
-  if (err instanceof AgentUnusable) return err.message
+  if (err instanceof AgentUnusable)
+    return (
+      showable(err.message) ||
+      `${launch.label} failed without an error message.`
+    )
   const notAllowed = NOT_ALLOWED_HINTS[launch.id]
   if (notAllowed && isNotAllowedError(err)) return notAllowed
   if (isAuthError(err)) {

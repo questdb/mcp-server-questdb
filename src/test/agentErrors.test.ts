@@ -1,6 +1,10 @@
 import * as acp from "@agentclientprotocol/sdk"
 import { describe, expect, it } from "vitest"
-import { describeAgentError, needsFreshProcess } from "../agent/agentErrors.js"
+import {
+  AgentUnusable,
+  describeAgentError,
+  needsFreshProcess,
+} from "../agent/agentErrors.js"
 
 describe("agent errors", () => {
   const launch = (id: string, label: string) => ({
@@ -196,10 +200,11 @@ describe("agent errors", () => {
     const messages = [
       internalError({ details: reason }),
       new Error(reason),
+      new AgentUnusable(reason),
     ].map((error) => describeAgentError(error, launch("claude", "Claude Code")))
 
     // Then
-    expect(messages).toEqual([expected, expected])
+    expect(messages).toEqual([expected, expected, expected])
   })
 
   it.each([

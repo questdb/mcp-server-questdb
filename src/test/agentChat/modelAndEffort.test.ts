@@ -690,4 +690,175 @@ describe("AgentChat", () => {
       .at(-1)!
     expect([state, shown]).toEqual(["error", error])
   })
+
+  it.each<{
+    label: string
+    method: "config" | "model"
+    reopened?: boolean
+    followUp: "none" | "cancel" | "wait" | "repick"
+    expectedCalls: number
+  }>([
+    {
+      label: "session/set_config_option after Stop with no follow-up turn",
+      method: "config",
+      followUp: "none",
+      expectedCalls: 1,
+    },
+    {
+      label: "session/set_config_option after Stop and a cancelled follow-up",
+      method: "config",
+      followUp: "cancel",
+      expectedCalls: 2,
+    },
+    {
+      label: "session/set_model after Stop while a follow-up waits",
+      method: "model",
+      followUp: "wait",
+      expectedCalls: 2,
+    },
+    {
+      label: "guessed reopened settings after Stop while a follow-up waits",
+      method: "config",
+      reopened: true,
+      followUp: "wait",
+      expectedCalls: 2,
+    },
+    {
+      label:
+        "session/set_config_option when another model is picked before 11m",
+      method: "config",
+      followUp: "repick",
+      expectedCalls: 1,
+    },
+  ])(
+    "bounds retries and surfaces error on hung $label",
+    async ({ method, reopened = false, followUp, expectedCalls }) => {
+      // Given an agent whose setting changes hang until recovered
+      let settingCalls = 0
+      let inits = 0
+      let hangSettings = true
+      const configOptions: acp.SessionConfigOption[] = [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: "deep",
+          options: [
+            { value: "deep", name: "Deep" },
+            { value: "lite", name: "Lite" },
+            { value: "pro", name: "Pro" },
+          ],
+        },
+      ]
+      const models = {
+        currentModelId: "deep",
+        availableModels: [
+          { modelId: "deep", name: "Deep" },
+          { modelId: "lite", name: "Lite" },
+          { modelId: "pro", name: "Pro" },
+        ],
+      }
+      const settings = () =>
+        method === "model" ? { models } : { configOptions }
+      const app = acp
+        .agent()
+        .onRequest("initialize", () => {
+          inits++
+          return {
+            protocolVersion: acp.PROTOCOL_VERSION,
+            agentCapabilities: { sessionCapabilities: { resume: {} } },
+          }
+        })
+        .onRequest("session/new", () => ({ sessionId: "s-0", ...settings() }))
+        .onRequest("session/resume", () => (reopened ? {} : settings()))
+        .onRequest("session/set_config_option", async () => {
+          if (hangSettings) {
+            settingCalls++
+            await new Promise(() => {})
+          }
+          return { configOptions }
+        })
+        .onRequest(
+          "session/set_model",
+          (params) => params,
+          async () => {
+            if (hangSettings) {
+              settingCalls++
+              await new Promise(() => {})
+            }
+            return {}
+          },
+        )
+        .onRequest("session/prompt", () => ({ stopReason: "end_turn" }))
+      useAgent(app)
+      const { chat, outbox, store } = await startChat()
+      await waitFor(outbox, isReady)
+      if (reopened) {
+        await store.compareAndSet("c1", undefined, {
+          sessionId: "s-9",
+          instructionsPending: false,
+        })
+      } else {
+        prompt(chat, "c1", "warmup")
+        await waitFor(outbox, turnEnd("c1"))
+      }
+
+      // When a turn is stopped while the setting change hangs
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] })
+      onTestFinished(() => void vi.useRealTimers())
+      pick(chat, reopened ? "deep" : "lite")
+      prompt(chat, "c1", "first")
+      await vi.waitFor(() => expect(settingCalls).toBe(1))
+      await new Promise((resolve) => setImmediate(resolve))
+      stopTurn(chat, "c1")
+      outbox.length = 0
+
+      const sendAndAwaitWaiter = async (text: string) => {
+        const realGet = store.get.bind(store)
+        let resolved!: () => void
+        const readDone = new Promise<void>((resolve) => (resolved = resolve))
+        vi.spyOn(store, "get").mockImplementationOnce(async (id) => {
+          const mapping = await realGet(id)
+          resolved()
+          return mapping
+        })
+        prompt(chat, "c1", text)
+        await readDone
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+
+      if (followUp === "wait") {
+        await sendAndAwaitWaiter("second")
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(outbox.find(turnEnd("c1"))?.result.outcome).toBe("failed")
+        await vi.advanceTimersByTimeAsync(12 * 60_000)
+      } else if (followUp === "cancel") {
+        await sendAndAwaitWaiter("second")
+        await vi.advanceTimersByTimeAsync(35_000)
+        stopTurn(chat, "c1")
+        await vi.advanceTimersByTimeAsync(22 * 60_000)
+      } else if (followUp === "repick") {
+        await vi.advanceTimersByTimeAsync(10 * 60_000 + 45_000)
+        pick(chat, "pro")
+        await vi.advanceTimersByTimeAsync(12 * 60_000)
+      } else {
+        await vi.advanceTimersByTimeAsync(22 * 60_000)
+      }
+
+      // Then duplicate RPCs stay bounded, status becomes error, and recovery starts a fresh process
+      expect(settingCalls).toBe(expectedCalls)
+      expect(
+        outbox.filter((msg) => msg.type === "agent_status").at(-1),
+      ).toMatchObject({ state: "error" })
+
+      vi.useRealTimers()
+      hangSettings = false
+      outbox.length = 0
+      prompt(chat, "c1", "recover")
+      const recovered = await waitFor(outbox, turnEnd("c1"))
+      expect(recovered.result.outcome).toBe("completed")
+      expect(inits).toBe(2)
+    },
+  )
 })
