@@ -1,13 +1,19 @@
+import { execFileSync } from "node:child_process"
 import {
   chmodSync,
+  closeSync,
+  constants,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   utimesSync,
   writeFileSync,
   writeSync,
@@ -206,6 +212,151 @@ describe.skipIf(process.platform === "win32")(
       expect(regularLogs).toHaveLength(10)
       expect(logger.getFilePath()).not.toBeNull()
       expect(remaining).toContain(basename(logger.getFilePath()!))
+    })
+
+    it("rejects a symlink LOG_PATH at startup and falls back to bridgeHome/logs", () => {
+      // Given a LOG_PATH symlink pointing to a loose regular file
+      const target = join(dir, "target.txt")
+      writeFileSync(target, "untouched")
+      chmodSync(target, 0o644)
+      const link = join(dir, "link.log")
+      symlinkSync(target, link)
+      vi.stubEnv("LOG_PATH", link)
+
+      // When the logger initializes and writes a log entry
+      const logger = new Logger()
+      logger.log("INFO", "via-fallback")
+
+      // Then target content and mode stay unchanged and logging falls back to bridgeHome/logs
+      expect(readFileSync(target, "utf8")).toBe("untouched")
+      expect(statSync(target).mode & 0o777).toBe(0o644)
+      const fallbackPath = logger.getFilePath()
+      expect(fallbackPath).not.toBeNull()
+      expect(fallbackPath).not.toBe(link)
+      expect(dirname(fallbackPath!)).toBe(join(dir, "home", "logs"))
+      expect(readFileSync(fallbackPath!, "utf8")).toContain(
+        "[INFO] via-fallback",
+      )
+      expect(stderrLines()).toContainEqual(
+        expect.stringContaining("[WARN] log file fallback"),
+      )
+    })
+
+    it("disables file logging when a live LOG_PATH is replaced with a symlink", () => {
+      // Given an active logger whose log file is replaced with a symlink to a loose target file
+      const target = join(dir, "target.txt")
+      writeFileSync(target, "untouched")
+      chmodSync(target, 0o644)
+      const livePath = join(dir, "live.log")
+      vi.stubEnv("LOG_PATH", livePath)
+      const logger = new Logger({ stderrLevel: "WARN" })
+      expect(logger.getFilePath()).toBe(livePath)
+      unlinkSync(livePath)
+      symlinkSync(target, livePath)
+
+      // When the logger writes a new entry
+      logger.log("INFO", "after-replace")
+
+      // Then file logging disables to stderr without writing to or chmodding the target
+      expect(readFileSync(target, "utf8")).toBe("untouched")
+      expect(statSync(target).mode & 0o777).toBe(0o644)
+      expect(logger.getFilePath()).toBeNull()
+      expect(stderrLines()).toEqual([
+        expect.stringContaining(`log file ${livePath} write failed`),
+        "[INFO] after-replace",
+      ])
+    })
+
+    it("rejects a FIFO LOG_PATH without blocking and refuses non-regular files", () => {
+      // Given a loose POSIX FIFO at LOG_PATH
+      const fifo = join(dir, "events.fifo")
+      execFileSync("mkfifo", [fifo])
+      chmodSync(fifo, 0o644)
+      vi.stubEnv("LOG_PATH", fifo)
+
+      // When the logger initializes with no FIFO reader
+      const withoutReader = new Logger()
+
+      // Then O_NONBLOCK prevents blocking and logging falls back without changing FIFO permissions
+      const fallbackNoReader = withoutReader.getFilePath()
+      expect(fallbackNoReader).not.toBeNull()
+      expect(fallbackNoReader).not.toBe(fifo)
+      expect(dirname(fallbackNoReader!)).toBe(join(dir, "home", "logs"))
+      expect(statSync(fifo).mode & 0o777).toBe(0o644)
+      expect(stderrLines()).toContainEqual(
+        expect.stringContaining("[WARN] log file fallback"),
+      )
+      expect(stderrLines()).toContainEqual(expect.stringContaining("ENXIO"))
+
+      // And when a reader holds the FIFO open so openSync succeeds, fstat rejects the non-regular file
+      const readerFd = openSync(fifo, constants.O_RDONLY | constants.O_NONBLOCK)
+      try {
+        vi.mocked(writeSync).mockClear()
+        const withReader = new Logger()
+        withReader.log("INFO", "after-fifo")
+
+        const fallbackWithReader = withReader.getFilePath()
+        expect(fallbackWithReader).not.toBeNull()
+        expect(fallbackWithReader).not.toBe(fifo)
+        expect(dirname(fallbackWithReader!)).toBe(join(dir, "home", "logs"))
+        expect(readFileSync(fallbackWithReader!, "utf8")).toContain(
+          "[INFO] after-fifo",
+        )
+        expect(statSync(fifo).mode & 0o777).toBe(0o644)
+        expect(readSync(readerFd, Buffer.alloc(64), 0, 64, null)).toBe(0)
+        expect(stderrLines()).toContainEqual(
+          expect.stringContaining("is not a regular file"),
+        )
+      } finally {
+        closeSync(readerFd)
+      }
+    })
+
+    it("rejects foreign-owned LOG_PATH files and default log directories without changing permissions", () => {
+      // Given a loose regular LOG_PATH file whose owner uid does not match process.getuid()
+      const existing = join(dir, "foreign.log")
+      writeFileSync(existing, "keep")
+      chmodSync(existing, 0o644)
+      vi.stubEnv("LOG_PATH", existing)
+      const foreignUid = (process.getuid?.() ?? 0) + 1
+      const getuid = vi.spyOn(process, "getuid")
+      getuid.mockReturnValueOnce(foreignUid)
+
+      // When the logger initializes and logs
+      const fallback = new Logger()
+      fallback.log("INFO", "via-fallback")
+
+      // Then the foreign file is neither chmodded nor written to, and logging falls back to bridgeHome/logs
+      expect(statSync(existing).mode & 0o777).toBe(0o644)
+      expect(readFileSync(existing, "utf8")).toBe("keep")
+      const fallbackPath = fallback.getFilePath()
+      expect(fallbackPath).not.toBeNull()
+      expect(fallbackPath).not.toBe(existing)
+      expect(dirname(fallbackPath!)).toBe(join(dir, "home", "logs"))
+      expect(readFileSync(fallbackPath!, "utf8")).toContain(
+        "[INFO] via-fallback",
+      )
+      expect(stderrLines()).toContainEqual(
+        expect.stringContaining("not owned by the current user"),
+      )
+
+      // And a foreign-owned loose default log directory disables file logging without chmod
+      const foreignHome = join(dir, "foreign-home")
+      const foreignLogsDir = join(foreignHome, "logs")
+      mkdirSync(foreignLogsDir, { recursive: true })
+      chmodSync(foreignLogsDir, 0o755)
+      vi.stubEnv("QUESTDB_MCP_SERVER_HOME", foreignHome)
+      vi.stubEnv("LOG_PATH", "")
+      vi.mocked(writeSync).mockClear()
+      getuid.mockReturnValue(foreignUid)
+
+      const blocked = new Logger()
+      expect(blocked.getFilePath()).toBeNull()
+      expect(statSync(foreignLogsDir).mode & 0o777).toBe(0o755)
+      expect(readdirSync(foreignLogsDir)).toEqual([])
+      expect(stderrLines()).toContainEqual(
+        expect.stringContaining("not owned by the current user"),
+      )
     })
   },
 )
