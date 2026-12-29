@@ -19,7 +19,8 @@ type AgentProcessesConfig = {
   // Whether a conversation's turn is running, so its process is kept.
   isBusy: (conversationId: string) => boolean
   // Called when a conversation's own process exits or is stopped to make room;
-  // its next message starts another. handlers.onExit is for a shared process.
+  // its next message starts another. handlers.onExit is for a shared process
+  // or an unclaimed spare process.
   onRetired: (conversationId: string) => void
 }
 
@@ -106,6 +107,10 @@ export class AgentProcesses {
         ...handlers,
         onExit: (generation) => {
           if (this.shared) return handlers.onExit(generation)
+          if (this.spare === agentProcess) {
+            this.spare = null
+            return handlers.onExit(generation)
+          }
           for (const [conversationId, owned] of this.byConversation)
             if (owned === agentProcess) this.config.onRetired(conversationId)
         },

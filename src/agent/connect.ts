@@ -226,11 +226,14 @@ export const runConnect = async (
     }
   }
   const gemini =
-    options.agent.kind === "preset" && options.agent.id === "gemini"
+    options.pinnedPort === null &&
+    options.agent.kind === "preset" &&
+    options.agent.id === "gemini"
       ? await resolveLaunch()
       : null
 
   const browserToken = generateToken()
+  logger.addSecret(browserToken)
   let port = 0
 
   const session = new BridgeSession({
@@ -307,6 +310,7 @@ export const runConnect = async (
     )
 
     const mcpToken = generateToken()
+    logger.addSecret(mcpToken)
     const authorization = mcpAuthorizationFor(launch, mcpToken)
     let chat: AgentChat | null = null
     const startedMcpHttp = await startQuestdbMcpHttpServer({
@@ -329,6 +333,7 @@ export const runConnect = async (
         headers: [{ name: "Authorization", value: authorization }],
       }),
       store,
+      secrets: [browserToken, mcpToken],
       send: (msg) => {
         if (shuttingDown) return false
         if (msg.type === "agent_status")

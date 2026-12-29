@@ -148,6 +148,7 @@ const main = async (logger: Logger) => {
 
   const consoleOrigin = process.env.CONSOLE_ORIGIN
   const token = generateToken()
+  logger.addSecret(token)
 
   let port = 0
 

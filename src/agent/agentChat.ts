@@ -107,6 +107,7 @@ type AgentChatConfig = {
   store: AgentSessionStore
   send: (msg: AgentOutboundMessage) => boolean
   log: Log
+  secrets?: readonly string[]
   maxBufferedBytes?: number
 }
 
@@ -728,7 +729,11 @@ export class AgentChat implements AgentChannel {
         if (this.warm !== warm) return
         this.warm = null
         if (needsFreshProcess(err)) this.freshProcessNeeded = true
-        const error = describeAgentError(err, this.config.launch)
+        const error = describeAgentError(
+          err,
+          this.config.launch,
+          this.config.secrets,
+        )
         this.config.log("WARN", `agent unavailable: ${error}`)
         this.setStatus({ state: "error", error })
       },
@@ -811,6 +816,17 @@ export class AgentChat implements AgentChannel {
 
   private handleAgentExit(): void {
     if (this.stopped) return
+    if (
+      this.processes.perConversation &&
+      (this.sessions.size > 0 ||
+        this.activeTurns.size > 0 ||
+        this.openings.size > 0)
+    ) {
+      this.warmAttempt++
+      this.discardWarm(this.warm)
+      this.sendStatus()
+      return
+    }
     this.overdue.clear()
     this.forgetLiveSessions()
     this.toolsProblem = null
@@ -903,7 +919,8 @@ export class AgentChat implements AgentChannel {
   // checkTools covers, or once the agent is already reported ready.
   private handleToolsFailure(key: string, reason: string): void {
     const { label } = this.config.launch
-    const details = showable(reason).slice(0, 300) || "no reason"
+    const details =
+      showable(reason, this.config.secrets).slice(0, 300) || "no reason"
     const error = `${label} could not start the QuestDB tools. Check that no proxy or firewall blocks connections to 127.0.0.1, then try again. ${label} reported: ${details}`
     this.toolsFailures.set(key, error)
     this.toolsProblem = "failed"
@@ -999,7 +1016,7 @@ export class AgentChat implements AgentChannel {
       if (err instanceof AgentUnusable) throw err
       this.config.log(
         "WARN",
-        `could not reopen agent session ${sessionId}: ${describeAgentError(err, this.config.launch)}`,
+        `could not reopen agent session ${sessionId}: ${describeAgentError(err, this.config.launch, this.config.secrets)}`,
       )
       return null
     } finally {
@@ -1169,6 +1186,10 @@ export class AgentChat implements AgentChannel {
       if (session?.generation === connection.generation) return session
       // Nobody waits, so the next message can try the saved session again.
       if (saved && !this.activeTurns.has(conversationId)) throw agentStopped()
+      if (session && session.generation !== connection.generation) {
+        const entry = this.routes.get(route)
+        if (entry) entry.toolsListed = false
+      }
       const earlier = session ? unanswered() : answer
       answer = Promise.race([
         earlier.then(
@@ -1224,7 +1245,11 @@ export class AgentChat implements AgentChannel {
       await this.applySettingsBetweenTurns(session)
     } catch (err) {
       if (!this.openSessions().includes(session)) return
-      const error = describeAgentError(err, this.config.launch)
+      const error = describeAgentError(
+        err,
+        this.config.launch,
+        this.config.secrets,
+      )
       this.freshProcessNeeded = true
       if (
         this.restartCount === 0 &&
@@ -1248,7 +1273,7 @@ export class AgentChat implements AgentChannel {
       if (needsFreshProcess(err)) throw err
       this.config.log(
         "WARN",
-        `agent refused a setting: ${describeAgentError(err, this.config.launch)}`,
+        `agent refused a setting: ${describeAgentError(err, this.config.launch, this.config.secrets)}`,
       )
     }
   }
@@ -1572,7 +1597,11 @@ export class AgentChat implements AgentChannel {
       })
     } catch (err) {
       if (this.stopped) return
-      const error = describeAgentError(err, this.config.launch)
+      const error = describeAgentError(
+        err,
+        this.config.launch,
+        this.config.secrets,
+      )
       const wasEnded = ended()
       if (!wasEnded) this.lastMessage = "failed"
       const unusable = needsFreshProcess(err)
@@ -1773,7 +1802,10 @@ export class AgentChat implements AgentChannel {
       return
     }
     const key = sessionKey({ generation, sessionId: notification.sessionId })
-    const toolsFailure = toolsFailureIn(notification.update)
+    const toolsFailure = toolsFailureIn(
+      notification.update,
+      this.config.secrets,
+    )
     if (toolsFailure) {
       this.handleToolsFailure(key, toolsFailure)
       return
@@ -1816,7 +1848,11 @@ export class AgentChat implements AgentChannel {
     const session = this.sessions.get(conversationId)
     let notice: AgentUpdate | null = null
     if (notification.update.sessionUpdate === "notice") {
-      notice = toAgentUpdate(notification.update, this.config.launch.id)
+      notice = toAgentUpdate(
+        notification.update,
+        this.config.launch.id,
+        this.config.secrets,
+      )
       if (notice?.kind !== "notice") return
       this.config.log(
         notice.severity === "info" ? "INFO" : "WARN",
@@ -1848,6 +1884,7 @@ export class AgentChat implements AgentChannel {
           ? { ...sent, sessionUpdate: "tool_call_update" }
           : sent,
         this.config.launch.id,
+        this.config.secrets,
       )
     if (!parsed) return
     let update = parsed
@@ -2073,7 +2110,7 @@ export class AgentChat implements AgentChannel {
     if (!address) {
       this.config.log(
         "WARN",
-        `agent asked to open a link that is not a web page: ${showable(redactUrlCredentials(url))}`,
+        `agent asked to open a link that is not a web page: ${showable(redactUrlCredentials(url), this.config.secrets)}`,
       )
       return { action: "decline" }
     }

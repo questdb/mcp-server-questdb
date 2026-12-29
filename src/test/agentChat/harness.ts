@@ -55,6 +55,7 @@ export type ChatOptions = {
   onDispatched?: (chat: AgentChat, turnId: string) => void
   maxBufferedBytes?: number
   isPaired?: boolean
+  secrets?: readonly string[]
 }
 
 export const startChat = async ({
@@ -68,6 +69,7 @@ export const startChat = async ({
   onDispatched,
   maxBufferedBytes,
   isPaired = true,
+  secrets,
 }: ChatOptions = {}): Promise<Harness> => {
   const folder = await mkdtemp(join(tmpdir(), "agent-chat-test-"))
   folders.push(folder)
@@ -108,6 +110,7 @@ export const startChat = async ({
       return true
     },
     log,
+    secrets,
     maxBufferedBytes,
   })
   chats.push(chat)

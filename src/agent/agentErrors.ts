@@ -1,4 +1,5 @@
 import type * as acp from "@agentclientprotocol/sdk"
+import { redactKnownSecrets } from "../redactSecrets.js"
 import type { AgentLaunch } from "./agentPresets.js"
 import { QUESTDB_MCP_SERVER_NAME } from "./questdbMcpHttpServer.js"
 
@@ -80,25 +81,51 @@ const URL_CREDENTIALS =
 
 const KNOWN_KEYS = /\b(?:sk-|AIza|gh[opsur]_|github_pat_|eyJ)[\w.-]{12,}/g
 
-const AUTHORIZATION =
-  /(\b[Bb]earer\s+(?=\S{0,99}\d)|[Aa]uthorization["']?\s*[:=]\s*["']?(?:[Bb]earer|[Bb]asic)\s+(?=\S{0,99}[A-Z\d=]))[\w.~+/=-]{8,}/g
+const AUTHORIZATION_HEADER =
+  /([Aa]uthorization["']?\s*[:=]\s*["']?(?:[Bb]earer|[Bb]asic)\s+)([\w.~+/=-]{8,})/g
+
+const BARE_BEARER = /(\b[Bb]earer\s+)([\w.~+/=-]{8,})/g
 
 // name=value, name = "value" and "name": "value" are settings. Anything else
 // can be prose, like "Unexpected token = in JSON", unless the value looks like
 // a secret.
-const NAMED_SECRETS =
-  /((?:token|secret|password|(?:api|access)[-_ ]?key|[?&](?:key|code|sig))(?:=["']?|["']?\s*=\s*["']|["']\s*:\s*["']|["']?\s*[=:]\s*["']?(?=[^\s"'&,;]{8})(?=\S{0,99}\d)))[^\s"'&,;]+/gi
+const NAMED_SETTINGS =
+  /((?:token|secret|password|(?:api|access)[-_ ]?key|[?&](?:key|code|sig))(?:=["']?|["']?\s*=\s*["']|["']\s*:\s*["']))[^\s"'&,;]+/gi
+
+const NAMED_UNQUOTED_SECRETS =
+  /((?:token|secret|password|(?:api|access)[-_ ]?key|[?&](?:key|code|sig))["']?\s*[=:]\s*["']?)([^\s"'&,;]+)/gi
+
+const looksLikeSecretValue = (value: string): boolean => {
+  if (value === "[redacted]" || /^https?:\/\//i.test(value)) return false
+  const core = value.replace(/^[([{]+|[.,:;!?)\]}]+$/g, "")
+  if (core.length < 8) return false
+  if (core.length >= 16 && /^[\w.~+/=-]+$/.test(core)) return true
+  if (/[\d!#$%&*+./:=?@^_~-]/.test(core)) return true
+  return /[a-z]/.test(core) && /[A-Z]/.test(core.slice(1))
+}
 
 // The reason as the console, the terminal and the log may show it. It can hold
 // what the agent's CLI printed or a line of its settings, so secrets, stack
 // traces and endless output are taken out.
-export const showable = (reason: string): string => {
-  const safe = reason
-    .replace(STACK_FRAME, "")
+export const showable = (
+  reason: string,
+  secrets?: readonly string[],
+): string => {
+  const safe = redactKnownSecrets(reason.replace(STACK_FRAME, ""), secrets)
     .replace(URL_CREDENTIALS, "$1[redacted]@")
     .replace(KNOWN_KEYS, "[redacted]")
-    .replace(AUTHORIZATION, "$1[redacted]")
-    .replace(NAMED_SECRETS, "$1[redacted]")
+    .replace(AUTHORIZATION_HEADER, (match, prefix: string, value: string) =>
+      looksLikeSecretValue(value) || /[A-Z\d=]/.test(value)
+        ? `${prefix}[redacted]`
+        : match,
+    )
+    .replace(BARE_BEARER, (match, prefix: string, value: string) =>
+      looksLikeSecretValue(value) ? `${prefix}[redacted]` : match,
+    )
+    .replace(NAMED_SETTINGS, "$1[redacted]")
+    .replace(NAMED_UNQUOTED_SECRETS, (match, prefix: string, value: string) =>
+      looksLikeSecretValue(value) ? `${prefix}[redacted]` : match,
+    )
     .trim()
   return safe.length > MAX_REASON_CHARS
     ? `${safe.slice(0, MAX_REASON_CHARS)}…`
@@ -107,12 +134,16 @@ export const showable = (reason: string): string => {
 
 // Why the agent could not start the QuestDB tools, when the update says so.
 // Codex reports it as a failed tool call, Claude Code as a notice.
-export const toolsFailureIn = (update: acp.SessionUpdate): string | null => {
+export const toolsFailureIn = (
+  update: acp.SessionUpdate,
+  secrets?: readonly string[],
+): string | null => {
   if (update.sessionUpdate === "notice") {
     const { title, description } = update
     return title.includes(QUESTDB_MCP_SERVER_NAME) &&
       /failed to start/i.test(title)
-      ? showable([title, description].filter(Boolean).join(": ")) || "no reason"
+      ? showable([title, description].filter(Boolean).join(": "), secrets) ||
+          "no reason"
       : null
   }
   if (
@@ -124,7 +155,7 @@ export const toolsFailureIn = (update: acp.SessionUpdate): string | null => {
   const [output] = update.content ?? []
   const reason =
     output?.type === "content" && output.content.type === "text"
-      ? showable(output.content.text)
+      ? showable(output.content.text, secrets)
       : ""
   return reason || "no reason"
 }
@@ -140,10 +171,11 @@ export const needsConnectRestart = (
 export const describeAgentError = (
   err: unknown,
   launch: AgentLaunch,
+  secrets?: readonly string[],
 ): string => {
   if (err instanceof AgentUnusable)
     return (
-      showable(err.message) ||
+      showable(err.message, secrets) ||
       `${launch.label} failed without an error message.`
     )
   const notAllowed = NOT_ALLOWED_HINTS[launch.id]
@@ -156,7 +188,7 @@ export const describeAgentError = (
     return `Open ${launch.label} in your terminal and sign in, then try again.`
   }
   return (
-    showable(reasonIn(err)) ||
+    showable(reasonIn(err), secrets) ||
     `${launch.label} failed without an error message.`
   )
 }

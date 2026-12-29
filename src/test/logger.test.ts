@@ -77,6 +77,31 @@ it.each([
   },
 )
 
+it("redacts registered secret tokens in raw and URL-encoded forms across stderr and log file", () => {
+  // Given a logger with active raw and URL-encodable secret tokens
+  const logger = new Logger()
+  const rawToken = "digitfreetoken"
+  const encodedToken = "ab+cd/ef=="
+  logger.addSecret(rawToken)
+  logger.addSecret(encodedToken)
+
+  // When log lines include those tokens directly or URL-encoded
+  logger.log(
+    "WARN",
+    `failed with ${rawToken} and ${encodeURIComponent(encodedToken)} and ${encodeURIComponent(encodedToken).toLowerCase()}`,
+  )
+
+  // Then both stderr and the log file redact every variant
+  const expected =
+    "[WARN] failed with [redacted] and [redacted] and [redacted]"
+  expect(stderrLines()).toEqual([expected])
+  const fileText = readFileSync(join(dir, "bridge.log"), "utf8")
+  expect(fileText).toContain(expected)
+  expect(fileText).not.toContain(rawToken)
+  expect(fileText).not.toContain(encodedToken)
+  expect(fileText).not.toContain(encodeURIComponent(encodedToken))
+})
+
 it.each([
   ["linux", "/dev/null"],
   ["win32", "NUL"],

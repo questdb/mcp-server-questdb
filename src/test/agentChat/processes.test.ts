@@ -15,6 +15,7 @@ import {
   FAKE_AGENT,
   startChat,
   newFolder,
+  pick,
   stopTurn,
   restartAgent,
   prompt,
@@ -594,5 +595,107 @@ describe("AgentChat with a process per conversation", () => {
     await vi.waitFor(() => expect(isRunning(warmPid)).toBe(false))
     expect(chat.routeOf(offered[1])).toMatchObject({ conversationId: "c1" })
     expect(replyText(outbox, "c1")).toBe("echo:again")
+  })
+
+  it("reports an error when the idle warm process exits before any chat claims it, and recovers on the next prompt", async () => {
+    // Given a ready per-conversation chat whose unclaimed warm process is running
+    const pidFile = join(newFolder(), "pids")
+    const offered: string[] = []
+    const log = vi.fn<Log>()
+    const { chat, outbox } = await startChat({
+      log,
+      launch: {
+        processPerConversation: true,
+        env: { FAKE_AGENT_PID_FILE: pidFile },
+      },
+      onMcpServerOffered: (_chat, route) => offered.push(route),
+    })
+    await waitFor(outbox, isReady)
+    const [warmPid] = pidsIn(pidFile)
+    const [warmRoute] = offered
+    expect(chat.routeOf(warmRoute)).toMatchObject({ conversationId: null })
+
+    // When the idle warm process exits unexpectedly and the console changes model
+    outbox.length = 0
+    process.kill(warmPid, "SIGKILL")
+    const errored = await waitFor(outbox, isError)
+    outbox.length = 0
+    pick(chat, "deep")
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Then the chat transitions to error, drops the warm route, and does not keep stale ready state on model change
+    expect(errored.error).toBe("The agent stopped. Start it again to continue.")
+    expect(chat.routeOf(warmRoute)).toBeNull()
+    expect(outbox.some(isReady)).toBe(false)
+    expect(log).not.toHaveBeenCalledWith(
+      "WARN",
+      expect.stringMatching(/^agent refused a setting:/),
+    )
+
+    // And the first new chat starts a fresh process and recovers cleanly
+    prompt(chat, "c1", "hello")
+    const end = await waitFor(outbox, turnEnd("c1"))
+    expect(end.result.outcome).toBe("completed")
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+    expect(pidsIn(pidFile)).toHaveLength(2)
+    expect(outbox.filter(isReady).at(-1)).toBeDefined()
+  })
+
+  it("resets toolsListed when requestSession falls through to a new session on generation mismatch", async () => {
+    // Given a warm session whose route listed tools on generation 1, while generation 2 does not list tools
+    let offerCount = 0
+    const { chat, outbox } = await startChat({
+      launch: { processPerConversation: true },
+      loadsTools: false,
+      onMcpServerOffered: (activeChat, route) => {
+        offerCount++
+        if (offerCount === 1) activeChat.routeOf(route)!.toolsListed = true
+      },
+    })
+    await waitFor(outbox, isReady)
+    expect(chat.toolsState).toBe("listed")
+
+    // When the first new chat encounters a newer process generation on connection()
+    const connectionSpy = vi
+      .spyOn(AcpAgentProcess.prototype, "connection")
+      .mockImplementation(async function (this: AcpAgentProcess) {
+        connectionSpy.mockRestore()
+        const conn = await this.connection()
+        return { ...conn, generation: conn.generation + 1 }
+      })
+    onTestFinished(() => connectionSpy.mockRestore())
+
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then the route's stale toolsListed flag is reset and missing tools are reported
+    expect(offerCount).toBe(2)
+    expect(chat.toolsState).toBe("missing")
+    expect(
+      outbox.some(
+        (msg) =>
+          msg.type === "agent_update" &&
+          msg.update.kind === "notice" &&
+          msg.update.title.includes("has not loaded the QuestDB tools"),
+      ),
+    ).toBe(true)
+  })
+
+  it("redacts configured known secrets from turn errors", async () => {
+    // Given a chat configured with an active digit-free bridge token
+    const activeToken = "digitfreetoken"
+    const { chat, outbox } = await startChat({ secrets: [activeToken] })
+    await waitFor(outbox, isReady)
+
+    // When the agent throws an error echoing that token
+    prompt(chat, "c1", `throw:Bearer ${activeToken} failed`)
+    const end = await waitFor(outbox, turnEnd("c1"))
+
+    // Then the outbound turn failure scrubs the token
+    expect(end.result).toEqual({
+      outcome: "failed",
+      error: "Bearer [redacted] failed",
+    })
   })
 })

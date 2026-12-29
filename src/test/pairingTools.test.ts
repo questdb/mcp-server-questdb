@@ -545,6 +545,9 @@ describe("get_pairing_credentials handler", () => {
       "Port 9999 (set by MCP_BRIDGE_PORT)",
     )
     expect(typeof parsed.userMessage).toBe("string")
+    expect(parsed.userMessage as string).toContain("MCP server")
+    expect(parsed.userMessage as string).toContain("try connecting again")
+    expect(parsed.userMessage as string).not.toMatch(/WebSocket|\bpair/i)
     expect(Array.isArray(parsed.assistantNextActions)).toBe(true)
     // Bind failed → we must not hand out a dead deep link.
     expect(built).toBe(false)

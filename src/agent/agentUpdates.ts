@@ -5,6 +5,7 @@ import type {
   AgentToolContent,
   AgentUpdate,
 } from "../agentProtocol.js"
+import { redactKnownSecrets } from "../redactSecrets.js"
 import { contentMarkdown } from "./agentContent.js"
 import { showable } from "./agentErrors.js"
 
@@ -16,9 +17,12 @@ const NOTICE_SEVERITIES: ReadonlySet<string> = new Set([
 
 const showableNotice = (
   update: Extract<acp.SessionUpdate, { sessionUpdate: "notice" }>,
+  secrets?: readonly string[],
 ): Extract<AgentUpdate, { kind: "notice" }> | null => {
-  const title = showable(update.title)
-  const description = update.description ? showable(update.description) : ""
+  const title = showable(update.title, secrets)
+  const description = update.description
+    ? showable(update.description, secrets)
+    : ""
   if (!title && !description) return null
   return {
     kind: "notice",
@@ -36,13 +40,18 @@ const showableNotice = (
 export const toAgentUpdate = (
   update: acp.SessionUpdate,
   agentId?: string,
+  secrets?: readonly string[],
 ): AgentUpdate | null => {
   switch (update.sessionUpdate) {
     case "agent_message_chunk": {
       const text = contentMarkdown(update.content)
       return text === null
         ? null
-        : { kind: "message_chunk", messageId: update.messageId ?? null, text }
+        : {
+            kind: "message_chunk",
+            messageId: update.messageId ?? null,
+            text: redactKnownSecrets(text, secrets),
+          }
     }
     case "agent_thought_chunk":
       if (agentId === "gemini" && update._meta?.retry === true) {
@@ -54,26 +63,32 @@ export const toAgentUpdate = (
         }
       }
       return update.content.type === "text"
-        ? { kind: "thought_chunk", text: update.content.text }
+        ? {
+            kind: "thought_chunk",
+            text: redactKnownSecrets(update.content.text, secrets),
+          }
         : null
     case "tool_call":
       return {
         kind: "tool_call",
         toolCallId: update.toolCallId,
-        title: update.title,
+        title: redactKnownSecrets(update.title, secrets),
         name: update.name ?? null,
         toolKind: update.kind ?? null,
         status: update.status ?? null,
-        content: toolContentOf(update.content),
+        content: toolContentOf(update.content, secrets),
       }
     case "tool_call_update":
       return {
         kind: "tool_call_update",
         toolCallId: update.toolCallId,
-        title: update.title ?? null,
+        title:
+          update.title == null
+            ? null
+            : redactKnownSecrets(update.title, secrets),
         status: update.status ?? null,
-        error: update.status === "failed" ? failureOf(update) : null,
-        content: toolContentOf(update.content),
+        error: update.status === "failed" ? failureOf(update, secrets) : null,
+        content: toolContentOf(update.content, secrets),
       }
     case "usage_update":
       // Agents report cost each their own way, some per model call, some
@@ -83,12 +98,12 @@ export const toAgentUpdate = (
       return {
         kind: "plan",
         entries: update.entries.map(({ content, status }) => ({
-          content,
+          content: redactKnownSecrets(content, secrets),
           status,
         })),
       }
     case "notice":
-      return showableNotice(update)
+      return showableNotice(update, secrets)
     // Dropped on purpose:
     // - user_message_chunk: the user's own message, replayed when a session
     //   is reopened;
@@ -163,6 +178,7 @@ const cut = (text: string, limit: number): string =>
 // call showed.
 const toolContentOf = (
   content: acp.ToolCallContent[] | null | undefined,
+  secrets?: readonly string[],
 ): AgentToolContent[] | null => {
   if (!content) return null
   const shown: AgentToolContent[] = []
@@ -181,12 +197,15 @@ const toolContentOf = (
           : {
               type: "diff",
               path: item.path,
-              oldText: item.oldText ?? null,
-              newText: item.newText,
+              oldText:
+                item.oldText == null
+                  ? null
+                  : redactKnownSecrets(item.oldText, secrets),
+              newText: redactKnownSecrets(item.newText, secrets),
             },
       )
     } else if (item.type === "content" && item.content.type === "text") {
-      const text = unfenced(item.content.text.trim())
+      const text = redactKnownSecrets(unfenced(item.content.text.trim()), secrets)
       if (text.trim())
         shown.push({ type: "text", text: cut(text, MAX_TOOL_OUTPUT_CHARS) })
     }
@@ -197,7 +216,10 @@ const toolContentOf = (
 const FAILURE_LIMIT = 500
 
 // What a failed tool call reported: its text output, else its raw output.
-const failureOf = (update: acp.ToolCallUpdate): string | null => {
+const failureOf = (
+  update: acp.ToolCallUpdate,
+  secrets?: readonly string[],
+): string | null => {
   const text = (update.content ?? [])
     .map((item) =>
       item.type === "content" && item.content.type === "text"
@@ -212,7 +234,7 @@ const failureOf = (update: acp.ToolCallUpdate): string | null => {
       : update.rawOutput == null
         ? ""
         : JSON.stringify(update.rawOutput)
-  const failure = text || raw.trim()
+  const failure = redactKnownSecrets(text || raw.trim(), secrets)
   if (!failure) return null
   return failure.length > FAILURE_LIMIT
     ? `${failure.slice(0, FAILURE_LIMIT - 1)}…`

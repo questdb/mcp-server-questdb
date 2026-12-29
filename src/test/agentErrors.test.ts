@@ -4,6 +4,7 @@ import {
   AgentUnusable,
   describeAgentError,
   needsFreshProcess,
+  showable,
   toolsFailureIn,
 } from "../agent/agentErrors.js"
 
@@ -179,8 +180,64 @@ describe("agent errors", () => {
       "Rejected header Authorization: Bearer [redacted]",
     ],
     [
+      "Rejected header Authorization: Bearer abcdefghijklmnopqrstuv",
+      "Rejected header Authorization: Bearer [redacted]",
+    ],
+    [
       "Rejected header Authorization: Basic dXNlcjpwYXNz",
       "Rejected header Authorization: Basic [redacted]",
+    ],
+    [
+      "Rejected bare Bearer AbCdEfGhIjKlMnOpQrStUv token",
+      "Rejected bare Bearer [redacted] token",
+    ],
+    [
+      "Rejected bare Bearer dXNlcjpwYXNz token",
+      "Rejected bare Bearer [redacted] token",
+    ],
+    [
+      "Rejected bare Bearer abcdefgh= token",
+      "Rejected bare Bearer [redacted] token",
+    ],
+    [
+      "Rejected bare Bearer abcd_efgh token",
+      "Rejected bare Bearer [redacted] token",
+    ],
+    [
+      "Rejected bare Bearer abcd-efgh token",
+      "Rejected bare Bearer [redacted] token",
+    ],
+    [
+      "Rejected bare Bearer abcd.efgh token",
+      "Rejected bare Bearer [redacted] token",
+    ],
+    [
+      "Rejected bare Bearer abcdefghijklmnop token",
+      "Rejected bare Bearer [redacted] token",
+    ],
+    [
+      "Failed auth token: AbCdEfGhIjKlMnOpQrStUv",
+      "Failed auth token: [redacted]",
+    ],
+    [
+      "Failed auth token = abcd_efgh",
+      "Failed auth token = [redacted]",
+    ],
+    [
+      "Failed auth secret: abcd-efgh",
+      "Failed auth secret: [redacted]",
+    ],
+    [
+      "Failed auth api_key: abcd.efgh",
+      "Failed auth api_key: [redacted]",
+    ],
+    [
+      "Failed auth access_key: abcdefgh=",
+      "Failed auth access_key: [redacted]",
+    ],
+    [
+      "Failed auth token: abcdefghijklmnop",
+      "Failed auth token: [redacted]",
     ],
     [
       'config.toml:3: experimental_bearer_token = "abc" is not allowed',
@@ -238,6 +295,12 @@ describe("agent errors", () => {
     "Unexpected token = in JSON at position 4",
     "Unexpected token: }",
     "API key: check your settings",
+    "API key: Unauthorized.",
+    "API key: REQUIRED",
+    "API key: authentication failed",
+    "API key: https://platform.openai.com/api-keys",
+    "Bearer authentication failed",
+    "Bearer Authentication failed",
     "The basic claude-3-haiku tier is not available",
   ])("shows a reason without secrets as it is: %j", (reason) => {
     // When
@@ -268,5 +331,63 @@ describe("agent errors", () => {
 
     // Then
     expect(message).toBe("API key not valid.")
+  })
+
+  it("unconditionally redacts known active tokens in raw and URL-encoded forms", () => {
+    // Given digit-free, short, and URL-encoded bridge tokens, including one with an embedded prefix
+    const digitFreeToken = "abcdefgh"
+    const encodedSource = "Ab+Cd/Ef=="
+    const prefixedToken = "prefixvalue-AIzaSecretPayloadHere"
+    const secrets = [digitFreeToken, encodedSource, prefixedToken]
+    const urlEncodedUpper = encodeURIComponent(encodedSource)
+    const urlEncodedLower = urlEncodedUpper.replace(/%[0-9A-F]{2}/g, (hex) =>
+      hex.toLowerCase(),
+    )
+    const rawReason = [
+      `Rejected bare ${digitFreeToken}`,
+      `url=${urlEncodedUpper}`,
+      `lower=${urlEncodedLower}`,
+      `embedded=${prefixedToken}`,
+    ].join(" ")
+
+    // When sanitized across all agent error entry points
+    const direct = showable(rawReason, secrets)
+    const described = describeAgentError(
+      new Error(rawReason),
+      launch("claude", "Claude Code"),
+      secrets,
+    )
+    const startupFailure = toolsFailureIn(
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "startup-1",
+        title: "mcp__questdb_console__startup",
+        status: "failed",
+        content: [
+          { type: "content", content: { type: "text", text: rawReason } },
+        ],
+      },
+      secrets,
+    )
+    const truncated = showable(`${"x".repeat(995)}${digitFreeToken}`, secrets)
+
+    // Then every token occurrence is replaced before regex splitting or truncation
+    const expected =
+      "Rejected bare [redacted] url=[redacted] lower=[redacted] embedded=[redacted]"
+    expect(direct).toBe(expected)
+    expect(described).toBe(expected)
+    expect(startupFailure).toBe(expected)
+    for (const secret of [
+      digitFreeToken,
+      encodedSource,
+      urlEncodedUpper,
+      urlEncodedLower,
+      prefixedToken,
+      "prefixvalue",
+    ]) {
+      expect(direct).not.toContain(secret)
+    }
+    expect(truncated).not.toContain(digitFreeToken)
+    expect(truncated).toBe(`${"x".repeat(995)}[reda…`)
   })
 })

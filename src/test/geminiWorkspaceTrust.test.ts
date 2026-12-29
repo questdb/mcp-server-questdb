@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process"
+import { createServer } from "node:net"
 import {
   existsSync,
   lstatSync,
@@ -179,6 +180,95 @@ describe("Gemini connect preflight", () => {
     ).rejects.toThrow(`/permissions trust ${workspace}`)
     expect(findPort).not.toHaveBeenCalled()
     expect(remember).not.toHaveBeenCalled()
+  })
+
+  it("fails immediately on a taken pinned port for gemini without creating the workspace or prompting trust", async () => {
+    // Given an occupied loopback TCP port and a workspace directory that does not exist yet
+    vi.stubEnv("LOG_PATH", join(home, "logs"))
+    const blocker = createServer()
+    await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => blocker.close(() => resolve())),
+    )
+    const address = blocker.address()
+    if (!address || typeof address === "string") throw new Error("no port")
+    const freshWorkspace = join(home, "uncreated-workspace")
+    const resolveSpy = vi.spyOn(agentPresets, "resolveAgentLaunch")
+    const { select } = await import("@inquirer/prompts")
+    vi.mocked(select).mockClear()
+    const remember = vi.fn()
+
+    // When connect runs for gemini pinned to the occupied port
+    let caught: (Error & { code?: string }) | null = null
+    try {
+      await runConnect(
+        {
+          agent: { kind: "preset", id: "gemini" },
+          workspace: freshWorkspace,
+          consoleUrl: "http://localhost:9000",
+          isDefaultConsoleUrl: false,
+          pinnedPort: {
+            port: address.port,
+            by: { name: "--port", unpin: "leave out --port" },
+          },
+          openBrowser: false,
+        },
+        new Logger(),
+        remember,
+      )
+    } catch (err) {
+      caught = err as Error & { code?: string }
+    }
+
+    // Then it fails immediately with port-pinned-in-use and leaves zero preflight side effects
+    expect(caught?.code).toBe("port-pinned-in-use")
+    expect(resolveSpy).not.toHaveBeenCalled()
+    expect(existsSync(freshWorkspace)).toBe(false)
+    expect(select).not.toHaveBeenCalled()
+    expect(existsSync(rules)).toBe(false)
+    expect(remember).not.toHaveBeenCalled()
+  })
+
+  it("releases a free pinned port when gemini preflight fails after bind", async () => {
+    // Given a free loopback port and an untrusted workspace in non-TTY mode
+    vi.stubEnv("LOG_PATH", join(home, "logs"))
+    const freePort = await ports.findFreePort()
+    vi.spyOn(agentPresets, "resolveAgentLaunch").mockResolvedValue({
+      id: "gemini",
+      label: "Gemini CLI",
+      command: "gemini",
+      args: ["--acp"],
+      env: {},
+    })
+    const remember = vi.fn()
+
+    // When connect runs for gemini on that pinned port and preflight rejects
+    await expect(
+      runConnect(
+        {
+          agent: { kind: "preset", id: "gemini" },
+          workspace,
+          consoleUrl: "http://localhost:9000",
+          isDefaultConsoleUrl: false,
+          pinnedPort: {
+            port: freePort,
+            by: { name: "--port", unpin: "leave out --port" },
+          },
+          openBrowser: false,
+        },
+        new Logger(),
+        remember,
+      ),
+    ).rejects.toThrow(`/permissions trust ${workspace}`)
+
+    // Then the bound WS server is closed and the port can be bound again immediately
+    expect(remember).not.toHaveBeenCalled()
+    const probe = createServer()
+    await new Promise<void>((resolve, reject) => {
+      probe.once("error", reject)
+      probe.listen(freePort, "127.0.0.1", resolve)
+    })
+    await new Promise<void>((resolve) => probe.close(() => resolve()))
   })
 
   it("requires a trust decision for the actual workspace and rejects adjacent paths", () => {

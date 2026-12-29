@@ -331,10 +331,10 @@ const buildBindFailurePayload = (err: unknown): ToolResultPayload => ({
         reason: "bridge_bind_failed",
         error: err instanceof Error ? err.message : String(err),
         userMessage:
-          "The QuestDB MCP server could not open its local connection — its " +
-          "WebSocket port could not be bound. If you set MCP_BRIDGE_PORT, make " +
+          "The QuestDB MCP server could not open its local connection — the " +
+          "port could not be bound. If you set MCP_BRIDGE_PORT, make " +
           "sure that port is free (or unset it to auto-allocate a port), then " +
-          "try pairing again.",
+          "try connecting again.",
         assistantNextActions: [
           "Show the `userMessage` text to the user.",
           "If MCP_BRIDGE_PORT is pinned, suggest freeing that port or unsetting it, then call get_pairing_credentials again to retry.",

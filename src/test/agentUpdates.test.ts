@@ -154,6 +154,51 @@ describe("what a reply and a notice show", () => {
     // Then
     expect(result).toEqual(expected)
   })
+
+  it("scrubs known bridge tokens from notices and failed tool call updates", () => {
+    // Given a digit-free active token
+    const token = "alphaonly"
+    const secrets = [token]
+
+    // When updates carry that token in notice text and failed tool output
+    const notice = toAgentUpdate(
+      {
+        sessionUpdate: "notice",
+        severity: "warning",
+        title: `Header rejected for ${token}`,
+        description: `Bearer ${token}`,
+      },
+      "codex",
+      secrets,
+    )
+    const failedTool = toAgentUpdate(
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-1",
+        status: "failed",
+        content: [
+          {
+            type: "content",
+            content: { type: "text", text: `Unauthorized: ${token}` },
+          },
+        ],
+      },
+      "codex",
+      secrets,
+    )
+
+    // Then the token is scrubbed from both updates
+    expect(notice).toEqual({
+      kind: "notice",
+      severity: "warning",
+      title: "Header rejected for [redacted]",
+      description: "Bearer [redacted]",
+    })
+    expect(failedTool).toMatchObject({
+      error: "Unauthorized: [redacted]",
+      content: [{ type: "text", text: "Unauthorized: [redacted]" }],
+    })
+  })
 })
 
 describe("what a tool call shows", () => {

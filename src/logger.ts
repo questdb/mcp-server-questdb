@@ -14,6 +14,7 @@ import {
 } from "node:fs"
 import { dirname, join as joinPath, resolve } from "node:path"
 import { bridgeHome } from "./agent/bridgeHome.js"
+import { redactSecretVariants, secretVariantsOf } from "./redactSecrets.js"
 import type { Log, LogLevel } from "./types.js"
 
 const LOG_DIR_MODE = 0o700
@@ -58,11 +59,19 @@ export class Logger {
   private requirePrivateDir = false
   private levelThreshold: number = LOG_LEVEL_ORDER.INFO
   private stderrThreshold: number
+  private secretVariants: string[] = []
 
   constructor({ stderrLevel = "DEBUG" }: LoggerOptions = {}) {
     this.stderrThreshold = LOG_LEVEL_ORDER[stderrLevel]
     this.initLevel()
     this.initFile()
+  }
+
+  addSecret(secret: string): void {
+    if (!secret) return
+    const next = new Set(this.secretVariants)
+    for (const variant of secretVariantsOf([secret])) next.add(variant)
+    this.secretVariants = [...next].sort((a, b) => b.length - a.length)
   }
 
   log: Log = (level, ...args) => {
@@ -117,7 +126,8 @@ export class Logger {
   }
 
   private formatLine(level: LogLevel, body: string): string {
-    return `${new Date().toISOString()} [${level}] ${body}\n`
+    const safeBody = redactSecretVariants(body, this.secretVariants)
+    return `${new Date().toISOString()} [${level}] ${safeBody}\n`
   }
 
   private formatArg = (a: unknown): string => {

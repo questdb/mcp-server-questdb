@@ -1227,9 +1227,10 @@ describe("BridgeSession — deep link", () => {
   it("uses the configured origin and rejects a conflicting request", () => {
     const { session } = makeSession()
     expect(session.beginPairingAttempt()).toBeUndefined()
-    expect(session.beginPairingAttempt("https://other.example")?.reason).toBe(
-      "console_origin_conflict",
-    )
+    const conflict = session.beginPairingAttempt("https://other.example")
+    expect(conflict?.reason).toBe("console_origin_conflict")
+    expect(conflict?.userMessage).toContain("MCP server")
+    expect(conflict?.userMessage).not.toMatch(/\bpair|bridge|WebSocket/i)
     expect(new URL(session.buildDeepLink()).origin).toBe(
       "http://127.0.0.1:9000",
     )
@@ -1244,9 +1245,11 @@ describe("BridgeSession — deep link", () => {
     expect(
       session.beginPairingAttempt("https://db.example/console/?tab=1#editor"),
     ).toBeUndefined()
-    expect(session.beginPairingAttempt("https://other.example")?.reason).toBe(
-      "console_origin_conflict",
-    )
+    const conflict = session.beginPairingAttempt("https://other.example")
+    expect(conflict?.reason).toBe("console_origin_conflict")
+    expect(conflict?.userMessage).toContain("MCP server")
+    expect(conflict?.userMessage).toContain("connect")
+    expect(conflict?.userMessage).not.toMatch(/\bpair|bridge|WebSocket/i)
     expect(session.beginPairingAttempt()).toBeUndefined()
     expect(session.getAllowedOrigins()).toEqual(["https://db.example"])
     const url = new URL(session.buildDeepLink())

@@ -142,7 +142,7 @@ It walks you through two steps:
 
 The wizard pins each agent's config to the MCP server version that ran it. Your
 QuestDB Web Console expects a specific MCP server version. If you're on an older
-console, run the matching version: `npx @questdb/mcp-server-questdb@<version> setup`. The config it writes will launch that same version. (When unsure, pair first; on a version mismatch the agent is told which version to switch to.)
+console, run the matching version: `npx @questdb/mcp-server-questdb@<version> setup`. The config it writes will launch that same version. (When unsure, connect first; on a version mismatch the agent is told which version to switch to.)
 For versions earlier than 0.3.0, use the former package name instead:
 `npx @questdb/mcp-bridge@<version> setup`.
 
@@ -213,11 +213,11 @@ binary you run: a bundle writes file-path configs; npx writes npx configs.
 
 | Label                 | Value                                   | Default Value                                   | Description                                                                                                                                                                                                                                                |
 | --------------------- | --------------------------------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CONSOLE_ORIGIN`      | origin URL                              | selected during pairing                         | QuestDB Web Console origin, from your browser's address bar. The MCP server accepts a console at `localhost` for `127.0.0.1` and the other way round, but each has its own tabs, notebooks and chats.                                                      |
-| `MCP_BRIDGE_PORT`     | `1`–`65535`                             | auto-allocated                                  | Sets a fixed port for the MCP server. It binds the port on the first pairing attempt. If the port is taken, pairing returns a `bridge_bind_failed` error.                                                                                                  |
+| `CONSOLE_ORIGIN`      | origin URL                              | selected when connecting                        | QuestDB Web Console origin, from your browser's address bar. The MCP server accepts a console at `localhost` for `127.0.0.1` and the other way round, but each has its own tabs, notebooks and chats.                                                      |
+| `MCP_BRIDGE_PORT`     | `1`–`65535`                             | auto-allocated                                  | Sets a fixed port for the MCP server. It binds the port on the first connection attempt. If the port is taken, connecting returns a `bridge_bind_failed` error.                                                                                            |
 | `LOG_PATH`            | file path                               | `~/.questdb/mcp-server/logs/<ISO-ts>-<pid>.log` | Override the log file location. It must be a regular file you own, not a link, and the server makes it private (mode `0600`). Otherwise the server logs to the default folder and prints a warning. `/dev/null` (`NUL` on Windows) turns the log file off. |
 | `LOG_LEVEL`           | `ERROR` / `WARN` / `INFO` / `DEBUG`     | `INFO`                                          | `DEBUG` adds heartbeats and full tool payloads.                                                                                                                                                                                                            |
-| `QUESTDB_SKILL_CHECK` | `0` / `false` / `off` / `no` to disable | enabled                                         | When pairing starts, reads the latest [QuestDB agent skill](https://github.com/questdb/skills) version from GitHub so the agent can suggest installing or updating it.                                                                                     |
+| `QUESTDB_SKILL_CHECK` | `0` / `false` / `off` / `no` to disable | enabled                                         | When a connection starts, reads the latest [QuestDB agent skill](https://github.com/questdb/skills) version from GitHub so the agent can suggest installing or updating it.                                                                                |
 
 ## Commands
 
@@ -239,8 +239,8 @@ executable is named `mcp-server-questdb`.)
 
 ## Connecting to the Web Console
 
-Before any notebook / chart / SQL tool works, your browser has to pair
-with the MCP server. If you set `CONSOLE_ORIGIN`, it uses that URL.
+Before any notebook / chart / SQL tool works, your browser has to connect
+to the MCP server. If you set `CONSOLE_ORIGIN`, it uses that URL.
 Otherwise, include your Web Console URL in your request or the agent will ask for it.
 The selected origin applies for the lifetime of the MCP server process.
 
@@ -256,9 +256,9 @@ Either way, the Web Console asks you to accept the connection. Accept it and
 the agent's next tool call goes through. The Web Console then shows the
 agent's name (or "Agent") at the bottom of the screen.
 
-Each MCP server run generates a fresh port and pairing token, held only in
+Each MCP server run generates a fresh port and key, held only in
 memory. On restart the old credentials stop working — the agent will
-surface new ones the next time it needs to pair.
+surface new ones the next time it needs to connect.
 
 ## Logs
 
@@ -294,7 +294,7 @@ Run `yarn install --immutable` and `yarn package:chatgpt` to create
 The ChatGPT plugin caps logging at `INFO`, including when `LOG_LEVEL=DEBUG`.
 It also turns off the QuestDB skill check.
 The ZIP includes the local stdio server and its dependencies. ChatGPT Desktop
-launches it with `node` on the user's PATH. You can supply your Web Console URL in chat when pairing.
+launches it with `node` on the user's PATH. You can supply your Web Console URL in chat when connecting.
 See the [plugin privacy policy](chatgpt/PRIVACY.md).
 
 ## License
