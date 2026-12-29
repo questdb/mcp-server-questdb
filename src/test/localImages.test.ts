@@ -479,4 +479,36 @@ describe("LocalImageStream", () => {
     expect(countOut).toBe(`![1](${PNG_DATA}) ![2](${PNG_DATA}) ![3](chart.png)`)
     expect(byteOut).toBe(`![1](${PNG_DATA}) ![2](chart.png)`)
   })
+
+  it.each([
+    [
+      "angle-bracketed filename with spaces and parentheses",
+      "price (1).png",
+      "![Price chart](<price (1).png>)",
+    ],
+    [
+      "angle-bracketed filename with parentheses and no spaces",
+      "price(1).png",
+      "![Price chart](<price(1).png>)",
+    ],
+    [
+      "quoted title containing parentheses",
+      "chart.png",
+      '![Price chart](chart.png "Price (USD) over 24h")',
+    ],
+  ])(
+    "streams local images containing ')' inside %s across every split boundary",
+    (_name, fileName, markdown) => {
+      // Given a valid PNG file referenced with inner ')' in its markdown image syntax
+      writeFileSync(join(dir, fileName), PNG)
+
+      // When streamed one character at a time across every possible chunk boundary
+      const stream = new LocalImageStream(dir)
+      const streamed =
+        [...markdown].map((char) => stream.push(char)).join("") + stream.flush()
+
+      // Then the image still inlines cleanly instead of flushing early at the inner ')'
+      expect(streamed).toBe(`![Price chart](${PNG_DATA})`)
+    },
+  )
 })

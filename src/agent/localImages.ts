@@ -67,7 +67,10 @@ const WEBP_MAGIC = Buffer.from("WEBP", "ascii")
 // What a reply's text is read as: an explicit markdown image, a run of
 // backticks that may open or close inline code, or a line end.
 const TOKEN =
-  /!\[([^[\]\n]*)\]\([ \t]*(<[^>\n]+>|[^)\s]+)([ \t]+"[^"\n]*")?[ \t]*\)|`+|\n/g
+  /!\[([^[\]\n]*)\]\([ \t]*(<[^>\n]+>|[^<)\s][^)\s]*)([ \t]+"[^"\n]*")?[ \t]*\)|`+|\n/g
+
+const COMPLETE_IMAGE_AT_START =
+  /^!\[[^[\]\n]*\]\([ \t]*(?:<[^>\n]+>|[^<)\s][^)\s]*)(?:[ \t]+"[^"\n]*")?[ \t]*\)/
 
 // A line that opens a fenced code block: three or more backticks or tildes,
 // indented any amount as in a list item; a backtick fence's info string has
@@ -314,10 +317,49 @@ const MAX_HELD_CHARS = 4_000
 
 // Whether the tail of a reply from its last "![" may still become an image;
 // one that is complete, or cannot be one, need not wait.
-const mayBecomeImage = (tail: string): boolean =>
-  tail.length < MAX_HELD_CHARS &&
-  !/^!\[[^\]\n]*\]\([^)\n]*\)/.test(tail) &&
-  !/^!\[[^\]\n]*(\n|\][^(]|\]\([^)]*\n)/.test(tail)
+const mayBecomeImage = (tail: string): boolean => {
+  if (tail.length >= MAX_HELD_CHARS || !tail.startsWith("![")) return false
+  if (COMPLETE_IMAGE_AT_START.test(tail)) return false
+  if (tail.includes("\n")) return false
+  const closeBracket = tail.indexOf("]")
+  if (closeBracket < 0) return !tail.slice(2).includes("[")
+  if (tail.slice(2, closeBracket).includes("[")) return false
+  if (closeBracket === tail.length - 1) return true
+  if (tail[closeBracket + 1] !== "(") return false
+  let i = closeBracket + 2
+  while (i < tail.length && (tail[i] === " " || tail[i] === "\t")) i++
+  if (i === tail.length) return true
+  if (tail[i] === "<") {
+    const closeAngle = tail.indexOf(">", i + 1)
+    if (closeAngle < 0) return true
+    if (closeAngle === i + 1) return false
+    i = closeAngle + 1
+  } else {
+    const start = i
+    while (
+      i < tail.length &&
+      tail[i] !== ")" &&
+      tail[i] !== " " &&
+      tail[i] !== "\t"
+    ) {
+      i++
+    }
+    if (i === start) return false
+    if (i === tail.length) return true
+    if (tail[i] === ")") return false
+  }
+  const beforeTitle = i
+  while (i < tail.length && (tail[i] === " " || tail[i] === "\t")) i++
+  if (i === tail.length) return true
+  if (tail[i] === '"' && i > beforeTitle) {
+    const closeQuote = tail.indexOf('"', i + 1)
+    if (closeQuote < 0) return true
+    i = closeQuote + 1
+    while (i < tail.length && (tail[i] === " " || tail[i] === "\t")) i++
+    return i === tail.length
+  }
+  return false
+}
 
 // Where an unfinished image may start in the text from `from` to `to`; -1
 // when none may. A lone "!" at the end may start an image.
