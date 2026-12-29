@@ -224,6 +224,102 @@ describe("AgentChat", () => {
     ])
   })
 
+  it("deduplicates repeated messages and preserves extended messages when trailing characters match a token prefix", async () => {
+    // Given secrets whose first characters collide with trailing characters of repeated/extended messages
+    const finding =
+      "Review comment:\n\n- [P1] Close the string literal in trades.sql:3"
+    useAgent(
+      agentThat(async ({ client, params }) => {
+        const send = (messageId: string | undefined, text: string) =>
+          client.notify("session/update", {
+            sessionId: params.sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              ...(messageId ? { messageId } : {}),
+              content: { type: "text", text },
+            },
+          })
+        await send(undefined, finding)
+        await send("msg-2", finding)
+        await send("msg-2", "\n\nNo other issues.")
+        await send("msg-3", `${finding}0`)
+        await send("msg-3", " (missing quote)")
+        return { stopReason: "end_turn" }
+      }),
+    )
+    const { chat, outbox } = await startChat({
+      secrets: ["3AbCdEfGhIjKlMnOpQrStU", "0AbCdEfGhIjKlMnOpQrStU"],
+    })
+
+    // When the turn runs
+    prompt(chat, "c1", "/review")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then msg-2 drops the exact duplicate without repeating it, and msg-3 keeps its full text intact
+    const byMessage = new Map<string | null, string>()
+    for (const msg of outbox) {
+      if (msg.type === "agent_update" && msg.update.kind === "message_chunk") {
+        const id = msg.update.messageId
+        byMessage.set(id, (byMessage.get(id) ?? "") + msg.update.text)
+      }
+    }
+    expect(byMessage.get(null)).toBe(finding)
+    expect(byMessage.get("msg-2")).toBe("\n\nNo other issues.")
+    expect(byMessage.get("msg-3")).toBe(`${finding}0 (missing quote)`)
+  })
+
+  it("flushes held redactor prefixes before plan and notice without closing open code fences", async () => {
+    // Given secrets colliding with trailing characters before plan and notice updates
+    useAgent(
+      agentThat(async ({ client, params }) => {
+        const send = (update: acp.SessionUpdate) =>
+          client.notify("session/update", {
+            sessionId: params.sessionId,
+            update,
+          })
+        await send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Checking trades" },
+        })
+        await send(plan)
+        await send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Now running query." },
+        })
+        await send(notice)
+        return { stopReason: "end_turn" }
+      }),
+    )
+    const { chat, outbox } = await startChat({
+      secrets: ["sAbCdEfGhIjKlMnOpQrStU", "xAbCdEfGhIjKlMnOpQrStU"],
+    })
+
+    // When the turn runs
+    prompt(chat, "c1", "check trades")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then "Checking trades" flushes completely before plan, not split across the plan update
+    const timeline: string[] = []
+    for (const msg of outbox) {
+      if (msg.type !== "agent_update") continue
+      if (msg.update.kind === "message_chunk") {
+        if (timeline.at(-1)?.startsWith("msg:")) {
+          timeline[timeline.length - 1] += msg.update.text
+        } else {
+          timeline.push(`msg:${msg.update.text}`)
+        }
+      } else if (msg.update.kind === "plan" || msg.update.kind === "notice") {
+        timeline.push(msg.update.kind)
+      }
+    }
+    expect(timeline).toEqual([
+      "msg:Checking trades",
+      "plan",
+      "msg:Now running query.",
+      "notice",
+    ])
+  })
+
   const stillRunning = "The build is still running. I will check it again."
   const reportBuild = (messageId: string): acp.SessionUpdate => ({
     sessionUpdate: "agent_message_chunk",

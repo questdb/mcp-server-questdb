@@ -851,4 +851,48 @@ describe("AgentChat with a process per conversation", () => {
       "message_chunk: done m",
     ])
   })
+
+  it("recovers perConversation agent from error when a prompt sent during restart() is cancelled", async () => {
+    // Given a per-conversation agent that enters error state after an auth failure in c1
+    const { chat, outbox } = await startChat({
+      launch: { processPerConversation: true },
+    })
+    await waitFor(outbox, isReady)
+    const statuses = () =>
+      outbox.filter(
+        (msg): msg is AgentStatusMessage => msg.type === "agent_status",
+      )
+    prompt(chat, "c1", "auth:Please sign in")
+    await waitFor(outbox, turnEnd("c1"))
+    expect(statuses().at(-1)?.state).toBe("error")
+
+    // When the user triggers Start again, sends a prompt during stopAll, and cancels it before ready
+    let releaseStop = () => {}
+    const stopGate = new Promise<void>((resolve) => {
+      releaseStop = resolve
+    })
+    const stopSpy = vi
+      .spyOn(AgentProcesses.prototype, "stopAll")
+      .mockImplementation(async function (this: AgentProcesses, opts) {
+        stopSpy.mockRestore()
+        await stopGate
+        return this.stopAll(opts)
+      })
+    onTestFinished(() => {
+      releaseStop()
+      stopSpy.mockRestore()
+    })
+
+    restartAgent(chat)
+    prompt(chat, "c2", "hello")
+    stopTurn(chat, "c2")
+    releaseStop()
+
+    // Then once the cancelled turn settles, AgentChat starts a fresh warm session and recovers to ready
+    await vi.waitFor(() => {
+      const latest = statuses().at(-1)
+      expect(latest?.state).toBe("ready")
+      expect(latest?.error).toBeNull()
+    })
+  })
 })

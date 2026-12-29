@@ -2,7 +2,10 @@ import { randomBytes } from "node:crypto"
 import type * as acp from "@agentclientprotocol/sdk"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { redactUrlCredentials } from "../consoleOrigin.js"
-import { SecretRedactionStream } from "../redactSecrets.js"
+import {
+  redactKnownSecrets,
+  SecretRedactionStream,
+} from "../redactSecrets.js"
 import { TURN_ENDED, type AgentChannel } from "../bridgeSession.js"
 import type {
   AgentCommand,
@@ -416,6 +419,7 @@ export class AgentChat implements AgentChannel {
   private effortByModel = new Map<string | null, AgentConfig["effort"]>()
   private warm: PendingWarmSession | null = null
   private warmAttempt = 0
+  private needsWarmAfterRestart = false
   // Most recently used last.
   private sessions = new Map<string, LiveSession>()
   // Keyed by sessionKey(): session ids are only unique within one process.
@@ -656,6 +660,7 @@ export class AgentChat implements AgentChannel {
   private setStatus(next: Partial<AgentStatus>): void {
     if (this.stopped) return
     this.status = { ...this.status, ...next }
+    if (next.state !== undefined) this.needsWarmAfterRestart = false
     this.sendStatus()
   }
 
@@ -751,13 +756,22 @@ export class AgentChat implements AgentChannel {
   // taken or discarded and no message waits for one.
   private replaceWarmSession(): void {
     if (
-      !this.stopped &&
-      this.restartCount === 0 &&
-      this.status.state === "starting" &&
-      this.warm === null &&
-      this.activeTurns.size === 0
+      this.stopped ||
+      this.restartCount !== 0 ||
+      this.warm !== null ||
+      this.activeTurns.size > 0
     ) {
+      return
+    }
+    if (this.status.state === "starting") {
       this.openWarmSession()
+    } else if (
+      this.needsWarmAfterRestart &&
+      this.status.state === "error" &&
+      this.openings.size === 0
+    ) {
+      this.needsWarmAfterRestart = false
+      this.start()
     }
   }
 
@@ -780,8 +794,10 @@ export class AgentChat implements AgentChannel {
       this.sessions.size === 0 &&
       this.openings.size === 0
     ) {
+      this.needsWarmAfterRestart = false
       this.start()
     } else {
+      if (this.status.state === "error") this.needsWarmAfterRestart = true
       // A message started the agent meanwhile, and can have ended since.
       this.replaceWarmSession()
     }
@@ -1064,6 +1080,7 @@ export class AgentChat implements AgentChannel {
     this.openings.set(conversationId, opening)
     const finish = () => {
       if (isCurrent()) this.openings.delete(conversationId)
+      this.replaceWarmSession()
     }
     opening.session.then((session) => {
       finish()
@@ -1081,6 +1098,7 @@ export class AgentChat implements AgentChannel {
     if (!forNewChat) return
     this.openings.delete(conversationId)
     if (forNewChat.ownsProcess) void this.processes.release(conversationId)
+    this.replaceWarmSession()
   }
 
   // `current` returns this opening, and throws once it is abandoned: when the
@@ -1799,6 +1817,28 @@ export class AgentChat implements AgentChannel {
     })
   }
 
+  // Sends any text waiting on a secret boundary without closing an open
+  // markdown code fence in `LocalImageStream`.
+  private flushReplyRedactor(conversationId: string, turn: ActiveTurn): void {
+    if (!turn.reply) return
+    const redactedTail = turn.reply.redactor.flush()
+    if (!redactedTail) return
+    if (turn.messages) turn.messages.current += redactedTail
+    const text = turn.reply.stream.push(redactedTail)
+    if (!text) return
+    this.deliver({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_update",
+      conversationId,
+      turnId: turn.turnId,
+      update: {
+        kind: "message_chunk",
+        messageId: turn.reply.messageId,
+        text,
+      },
+    })
+  }
+
   private flushThought(conversationId: string, turn: ActiveTurn): void {
     if (!turn.thoughtRedactor) return
     const text = turn.thoughtRedactor.flush()
@@ -1936,6 +1976,9 @@ export class AgentChat implements AgentChannel {
       else if (update.kind === "tool_call")
         turn.openToolCalls.add(update.toolCallId)
     }
+    if (update.kind === "plan" || update.kind === "notice") {
+      this.flushReplyRedactor(conversationId, turn)
+    }
     // The page shows these as an entry of their own, unlike the context level or
     // an update of an earlier step.
     if (
@@ -1973,6 +2016,18 @@ export class AgentChat implements AgentChannel {
       if (startsMessage && turn.messages.current) {
         turn.messages = { current: "", previous: turn.messages.current }
       }
+      if (
+        startsMessage &&
+        hadReply &&
+        !turn.geminiAttempt &&
+        repeatsPrevious(
+          turn.messages.previous,
+          redactKnownSecrets(update.text, this.config.secrets),
+        )
+      ) {
+        turn.reply!.messageId = update.messageId
+        return
+      }
       turn.reply ??= {
         stream: new LocalImageStream(this.info.cwd),
         redactor: new SecretRedactionStream(this.config.secrets),
@@ -1981,14 +2036,6 @@ export class AgentChat implements AgentChannel {
       turn.reply.messageId = update.messageId
       const redacted = turn.reply.redactor.push(update.text)
       if (!redacted) return
-      if (
-        startsMessage &&
-        hadReply &&
-        !turn.geminiAttempt &&
-        repeatsPrevious(turn.messages.previous, redacted)
-      ) {
-        return
-      }
       turn.messages.current += redacted
       const text = turn.reply.stream.push(redacted)
       if (!text) return
