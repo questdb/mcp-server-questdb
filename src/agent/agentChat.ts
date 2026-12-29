@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto"
 import type * as acp from "@agentclientprotocol/sdk"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { redactUrlCredentials } from "../consoleOrigin.js"
+import { SecretRedactionStream } from "../redactSecrets.js"
 import { TURN_ENDED, type AgentChannel } from "../bridgeSession.js"
 import type {
   AgentCommand,
@@ -210,7 +211,12 @@ type ActiveTurn = {
   geminiAttempt?: number
   replayError?: "expired" | "overflow"
   // The reply, with the images it shows from disk written in.
-  reply?: { stream: LocalImageStream; messageId: string | null }
+  reply?: {
+    stream: LocalImageStream
+    redactor: SecretRedactionStream
+    messageId: string | null
+  }
+  thoughtRedactor?: SecretRedactionStream
   // The text of the message being sent, and of the one before it if the page
   // shows nothing between them.
   messages?: { current: string; previous: string }
@@ -460,6 +466,7 @@ export class AgentChat implements AgentChannel {
       launch: config.launch,
       cwd: config.info.cwd,
       log: config.log,
+      secrets: config.secrets,
       handlers: {
         onSessionUpdate: (notification, generation) =>
           this.handleSessionUpdate(notification, generation),
@@ -766,9 +773,18 @@ export class AgentChat implements AgentChannel {
     } finally {
       this.restartCount--
     }
-    if (attempt === this.warmAttempt) this.start()
-    // A message started the agent meanwhile, and can have ended since.
-    else this.replaceWarmSession()
+    if (
+      !this.stopped &&
+      attempt === this.warmAttempt &&
+      this.activeTurns.size === 0 &&
+      this.sessions.size === 0 &&
+      this.openings.size === 0
+    ) {
+      this.start()
+    } else {
+      // A message started the agent meanwhile, and can have ended since.
+      this.replaceWarmSession()
+    }
     this.overdue.clear()
     this.wakeWaiting()
   }
@@ -947,6 +963,7 @@ export class AgentChat implements AgentChannel {
     if (isFirstAnswer || isMissing) this.sendStatus()
     if (this.toolsState !== "missing" || this.toldMissingTools) return
     if (!this.browserAttached || turn.replayError) return
+    this.flushThought(conversationId, turn)
     this.flushReply(conversationId, turn)
     this.toldMissingTools = this.deliver({
       v: MCP_BRIDGE_VERSION,
@@ -1719,7 +1736,10 @@ export class AgentChat implements AgentChannel {
 
   private endTurn(conversationId: string, result: AgentTurnResult): void {
     const turn = this.activeTurns.get(conversationId)
-    if (turn) this.flushReply(conversationId, turn)
+    if (turn) {
+      this.flushThought(conversationId, turn)
+      this.flushReply(conversationId, turn)
+    }
     clearTimeout(turn?.stopTimer)
     this.activeTurns.delete(conversationId)
     if (turn?.next) this.activeTurns.set(conversationId, turn.next)
@@ -1754,15 +1774,21 @@ export class AgentChat implements AgentChannel {
     if (!this.stopped && session) this.updateSettingsOf(session)
   }
 
-  // Sends what of the reply waited for the rest of an image. The next piece
-  // starts a new message, unless `messageGoesOn`.
+  // Sends what of the reply waited for the rest of a secret or an image. The
+  // next piece starts a new message, unless `messageGoesOn`.
   private flushReply(
     conversationId: string,
     turn: ActiveTurn,
     messageGoesOn = false,
   ): void {
     if (!turn.reply) return
-    const text = turn.reply.stream.flush(messageGoesOn)
+    const redactedTail = turn.reply.redactor.flush()
+    let text = ""
+    if (redactedTail) {
+      if (turn.messages) turn.messages.current += redactedTail
+      text += turn.reply.stream.push(redactedTail)
+    }
+    text += turn.reply.stream.flush(messageGoesOn)
     if (!text) return
     this.deliver({
       v: MCP_BRIDGE_VERSION,
@@ -1770,6 +1796,19 @@ export class AgentChat implements AgentChannel {
       conversationId,
       turnId: turn.turnId,
       update: { kind: "message_chunk", messageId: turn.reply.messageId, text },
+    })
+  }
+
+  private flushThought(conversationId: string, turn: ActiveTurn): void {
+    if (!turn.thoughtRedactor) return
+    const text = turn.thoughtRedactor.flush()
+    if (!text) return
+    this.deliver({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_update",
+      conversationId,
+      turnId: turn.turnId,
+      update: { kind: "thought_chunk", text },
     })
   }
 
@@ -1884,7 +1923,10 @@ export class AgentChat implements AgentChannel {
           ? { ...sent, sessionUpdate: "tool_call_update" }
           : sent,
         this.config.launch.id,
-        this.config.secrets,
+        sent.sessionUpdate === "agent_message_chunk" ||
+          sent.sessionUpdate === "agent_thought_chunk"
+          ? undefined
+          : this.config.secrets,
       )
     if (!parsed) return
     let update = parsed
@@ -1903,6 +1945,13 @@ export class AgentChat implements AgentChannel {
       update.kind === "notice"
     )
       turn.messages = undefined
+    if (
+      update.kind !== "thought_chunk" &&
+      update.kind !== "usage" &&
+      update.kind !== "tool_call_update"
+    ) {
+      this.flushThought(conversationId, turn)
+    }
     if (update.kind === "message_chunk") {
       if (
         gemini &&
@@ -1914,34 +1963,44 @@ export class AgentChat implements AgentChannel {
       if (turn.geminiAttempt) {
         update = { ...update, messageId: `gemini-retry-${turn.geminiAttempt}` }
       }
+      const hadReply = turn.reply !== undefined
       const startsMessage =
         !turn.reply || turn.reply.messageId !== update.messageId
+      if (startsMessage && turn.reply) {
+        this.flushReply(conversationId, turn)
+      }
       turn.messages ??= { current: "", previous: "" }
       if (startsMessage && turn.messages.current) {
         turn.messages = { current: "", previous: turn.messages.current }
       }
-      if (startsMessage && turn.reply) {
-        this.flushReply(conversationId, turn)
-      }
-      if (
-        startsMessage &&
-        turn.reply &&
-        !turn.geminiAttempt &&
-        repeatsPrevious(turn.messages.previous, update.text)
-      ) {
-        turn.reply.messageId = update.messageId
-        return
-      }
-      turn.messages.current += update.text
       turn.reply ??= {
         stream: new LocalImageStream(this.info.cwd),
+        redactor: new SecretRedactionStream(this.config.secrets),
         messageId: update.messageId,
       }
       turn.reply.messageId = update.messageId
-      const text = turn.reply.stream.push(update.text)
+      const redacted = turn.reply.redactor.push(update.text)
+      if (!redacted) return
+      if (
+        startsMessage &&
+        hadReply &&
+        !turn.geminiAttempt &&
+        repeatsPrevious(turn.messages.previous, redacted)
+      ) {
+        return
+      }
+      turn.messages.current += redacted
+      const text = turn.reply.stream.push(redacted)
       if (!text) return
       update = { ...update, text }
-    } else if (update.kind === "tool_call" || update.kind === "thought_chunk") {
+    } else if (update.kind === "thought_chunk") {
+      const hasOwnId = turn.reply?.messageId != null && !turn.geminiAttempt
+      this.flushReply(conversationId, turn, hasOwnId)
+      turn.thoughtRedactor ??= new SecretRedactionStream(this.config.secrets)
+      const text = turn.thoughtRedactor.push(update.text)
+      if (!text) return
+      update = { ...update, text }
+    } else if (update.kind === "tool_call") {
       // The console shows these after the text so far. As there, only the
       // agent's own ID says that its message goes on after them.
       const hasOwnId = turn.reply?.messageId != null && !turn.geminiAttempt
@@ -2166,7 +2225,12 @@ export class AgentChat implements AgentChannel {
   ): Promise<QuestionOutcome> {
     if (signal?.aborted) return Promise.resolve({ kind: "closed" })
     const turn = this.activeTurns.get(conversationId)
-    if (turn) turn.messages = undefined
+    if (turn) {
+      this.flushThought(conversationId, turn)
+      const hasOwnId = turn.reply?.messageId != null && !turn.geminiAttempt
+      this.flushReply(conversationId, turn, hasOwnId)
+      turn.messages = undefined
+    }
     const message: AgentQuestionMessage = {
       v: MCP_BRIDGE_VERSION,
       type: "agent_question",

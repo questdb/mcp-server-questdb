@@ -2,7 +2,11 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it, onTestFinished, vi } from "vitest"
-import { AcpAgentProcess, spawnEnvOf } from "../agent/acpAgentProcess.js"
+import {
+  AcpAgentProcess,
+  MAX_STDERR_LINE_CHARS,
+  spawnEnvOf,
+} from "../agent/acpAgentProcess.js"
 import type { Log } from "../types.js"
 import { isRunning, pidsIn } from "./agentChat/harness.js"
 
@@ -257,4 +261,77 @@ describe("AcpAgentProcess", () => {
       expect(onExit.mock.calls).toEqual(Array(reports).fill([generation]))
     },
   )
+
+  it("redacts bridge tokens split across child stderr chunks including newline-less and capped tails", async () => {
+    // Given a child process writing live tokens split across separate stderr writes
+    const mcpToken = "mcpStderrToken_123456"
+    const browserToken = "browserStderrToken_789"
+    const folder = mkdtempSync(join(tmpdir(), "agent-stderr-"))
+    const log = vi.fn<Log>()
+    const nodeScript = [
+      "const delay = (ms) => new Promise((r) => setTimeout(r, ms));",
+      `const mcp = ${JSON.stringify(mcpToken)};`,
+      `const browser = ${JSON.stringify(browserToken)};`,
+      `const cap = ${MAX_STDERR_LINE_CHARS};`,
+      "(async () => {",
+      '  process.stderr.write("Authorization: Bearer " + mcp.slice(0, 8));',
+      "  await delay(30);",
+      '  process.stderr.write(mcp.slice(8) + "\\n");',
+      "  await delay(30);",
+      '  process.stderr.write("x".repeat(cap - 5) + mcp.slice(0, 10));',
+      "  await delay(30);",
+      '  process.stderr.write(mcp.slice(10) + "tail\\n");',
+      "  await delay(30);",
+      '  process.stderr.write("eof=" + browser.slice(0, 9));',
+      "  await delay(30);",
+      "  process.stderr.write(browser.slice(9));",
+      "  process.exit(1);",
+      "})();",
+    ].join("\n")
+    const agent = new AcpAgentProcess({
+      launch: {
+        id: "custom",
+        label: "Launcher",
+        command: process.execPath,
+        args: ["-e", nodeScript],
+        env: {},
+      },
+      cwd: folder,
+      handlers: {
+        onSessionUpdate: () => undefined,
+        requestPermission: () =>
+          Promise.resolve({ outcome: { outcome: "cancelled" } }),
+        elicit: () => Promise.resolve({ action: "cancel" }),
+        onElicitationComplete: () => undefined,
+        onExit: () => undefined,
+      },
+      log,
+      secrets: [mcpToken, browserToken],
+    })
+    onTestFinished(async () => {
+      await agent.stop()
+      rmSync(folder, { recursive: true, force: true })
+    })
+
+    // When the process runs and exits
+    await expect(agent.connection()).rejects.toThrow()
+    const debugLines = () =>
+      log.mock.calls
+        .filter(([level]) => level === "DEBUG")
+        .map(([, message]) => String(message))
+        .filter((message) => message.startsWith("[agent] "))
+    await vi.waitFor(
+      () => {
+        expect(debugLines()).toContain("[agent] eof=[redacted]")
+      },
+      { timeout: 4_000 },
+    )
+
+    // Then every split secret is redacted and neither token ever appears in logs
+    const lines = debugLines()
+    expect(lines).toContain("[agent] Authorization: Bearer [redacted]")
+    expect(lines.join("\n")).toContain("[redacted]tail")
+    expect(lines.join("\n")).not.toContain(mcpToken)
+    expect(lines.join("\n")).not.toContain(browserToken)
+  })
 })

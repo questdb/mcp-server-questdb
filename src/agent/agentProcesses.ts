@@ -16,6 +16,7 @@ type AgentProcessesConfig = {
   cwd: string
   handlers: AcpAgentHandlers
   log: Log
+  secrets?: readonly string[]
   // Whether a conversation's turn is running, so its process is kept.
   isBusy: (conversationId: string) => boolean
   // Called when a conversation's own process exits or is stopped to make room;
@@ -99,7 +100,7 @@ export class AgentProcesses {
 
   private create(): AcpAgentProcess {
     if (this.stopped) throw agentStopped()
-    const { launch, cwd, handlers, log } = this.config
+    const { launch, cwd, handlers, log, secrets } = this.config
     const agentProcess: AcpAgentProcess = new AcpAgentProcess({
       launch,
       cwd,
@@ -116,6 +117,7 @@ export class AgentProcesses {
         },
       },
       log,
+      secrets,
     })
     return agentProcess
   }

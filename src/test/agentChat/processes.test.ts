@@ -1,5 +1,6 @@
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
+import * as acp from "@agentclientprotocol/sdk"
 import { describe, expect, it, onTestFinished, vi } from "vitest"
 import type {
   AgentStatusMessage,
@@ -14,6 +15,8 @@ import {
 import {
   FAKE_AGENT,
   startChat,
+  useAgent,
+  agentThat,
   newFolder,
   pick,
   stopTurn,
@@ -21,6 +24,7 @@ import {
   prompt,
   waitFor,
   turnEnd,
+  dispatchedTurns,
   isReady,
   isError,
   endOfTurn,
@@ -201,6 +205,54 @@ describe("AgentChat restart", () => {
       })
     },
   )
+
+  it("does not emit starting mid-turn when a new prompt dispatches while restart stopAll is still pending", async () => {
+    // Given a ready shared-process chat whose restart teardown waits on an old process
+    const { chat, outbox } = await startChat()
+    await waitFor(outbox, isReady)
+
+    let releaseStop!: () => void
+    const stopGate = new Promise<void>((resolve) => (releaseStop = resolve))
+    let stopResolved!: Promise<void>
+    const stopSpy = vi
+      .spyOn(AcpAgentProcess.prototype, "stop")
+      .mockImplementation(function (this: AcpAgentProcess) {
+        stopSpy.mockRestore()
+        stopResolved = Promise.all([this.stop(), stopGate]).then(
+          () => undefined,
+        )
+        return stopResolved
+      })
+    onTestFinished(() => {
+      releaseStop()
+      stopSpy.mockRestore()
+    })
+
+    // When restart starts and a new prompt dispatches on a replacement process before stopAll finishes
+    restartAgent(chat)
+    prompt(chat, "c2", "slow")
+    await vi.waitFor(() => {
+      expect(dispatchedTurns(outbox)).toContain("c2-slow")
+    })
+    const afterDispatch = outbox.length
+
+    releaseStop()
+    await stopResolved
+    await vi.waitFor(() => {
+      if (replyText(outbox, "c2").length < 2) throw new Error("not streaming")
+    })
+    stopTurn(chat, "c2")
+    await waitFor(outbox, turnEnd("c2"))
+
+    // Then restart never emits a mid-turn agent_status: "starting" after the new turn dispatches
+    const midTurnStarting = outbox
+      .slice(afterDispatch)
+      .filter(
+        (msg): msg is AgentStatusMessage =>
+          msg.type === "agent_status" && msg.state === "starting",
+      )
+    expect(midTurnStarting).toEqual([])
+  })
 
   it("replaces an agent that is still starting with exactly one new process, and stops it", async () => {
     // Given a message for an agent that takes a moment to start
@@ -697,5 +749,106 @@ describe("AgentChat with a process per conversation", () => {
       outcome: "failed",
       error: "Bearer [redacted] failed",
     })
+  })
+
+  it("redacts bridge tokens split across streamed message and thought chunks without losing normal prefixes", async () => {
+    // Given a chat configured with live browser and MCP bridge tokens
+    const browserToken = "browserSecretToken_01"
+    const mcpToken = "mcpSecretToken_02+x"
+    const mcpEncoded = encodeURIComponent(mcpToken)
+    useAgent(
+      agentThat(async ({ client, params }) => {
+        const send = (update: acp.SessionUpdate) =>
+          client.notify("session/update", { sessionId: params.sessionId, update })
+        const thought = (text: string) =>
+          send({
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text },
+          })
+        const message = (text: string) =>
+          send({
+            sessionUpdate: "agent_message_chunk",
+            messageId: "m1",
+            content: { type: "text", text },
+          })
+
+        // Thought stream with split mcpToken and a trailing false-prefix "m" before tool_call
+        await thought("Checking header mcp")
+        await thought("SecretTo")
+        await thought("ken_02+x with m")
+        await send({
+          sessionUpdate: "tool_call",
+          toolCallId: "t1",
+          title: "inspect",
+        })
+
+        // Reply stream with split browserToken, split URL-encoded mcpToken across usage_update,
+        // and trailing false-prefix characters flushed before tool_call and turn_end
+        await message("Tokens: ")
+        for (const char of browserToken) await message(char)
+        await message(" and ")
+        await message(mcpEncoded.slice(0, 10))
+        await send({ sessionUpdate: "usage_update", used: 50, size: 1_000 })
+        await message(mcpEncoded.slice(10))
+        await message(" prefix b")
+        await send({
+          sessionUpdate: "tool_call",
+          toolCallId: "t2",
+          title: "finish",
+        })
+        await message(" done m")
+        return { stopReason: "end_turn" }
+      }),
+    )
+    const { chat, outbox } = await startChat({
+      secrets: [browserToken, mcpToken],
+    })
+    await waitFor(outbox, isReady)
+
+    // When the turn runs
+    prompt(chat, "c1", "stream-secrets")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then neither token leaks anywhere in outbound frames, no empty text frames are sent,
+    // and held false prefixes flush in order before tool calls and turn end
+    const serialized = JSON.stringify(outbox)
+    expect(serialized).not.toContain(browserToken)
+    expect(serialized).not.toContain(mcpToken)
+    expect(serialized).not.toContain(mcpEncoded)
+
+    const updates = outbox.flatMap((msg) =>
+      msg.type === "agent_update" && msg.update.kind !== "dispatched"
+        ? [msg.update]
+        : [],
+    )
+    expect(
+      updates.some(
+        (update) =>
+          (update.kind === "message_chunk" ||
+            update.kind === "thought_chunk") &&
+          update.text === "",
+      ),
+    ).toBe(false)
+
+    const timeline: string[] = []
+    for (const update of updates) {
+      if (update.kind === "thought_chunk" || update.kind === "message_chunk") {
+        const prefix = `${update.kind}:`
+        if (timeline.at(-1)?.startsWith(prefix)) {
+          timeline[timeline.length - 1] += update.text
+        } else {
+          timeline.push(`${prefix}${update.text}`)
+        }
+      } else if (update.kind === "tool_call") {
+        timeline.push(`tool_call:${update.toolCallId}`)
+      }
+    }
+    expect(timeline).toEqual([
+      "thought_chunk:Checking header [redacted] with m",
+      "tool_call:t1",
+      "message_chunk:Tokens: [redacted] and [redacted] prefix b",
+      "tool_call:t2",
+      "message_chunk: done m",
+    ])
   })
 })

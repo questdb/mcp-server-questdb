@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import { win32 } from "node:path"
 import { Readable, Writable } from "node:stream"
+import { StringDecoder } from "node:string_decoder"
 import * as acp from "@agentclientprotocol/sdk"
 import { BRIDGE_PACKAGE } from "../bridgePackage.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
+import { SecretRedactionStream } from "../redactSecrets.js"
 import type { Log } from "../types.js"
 import type { AgentLaunch } from "./agentPresets.js"
 
@@ -41,8 +43,11 @@ type AcpAgentProcessConfig = {
   cwd: string
   handlers: AcpAgentHandlers
   log: Log
+  secrets?: readonly string[]
   stopGraceMs?: number
 }
+
+export const MAX_STDERR_LINE_CHARS = 8_192
 
 const INITIALIZE_TIMEOUT_MS = 60_000
 const AUTHENTICATE_TIMEOUT_MS = 60_000
@@ -448,6 +453,50 @@ const authenticateWith = async (
   )
 }
 
+const pipeAgentStderr = (
+  stderr: Readable,
+  log: Log,
+  secrets?: readonly string[],
+): void => {
+  const decoder = new StringDecoder("utf8")
+  const redactor = new SecretRedactionStream(secrets)
+  let pending = ""
+  let flushed = false
+
+  const emit = (text: string): void => {
+    if (!text) return
+    pending += text
+    for (;;) {
+      const newline = pending.indexOf("\n")
+      if (newline >= 0) {
+        const line = pending.slice(0, newline).replace(/\r$/, "")
+        pending = pending.slice(newline + 1)
+        log("DEBUG", `[agent] ${line}`)
+        continue
+      }
+      if (pending.length < MAX_STDERR_LINE_CHARS) break
+      log("DEBUG", `[agent] ${pending.slice(0, MAX_STDERR_LINE_CHARS)}`)
+      pending = pending.slice(MAX_STDERR_LINE_CHARS)
+    }
+  }
+
+  stderr.on("data", (chunk: Buffer) => {
+    emit(redactor.push(decoder.write(chunk)))
+  })
+
+  const flush = (): void => {
+    if (flushed) return
+    flushed = true
+    emit(redactor.push(decoder.end()) + redactor.flush())
+    const tail = pending.replace(/\r$/, "")
+    pending = ""
+    if (tail) log("DEBUG", `[agent] ${tail}`)
+  }
+
+  stderr.once("end", flush)
+  stderr.once("close", flush)
+}
+
 export class AcpAgentProcess {
   private live: Promise<AcpAgentConnection> | null = null
   private generation = ++lastGeneration
@@ -524,7 +573,7 @@ export class AcpAgentProcess {
     if (this.disposed) throw agentStopped()
     // The process before it can still be exiting.
     void this.endRunning()
-    const { launch, cwd, handlers, log } = this.config
+    const { launch, cwd, handlers, log, secrets } = this.config
     const generation = (this.generation = ++lastGeneration)
     log("INFO", `starting agent: ${launch.label}`)
     log("DEBUG", `agent command: ${launch.command} ${launch.args.join(" ")}`)
@@ -537,9 +586,7 @@ export class AcpAgentProcess {
       windowsHide: true,
       shell: launch.shell ?? false,
     })
-    child.stderr.on("data", (chunk: Buffer) => {
-      log("DEBUG", `[agent] ${chunk.toString("utf8").trimEnd()}`)
-    })
+    pipeAgentStderr(child.stderr, log, secrets)
 
     const connection = acp
       .client({ name: BRIDGE_PACKAGE })

@@ -504,6 +504,75 @@ describe.skipIf(process.platform === "win32")("agent installs", () => {
       expect(existsSync(file)).toBe(true)
   })
 
+  it("skips pruning an actively locked old adapter directory even before .in-use exists", async () => {
+    // Given an old adapter directory with no .in-use marker yet, actively locked by another startup
+    fakeNpm(INSTALLS_CLAUDE)
+    const agents = join(process.env.QUESTDB_MCP_SERVER_HOME!, "agents")
+    const lockedOldRoot = join(agents, "claude-0.1.0")
+    mkdirSync(lockedOldRoot, { recursive: true })
+    writeFileSync(join(lockedOldRoot, ".installed"), "0.1.0")
+    const release = await lockfile.lock(lockedOldRoot, { realpath: false })
+    try {
+      // When another version installs and prunes old versions
+      await ensureAgentInstalled(
+        "claude",
+        agentInstallOf("claude"),
+        () => undefined,
+      )
+
+      // Then the locked old directory is preserved
+      expect(existsSync(lockedOldRoot)).toBe(true)
+    } finally {
+      await release()
+    }
+
+    // And once unlocked with no .in-use marker, pruning removes it cleanly
+    await ensureAgentInstalled(
+      "claude",
+      agentInstallOf("claude"),
+      () => undefined,
+    )
+    expect(existsSync(lockedOldRoot)).toBe(false)
+  })
+
+  it("writes the in-use marker before moving staging into place and surfaces ENOENT if root disappears before markInUse", async () => {
+    // Given a fresh install whose rename is observed
+    fakeNpm(INSTALLS_CLAUDE)
+    const install = agentInstallOf("claude")
+    let stagingHadMarkerBeforeMove = false
+    vi.mocked(rename).mockImplementationOnce(async (src, dest) => {
+      stagingHadMarkerBeforeMove = existsSync(
+        join(String(src), `.in-use-${process.pid}`),
+      )
+      return realFsPromises.rename(src, dest)
+    })
+
+    // When installing the adapter
+    const root = await ensureAgentInstalled("claude", install, () => undefined)
+
+    // Then the staging directory already carries .in-use-<pid> at rename time
+    expect(stagingHadMarkerBeforeMove).toBe(true)
+    expect(existsSync(join(root, `.in-use-${process.pid}`))).toBe(true)
+
+    // And when root disappears right before markInUse runs, ENOENT is surfaced instead of swallowed
+    let rootLstatCalls = 0
+    vi.mocked(lstat).mockImplementation(async (target, options) => {
+      const stats = await realFsPromises.lstat(target, options)
+      if (target === root) {
+        rootLstatCalls += 1
+        if (rootLstatCalls === 3) {
+          rmSync(root, { recursive: true, force: true })
+        }
+      }
+      return stats
+    })
+    await expect(
+      ensureAgentInstalled("claude", install, () => undefined, {
+        replace: true,
+      }),
+    ).rejects.toMatchObject({ code: "ENOENT" })
+  })
+
   it("installs an agent again when its files are missing", async () => {
     // Given an install whose entry script was deleted
     const npm = fakeNpm(INSTALLS_CLAUDE)

@@ -503,36 +503,44 @@ const removeInUseMarkers = () => {
   for (const marker of inUseMarkers) rmSync(marker, { force: true })
 }
 
+const writeInUseMarker = async (dir: string): Promise<string> => {
+  const marker = join(dir, `.in-use-${process.pid}`)
+  if (typeof constants.O_NOFOLLOW !== "number") {
+    try {
+      if ((await lstat(marker)).isSymbolicLink()) {
+        throw new Error(`in-use marker ${marker} must not be a symbolic link`)
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err
+    }
+  }
+  const handle = await open(marker, IN_USE_OPEN_FLAGS, IN_USE_FILE_MODE)
+  try {
+    const stats = await handle.stat()
+    if (!stats.isFile()) {
+      throw new Error(`in-use marker ${marker} is not a regular file`)
+    }
+  } finally {
+    await handle.close()
+  }
+  return marker
+}
+
+const registerInUseMarker = (marker: string): void => {
+  if (inUseMarkers.size === 0) process.once("exit", removeInUseMarkers)
+  inUseMarkers.add(marker)
+}
+
 // Each MCP server marks the install it runs its agent from, so another one
 // that prunes old versions keeps it. A marker left by an MCP server that was
 // killed does not count, as its process no longer runs.
 const markInUse = async (root: string, log: Log): Promise<void> => {
-  const marker = join(root, `.in-use-${process.pid}`)
   try {
-    if (typeof constants.O_NOFOLLOW !== "number") {
-      try {
-        if ((await lstat(marker)).isSymbolicLink()) {
-          throw new Error(`in-use marker ${marker} must not be a symbolic link`)
-        }
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err
-      }
-    }
-    const handle = await open(marker, IN_USE_OPEN_FLAGS, IN_USE_FILE_MODE)
-    try {
-      const stats = await handle.stat()
-      if (!stats.isFile()) {
-        throw new Error(`in-use marker ${marker} is not a regular file`)
-      }
-    } finally {
-      await handle.close()
-    }
+    registerInUseMarker(await writeInUseMarker(root))
   } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") throw err
     log("WARN", `could not mark ${root} as in use: ${String(err)}`)
-    return
   }
-  if (inUseMarkers.size === 0) process.once("exit", removeInUseMarkers)
-  inUseMarkers.add(marker)
 }
 
 // A folder that cannot be read counts as in use, so it is never removed.
@@ -549,6 +557,38 @@ const isInUse = async (
     })
   } catch (err) {
     return (err as NodeJS.ErrnoException).code !== "ENOENT"
+  }
+}
+
+type InstallLock = { isLost: () => boolean; release: () => Promise<void> }
+
+const tryLockInstall = async (
+  folder: string,
+  name: string,
+  log: Log,
+): Promise<InstallLock | null> => {
+  let isLost = false
+  try {
+    const release = await lockfile.lock(folder, {
+      realpath: false,
+      retries: 0,
+      onCompromised: (err) => {
+        isLost = true
+        log("INFO", `lost the lock of ${folder}: ${err.message}`)
+      },
+    })
+    return {
+      isLost: () => isLost,
+      release: async () => {
+        if (!isLost) await release()
+      },
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code !== "ELOCKED" && code !== "ENOENT") {
+      log("WARN", `could not lock ${name}: ${String(err)}`)
+    }
+    return null
   }
 }
 
@@ -572,10 +612,20 @@ const removeOtherVersions = async (
     const other = name.startsWith(`${id}-`) ? name.slice(id.length + 1) : ""
     if (other === currentKey || !INSTALL_VERSION.test(other)) continue
     const folder = join(dir, name)
-    if (await isInUse(folder)) continue
-    await rm(folder, { recursive: true, force: true }).catch((err: unknown) => {
-      log("WARN", `could not remove ${name}: ${String(err)}`)
-    })
+    const lock = await tryLockInstall(folder, name, log)
+    if (!lock) continue
+    try {
+      if (lock.isLost() || (await isInUse(folder))) continue
+      await rm(folder, { recursive: true, force: true }).catch(
+        (err: unknown) => {
+          log("WARN", `could not remove ${name}: ${String(err)}`)
+        },
+      )
+    } finally {
+      await lock.release().catch((err: unknown) => {
+        log("WARN", `could not release lock of ${name}: ${String(err)}`)
+      })
+    }
   }
 }
 
@@ -593,8 +643,6 @@ const moveIntoPlace = async (staging: string, root: string): Promise<void> => {
     }
   }
 }
-
-type InstallLock = { isLost: () => boolean; release: () => Promise<void> }
 
 // Another connect takes the lock of one that did not refresh it for 10 seconds,
 // as when Ctrl+Z or the computer's sleep paused it.
@@ -675,6 +723,7 @@ export const ensureAgentInstalled = async (
           if (id === "codex") await installCodexAdapter(staging, install, log)
           else await runNpmCi(staging, log)
           await writeFile(join(staging, INSTALLED_MARKER), key)
+          await writeInUseMarker(staging)
           // Only the holder of the lock may write `root`. Whoever took it can
           // have finished the install by the time it is free again.
           if (lock.isLost()) lock = await lockInstall(root, log)
