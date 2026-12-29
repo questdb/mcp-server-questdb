@@ -89,7 +89,7 @@ export const startChat = async ({
     info: { id: "fake", label: "Fake Agent", cwd: folder },
     launch: agent,
     questdbMcpServerFor: (route) => {
-      chat.routeOf(route)!.toolsListed = loadsTools
+      if (loadsTools) chat.routeOf(route)!.toolsListed = true
       onMcpServerOffered?.(chat, route)
       return {
         type: "http",
