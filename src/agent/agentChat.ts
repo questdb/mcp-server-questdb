@@ -53,7 +53,11 @@ import {
   toolsFailureIn,
 } from "./agentErrors.js"
 import type { AgentLaunch } from "./agentPresets.js"
-import type { AgentSessionStore, SessionMapping } from "./agentSessionStore.js"
+import {
+  sameSessionMapping,
+  type AgentSessionStore,
+  type SessionMapping,
+} from "./agentSessionStore.js"
 import { parseHttpUrl } from "./agentContent.js"
 import { autoApprovalOf, canChangeMachine } from "./agentPermissions.js"
 import {
@@ -175,7 +179,26 @@ type LiveSession = {
   // then are about the reopening, like Codex's warning that the session was
   // recorded with another model before the console's model applies.
   reopened?: boolean
+  // Last mapping confirmed on disk for this conversation. Stays at the last
+  // committed value across transient store failures so a later transition heals it.
+  persisted?: SessionMapping
+  // Serializes writes for this live session so a fast turn reads the outcome
+  // of an earlier unawaited persistence step before comparing against disk.
+  persisting?: Promise<void>
 }
+
+const sessionMappingOf = ({
+  sessionId,
+  instructionsPending,
+  hasHistory,
+}: Pick<
+  LiveSession,
+  "sessionId" | "instructionsPending" | "hasHistory"
+>): SessionMapping => ({
+  sessionId,
+  instructionsPending,
+  ...(instructionsPending && hasHistory ? { hasHistory: true } : {}),
+})
 
 const readsImages = ({ capabilities }: AcpAgentConnection): boolean =>
   capabilities.promptCapabilities?.image === true
@@ -1066,6 +1089,11 @@ export class AgentChat implements AgentChannel {
         instructionsPending,
         hasHistory,
         reopened: true,
+        persisted: sessionMappingOf({
+          sessionId,
+          instructionsPending,
+          hasHistory,
+        }),
       }
     } catch (err) {
       if (err instanceof AgentUnusable) throw err
@@ -1186,8 +1214,11 @@ export class AgentChat implements AgentChannel {
       live?.generation === connection.generation &&
       (!saved || saved.sessionId === live.sessionId)
     ) {
-      if (saved && !saved.instructionsPending) live.instructionsPending = false
-      if (saved?.hasHistory) live.hasHistory = true
+      if (saved) {
+        live.persisted = saved
+        if (!saved.instructionsPending) live.instructionsPending = false
+        if (saved.hasHistory) live.hasHistory = true
+      }
       this.sessions.delete(conversationId)
       this.sessions.set(conversationId, live)
       return live
@@ -1204,13 +1235,19 @@ export class AgentChat implements AgentChannel {
     current().forNewChat = undefined
     if (session.asOpened) this.noteOpened(session)
 
-    const conflict = await store.compareAndSet(conversationId, saved, session)
+    const target = sessionMappingOf(session)
+    const outcome = await store.compareAndSet(conversationId, saved, target)
     current()
-    if (conflict) {
-      const saver = conflict.current
+    if (outcome.status === "saved") {
+      session.persisted = target
+    } else if (outcome.status === "failed") {
+      session.persisted = saved
+    } else {
+      const saver = outcome.current
       if (session.reopened && saver?.sessionId === session.sessionId) {
         session.instructionsPending = saver.instructionsPending
         session.hasHistory = saver.hasHistory
+        session.persisted = saver
       } else {
         // Another bridge won while we were opening. Never prompt the loser
         // or replace the winner if it can't be reopened here.
@@ -1628,13 +1665,8 @@ export class AgentChat implements AgentChannel {
         !session.hasHistory &&
         !msg.continuesSession
       ) {
-        const { sessionId } = session
         session.hasHistory = true
-        void this.config.store.compareAndSet(
-          conversationId,
-          { sessionId, instructionsPending: true },
-          session,
-        )
+        void this.persistSessionState(conversationId, session)
       }
       let response: acp.PromptResponse
       try {
@@ -1651,15 +1683,11 @@ export class AgentChat implements AgentChannel {
       if (ended()) return
       if (sendingInstructions) {
         session.instructionsPending = false
-        await this.config.store.compareAndSet(
-          conversationId,
-          {
-            sessionId: session.sessionId,
-            instructionsPending: true,
-            hasHistory: true,
-          },
-          session,
-        )
+      }
+      if (
+        !sameSessionMapping(session.persisted, sessionMappingOf(session))
+      ) {
+        await this.persistSessionState(conversationId, session)
       }
       if (ended()) return
       this.config.log("INFO", `agent turn finished: ${response.stopReason}`)
@@ -1791,6 +1819,35 @@ export class AgentChat implements AgentChannel {
       [...this.activeTurns.keys()].every((id) => this.overdue.has(id))
     )
       void this.restart()
+  }
+
+  private persistSessionState(
+    conversationId: string,
+    session: LiveSession,
+  ): Promise<void> {
+    const run = (session.persisting ?? Promise.resolve()).then(async () => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const target = sessionMappingOf(session)
+        if (sameSessionMapping(session.persisted, target)) return
+        const outcome = await this.config.store.compareAndSet(
+          conversationId,
+          session.persisted,
+          target,
+        )
+        if (outcome.status === "saved") {
+          session.persisted = target
+          return
+        }
+        if (outcome.status === "failed") return
+        const current = outcome.current
+        if (current?.sessionId !== session.sessionId) return
+        session.persisted = current
+        if (!current.instructionsPending) session.instructionsPending = false
+        if (current.hasHistory) session.hasHistory = true
+      }
+    })
+    session.persisting = run.catch(() => undefined)
+    return run
   }
 
   private endTurn(conversationId: string, result: AgentTurnResult): void {

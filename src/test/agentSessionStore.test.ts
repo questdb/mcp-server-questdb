@@ -197,7 +197,9 @@ it.each(["writeFile", "rename"] as const)(
         },
       )
       const next = { sessionId: "next", instructionsPending: true }
-      await store.compareAndSet("next", undefined, next)
+      expect(await store.compareAndSet("next", undefined, next)).toEqual({
+        status: "failed",
+      })
 
       // Then only the first is saved, until the next try
       expect(await readdir(folder)).toEqual(["sessions.json"])
@@ -207,7 +209,9 @@ it.each(["writeFile", "rename"] as const)(
       )
       expect(await store.get("keep")).toEqual(existing)
       expect(await store.get("next")).toBeUndefined()
-      await store.compareAndSet("next", undefined, next)
+      expect(await store.compareAndSet("next", undefined, next)).toEqual({
+        status: "saved",
+      })
       expect(await store.get("next")).toEqual(next)
     } finally {
       await rm(folder, { recursive: true, force: true })
@@ -235,12 +239,13 @@ it.each(["is damaged", "cannot be read"])(
         )
 
       // When a session is saved
-      await store.compareAndSet("new", undefined, {
+      const outcome = await store.compareAndSet("new", undefined, {
         sessionId: "new",
         instructionsPending: false,
       })
 
       // Then
+      expect(outcome).toEqual({ status: "failed" })
       expect(log).toHaveBeenCalledWith(
         "WARN",
         expect.stringContaining("could not read agent sessions:"),
@@ -252,3 +257,25 @@ it.each(["is damaged", "cannot be read"])(
     }
   },
 )
+
+it("distinguishes saved, conflict, and failed outcomes from compareAndSet", async () => {
+  // Given a session store with an initial entry
+  const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
+  const path = join(folder, "sessions.json")
+  const store = new AgentSessionStore(path, FAKE_LAUNCH, "/tmp", () => undefined)
+  try {
+    const first = { sessionId: "s1", instructionsPending: true }
+    const second = { sessionId: "s2", instructionsPending: false }
+
+    // When writing with matching and stale expectations
+    const saved = await store.compareAndSet("c1", undefined, first)
+    const conflict = await store.compareAndSet("c1", undefined, second)
+
+    // Then saved and conflict carry distinct discriminated outcomes
+    expect(saved).toEqual({ status: "saved" })
+    expect(conflict).toEqual({ status: "conflict", current: first })
+    expect(await store.get("c1")).toEqual(first)
+  } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})

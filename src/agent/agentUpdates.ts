@@ -41,7 +41,7 @@ const showableNotice = (
 // because bridge tokens are never placed in model prompts (browserToken stays
 // in the bridge; mcpToken is passed only to the agent process for loopback MCP
 // auth, or via QUESTDB_CONSOLE_AGENT_TOKEN for Claude Code). Non-streaming
-// notice and failed-tool error boundaries still redact known secrets.
+// notice and failed-tool error/output boundaries still redact known secrets.
 export const toAgentUpdate = (
   update: acp.SessionUpdate,
   agentId?: string,
@@ -73,25 +73,32 @@ export const toAgentUpdate = (
             text: update.content.text,
           }
         : null
-    case "tool_call":
+    case "tool_call": {
+      const failedSecrets = update.status === "failed" ? secrets : undefined
       return {
         kind: "tool_call",
         toolCallId: update.toolCallId,
-        title: update.title,
+        title: redactKnownSecrets(update.title, failedSecrets),
         name: update.name ?? null,
         toolKind: update.kind ?? null,
         status: update.status ?? null,
-        content: toolContentOf(update.content),
+        content: toolContentOf(update.content, failedSecrets),
       }
-    case "tool_call_update":
+    }
+    case "tool_call_update": {
+      const failedSecrets = update.status === "failed" ? secrets : undefined
       return {
         kind: "tool_call_update",
         toolCallId: update.toolCallId,
-        title: update.title ?? null,
+        title:
+          update.title == null
+            ? null
+            : redactKnownSecrets(update.title, failedSecrets),
         status: update.status ?? null,
         error: update.status === "failed" ? failureOf(update, secrets) : null,
-        content: toolContentOf(update.content),
+        content: toolContentOf(update.content, failedSecrets),
       }
+    }
     case "usage_update":
       // Agents report cost each their own way, some per model call, some
       // for the session, so only how full the context is goes on.
@@ -180,6 +187,7 @@ const cut = (text: string, limit: number): string =>
 // call showed.
 const toolContentOf = (
   content: acp.ToolCallContent[] | null | undefined,
+  secrets?: readonly string[],
 ): AgentToolContent[] | null => {
   if (!content) return null
   const shown: AgentToolContent[] = []
@@ -190,20 +198,26 @@ const toolContentOf = (
         size > MAX_DIFF_CHARS
           ? {
               type: "diff",
-              path: item.path,
+              path: redactKnownSecrets(item.path, secrets),
               oldText: null,
               newText: "",
               truncated: true,
             }
           : {
               type: "diff",
-              path: item.path,
-              oldText: item.oldText ?? null,
-              newText: item.newText,
+              path: redactKnownSecrets(item.path, secrets),
+              oldText:
+                item.oldText == null
+                  ? null
+                  : redactKnownSecrets(item.oldText, secrets),
+              newText: redactKnownSecrets(item.newText, secrets),
             },
       )
     } else if (item.type === "content" && item.content.type === "text") {
-      const text = unfenced(item.content.text.trim())
+      const text = redactKnownSecrets(
+        unfenced(item.content.text.trim()),
+        secrets,
+      )
       if (text.trim())
         shown.push({ type: "text", text: cut(text, MAX_TOOL_OUTPUT_CHARS) })
     }

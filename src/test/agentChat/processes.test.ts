@@ -6,6 +6,7 @@ import type {
   AgentStatusMessage,
   AgentTurnEndMessage,
 } from "../../agentProtocol.js"
+import { MCP_BRIDGE_VERSION } from "../../protocolVersion.js"
 import { AcpAgentProcess } from "../../agent/acpAgentProcess.js"
 import type { Log } from "../../types.js"
 import {
@@ -16,7 +17,6 @@ import {
   FAKE_AGENT,
   startChat,
   useAgent,
-  agentThat,
   newFolder,
   pick,
   stopTurn,
@@ -938,4 +938,104 @@ describe("AgentChat with a process per conversation", () => {
     expect(pidsIn(pidFile)).toHaveLength(3)
     expect(replyText(outbox, "c2")).toBe("echo:second")
   })
+
+  it.each(["hasHistory", "all-turn-1"] as const)(
+    "heals sessions.json after a transient %s write failure so a restart resumes without needsHistory",
+    async (failureMode) => {
+      // Given an ACP agent supporting session/resume and a persistent sessions.json
+      const storePath = join(newFolder(), "sessions.json")
+      let created = 0
+      const resumedIds: string[] = []
+      const promptsWithInstructions: string[] = []
+      useAgent(
+        acp
+          .agent()
+          .onRequest("initialize", () => ({
+            protocolVersion: acp.PROTOCOL_VERSION,
+            agentCapabilities: { sessionCapabilities: { resume: {} } },
+          }))
+          .onRequest("session/new", () => ({ sessionId: `s-${++created}` }))
+          .onRequest("session/resume", ({ params }) => {
+            resumedIds.push(params.sessionId)
+            return {}
+          })
+          .onRequest("session/prompt", ({ params }) => {
+            const hasInstructions = params.prompt.some(
+              (block) =>
+                block.type === "text" &&
+                block.text.includes("<questdb_console_instructions>"),
+            )
+            if (hasInstructions) promptsWithInstructions.push(params.sessionId)
+            return { stopReason: "end_turn" }
+          }),
+      )
+
+      const first = await startChat({ storePath })
+      await waitFor(first.outbox, isReady)
+      const realCompareAndSet = first.store.compareAndSet.bind(first.store)
+      let failedOnce = false
+      const spy = vi
+        .spyOn(first.store, "compareAndSet")
+        .mockImplementation((id, expected, next) => {
+          if (
+            failureMode === "hasHistory" &&
+            !failedOnce &&
+            next?.instructionsPending &&
+            next.hasHistory
+          ) {
+            failedOnce = true
+            return Promise.resolve({ status: "failed" })
+          }
+          if (failureMode === "all-turn-1") {
+            return Promise.resolve({ status: "failed" })
+          }
+          return realCompareAndSet(id, expected, next)
+        })
+
+      // When Turn 1 hits the transient store failure, and the store recovers
+      prompt(first.chat, "c1", "first")
+      expect((await waitFor(first.outbox, turnEnd("c1"))).result.outcome).toBe(
+        "completed",
+      )
+      if (failureMode === "all-turn-1") {
+        expect(await first.store.get("c1")).toBeUndefined()
+        spy.mockImplementation(realCompareAndSet)
+        first.outbox.length = 0
+        first.chat.handleBrowserMessage({
+          v: MCP_BRIDGE_VERSION,
+          type: "agent_prompt",
+          conversationId: "c1",
+          turnId: "c1-second",
+          continuesSession: true,
+          prompt: [{ type: "text", text: "second" }],
+        })
+        expect(
+          (await waitFor(first.outbox, turnEnd("c1"))).result.outcome,
+        ).toBe("completed")
+      }
+
+      // Then sessions.json heals to instructionsPending: false for s-1
+      expect(await first.store.get("c1")).toEqual({
+        sessionId: "s-1",
+        instructionsPending: false,
+      })
+
+      // And after a restart, a continuing turn resumes s-1 without needsHistory or duplicate instructions
+      await first.chat.stop()
+      const restarted = await startChat({ storePath })
+      await waitFor(restarted.outbox, isReady)
+      restarted.chat.handleBrowserMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_prompt",
+        conversationId: "c1",
+        turnId: "c1-after-restart",
+        continuesSession: true,
+        prompt: [{ type: "text", text: "after restart" }],
+      })
+      const afterRestart = await waitFor(restarted.outbox, turnEnd("c1"))
+      expect(afterRestart.result).toMatchObject({ outcome: "completed" })
+      expect(resumedIds).toEqual(["s-1"])
+      expect(promptsWithInstructions).toEqual(["s-1"])
+    },
+  )
 })

@@ -155,12 +155,13 @@ describe("what a reply and a notice show", () => {
     expect(result).toEqual(expected)
   })
 
-  it("scrubs known bridge tokens at notice and failed tool error boundaries", () => {
+  it("scrubs known bridge tokens at notice and failed tool error/output boundaries", () => {
     // Given a digit-free active token
     const token = "alphaonly"
     const secrets = [token]
 
-    // When a notice and a failed tool call update carry that token
+    // When a notice, a failed tool call, a failed tool update, and a completed
+    // tool update carry that token
     const notice = toAgentUpdate(
       {
         sessionUpdate: "notice",
@@ -171,26 +172,88 @@ describe("what a reply and a notice show", () => {
       "codex",
       secrets,
     )
+    const failedCall = toAgentUpdate(
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-0",
+        title: `Request with ${token}`,
+        status: "failed",
+        content: [
+          {
+            type: "content",
+            content: { type: "text", text: `Authorization: Bearer ${token}` },
+          },
+        ],
+      },
+      "codex",
+      secrets,
+    )
     const failedTool = toAgentUpdate(
       {
         sessionUpdate: "tool_call_update",
         toolCallId: "call-1",
+        title: `Retry ${token}`,
         status: "failed",
         rawOutput: `Unauthorized: ${token}`,
+        content: [
+          {
+            type: "content",
+            content: { type: "text", text: `Bridge rejected ${token}` },
+          },
+          {
+            type: "diff",
+            path: `/tmp/${token}.txt`,
+            oldText: `old ${token}`,
+            newText: `new ${token}`,
+          },
+        ],
+      },
+      "codex",
+      secrets,
+    )
+    const completedTool = toAgentUpdate(
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-2",
+        status: "completed",
+        content: [
+          {
+            type: "content",
+            content: { type: "text", text: `Output mentions ${token}` },
+          },
+        ],
       },
       "codex",
       secrets,
     )
 
-    // Then the non-streaming notice and error fields scrub the token
+    // Then notice and failed tool error/output boundaries scrub the token,
+    // while completed tool output is left untouched
     expect(notice).toEqual({
       kind: "notice",
       severity: "warning",
       title: "Header rejected for [redacted]",
       description: "Bearer [redacted]",
     })
+    expect(failedCall).toMatchObject({
+      title: "Request with [redacted]",
+      content: [{ type: "text", text: "Authorization: Bearer [redacted]" }],
+    })
     expect(failedTool).toMatchObject({
-      error: "Unauthorized: [redacted]",
+      title: "Retry [redacted]",
+      error: "Bridge rejected [redacted]",
+      content: [
+        { type: "text", text: "Bridge rejected [redacted]" },
+        {
+          type: "diff",
+          path: "/tmp/[redacted].txt",
+          oldText: "old [redacted]",
+          newText: "new [redacted]",
+        },
+      ],
+    })
+    expect(completedTool).toMatchObject({
+      content: [{ type: "text", text: `Output mentions ${token}` }],
     })
   })
 })
