@@ -235,7 +235,7 @@ it.each(["is damaged", "cannot be read"])(
       await writeFile(path, saved)
       if (problem === "cannot be read")
         vi.mocked(readFile).mockRejectedValueOnce(
-          Object.assign(new Error("resource busy"), { code: "EBUSY" }),
+          Object.assign(new Error("permission denied"), { code: "EACCES" }),
         )
 
       // When a session is saved
@@ -276,6 +276,40 @@ it("distinguishes saved, conflict, and failed outcomes from compareAndSet", asyn
     expect(conflict).toEqual({ status: "conflict", current: first })
     expect(await store.get("c1")).toEqual(first)
   } finally {
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+it("retries transient Windows EBUSY errors on readFile and rename", async () => {
+  // Given a Windows platform and a store with an existing session
+  const folder = await mkdtemp(join(tmpdir(), "agent-sessions-"))
+  const path = join(folder, "sessions.json")
+  const store = new AgentSessionStore(path, FAKE_LAUNCH, "/tmp", () => undefined)
+  const platformSpy = vi
+    .spyOn(process, "platform", "get")
+    .mockReturnValue("win32")
+  try {
+    const first = { sessionId: "s1", instructionsPending: false }
+    expect(await store.compareAndSet("c1", undefined, first)).toEqual({
+      status: "saved",
+    })
+
+    // When readFile and rename each hit a single transient EBUSY
+    const second = { sessionId: "s2", instructionsPending: false }
+    vi.mocked(readFile).mockRejectedValueOnce(
+      Object.assign(new Error("busy read"), { code: "EBUSY" }),
+    )
+    vi.mocked(rename).mockRejectedValueOnce(
+      Object.assign(new Error("busy rename"), { code: "EBUSY" }),
+    )
+    const outcome = await store.compareAndSet("c2", undefined, second)
+
+    // Then both retries succeed and persist c2 without losing c1
+    expect(outcome).toEqual({ status: "saved" })
+    expect(await store.get("c1")).toEqual(first)
+    expect(await store.get("c2")).toEqual(second)
+  } finally {
+    platformSpy.mockRestore()
     await rm(folder, { recursive: true, force: true })
   }
 })

@@ -1212,12 +1212,16 @@ export class AgentChat implements AgentChannel {
     const live = this.sessions.get(conversationId)
     if (
       live?.generation === connection.generation &&
-      (!saved || saved.sessionId === live.sessionId)
+      (!saved ||
+        saved.sessionId === live.sessionId ||
+        sameSessionMapping(saved, live.persisted))
     ) {
       if (saved) {
         live.persisted = saved
-        if (!saved.instructionsPending) live.instructionsPending = false
-        if (saved.hasHistory) live.hasHistory = true
+        if (saved.sessionId === live.sessionId) {
+          if (!saved.instructionsPending) live.instructionsPending = false
+          if (saved.hasHistory) live.hasHistory = true
+        }
       }
       this.sessions.delete(conversationId)
       this.sessions.set(conversationId, live)

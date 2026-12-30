@@ -939,7 +939,7 @@ describe("AgentChat with a process per conversation", () => {
     expect(replyText(outbox, "c2")).toBe("echo:second")
   })
 
-  it.each(["hasHistory", "all-turn-1"] as const)(
+  it.each(["hasHistory", "all-turn-1", "all-turn-1-replacement"] as const)(
     "heals sessions.json after a transient %s write failure so a restart resumes without needsHistory",
     async (failureMode) => {
       // Given an ACP agent supporting session/resume and a persistent sessions.json
@@ -956,6 +956,9 @@ describe("AgentChat with a process per conversation", () => {
           }))
           .onRequest("session/new", () => ({ sessionId: `s-${++created}` }))
           .onRequest("session/resume", ({ params }) => {
+            if (params.sessionId === "stale-0") {
+              throw acp.RequestError.invalidParams("session expired")
+            }
             resumedIds.push(params.sessionId)
             return {}
           })
@@ -972,6 +975,12 @@ describe("AgentChat with a process per conversation", () => {
 
       const first = await startChat({ storePath })
       await waitFor(first.outbox, isReady)
+      if (failureMode === "all-turn-1-replacement") {
+        await first.store.compareAndSet("c1", undefined, {
+          sessionId: "stale-0",
+          instructionsPending: false,
+        })
+      }
       const realCompareAndSet = first.store.compareAndSet.bind(first.store)
       let failedOnce = false
       const spy = vi
@@ -986,7 +995,10 @@ describe("AgentChat with a process per conversation", () => {
             failedOnce = true
             return Promise.resolve({ status: "failed" })
           }
-          if (failureMode === "all-turn-1") {
+          if (
+            failureMode === "all-turn-1" ||
+            failureMode === "all-turn-1-replacement"
+          ) {
             return Promise.resolve({ status: "failed" })
           }
           return realCompareAndSet(id, expected, next)
@@ -997,8 +1009,17 @@ describe("AgentChat with a process per conversation", () => {
       expect((await waitFor(first.outbox, turnEnd("c1"))).result.outcome).toBe(
         "completed",
       )
-      if (failureMode === "all-turn-1") {
-        expect(await first.store.get("c1")).toBeUndefined()
+      const expectedSessionId =
+        failureMode === "all-turn-1-replacement" ? "s-2" : "s-1"
+      if (
+        failureMode === "all-turn-1" ||
+        failureMode === "all-turn-1-replacement"
+      ) {
+        expect(await first.store.get("c1")).toEqual(
+          failureMode === "all-turn-1-replacement"
+            ? { sessionId: "stale-0", instructionsPending: false }
+            : undefined,
+        )
         spy.mockImplementation(realCompareAndSet)
         first.outbox.length = 0
         first.chat.handleBrowserMessage({
@@ -1014,13 +1035,13 @@ describe("AgentChat with a process per conversation", () => {
         ).toBe("completed")
       }
 
-      // Then sessions.json heals to instructionsPending: false for s-1
+      // Then sessions.json heals to instructionsPending: false for the live session
       expect(await first.store.get("c1")).toEqual({
-        sessionId: "s-1",
+        sessionId: expectedSessionId,
         instructionsPending: false,
       })
 
-      // And after a restart, a continuing turn resumes s-1 without needsHistory or duplicate instructions
+      // And after a restart, a continuing turn resumes it without needsHistory or duplicate instructions
       await first.chat.stop()
       const restarted = await startChat({ storePath })
       await waitFor(restarted.outbox, isReady)
@@ -1034,8 +1055,8 @@ describe("AgentChat with a process per conversation", () => {
       })
       const afterRestart = await waitFor(restarted.outbox, turnEnd("c1"))
       expect(afterRestart.result).toMatchObject({ outcome: "completed" })
-      expect(resumedIds).toEqual(["s-1"])
-      expect(promptsWithInstructions).toEqual(["s-1"])
+      expect(resumedIds).toEqual([expectedSessionId])
+      expect(promptsWithInstructions).toEqual([expectedSessionId])
     },
   )
 })
