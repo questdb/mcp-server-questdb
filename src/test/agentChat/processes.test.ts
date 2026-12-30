@@ -949,6 +949,14 @@ describe("AgentChat with a process per conversation", () => {
         await client.notify("session/update", {
           sessionId,
           update: {
+            sessionUpdate: "usage_update",
+            used: 100,
+            size: 1_000,
+          },
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
             sessionUpdate: "agent_thought_chunk",
             content: { type: "text", text: `${secret.slice(10)} done` },
           },
@@ -1086,6 +1094,83 @@ describe("AgentChat with a process per conversation", () => {
           m.type === "agent_status" && m.state === "starting",
       )
     expect(transitions).toEqual([])
+  })
+
+  it("flushes held redactor prefix before plan updates without splitting pre-plan words", async () => {
+    // Given an active secret starting with "s" and pre-plan prose ending in "s"
+    useAgent(
+      agentThat(async ({ client, params }) => {
+        const { sessionId } = params
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "Checking trades" },
+          },
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "plan",
+            entries: [
+              { content: "Query table", priority: "high", status: "pending" },
+            ],
+          },
+        })
+        return { stopReason: "end_turn" }
+      }),
+    )
+    const { chat, outbox } = await startChat({
+      secrets: ["secret_token_prefix"],
+    })
+    await waitFor(outbox, isReady)
+
+    // When the turn runs
+    prompt(chat, "c1", "plan test")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then the entire pre-plan phrase arrives before the plan update
+    const updates = outbox.flatMap((m) =>
+      m.type === "agent_update" ? [m.update] : [],
+    )
+    const planIndex = updates.findIndex((u) => u.kind === "plan")
+    expect(planIndex).toBeGreaterThan(0)
+    const beforePlan = updates
+      .slice(0, planIndex)
+      .flatMap((u) => (u.kind === "message_chunk" ? [u.text] : []))
+      .join("")
+    expect(beforePlan).toBe("Checking trades")
+  })
+
+  it("transitions through starting when restarting an already-ready shared process", async () => {
+    // Given a ready shared-process agent
+    const { chat, outbox } = await startChat()
+    await waitFor(outbox, isReady)
+    const beforeRestart = outbox.length
+
+    // When restart runs
+    restartAgent(chat)
+    const starting = await waitFor(
+      outbox,
+      (m): m is AgentStatusMessage =>
+        outbox.indexOf(m) >= beforeRestart &&
+        m.type === "agent_status" &&
+        m.state === "starting",
+    )
+    const startingIndex = outbox.indexOf(starting)
+    await waitFor(
+      outbox,
+      (m): m is AgentStatusMessage =>
+        outbox.indexOf(m) > startingIndex && isReady(m),
+    )
+
+    // Then agent_status transitioned through starting before ready
+    const states = outbox
+      .slice(beforeRestart)
+      .filter((m): m is AgentStatusMessage => m.type === "agent_status")
+      .map((m) => m.state)
+    expect(states).toContain("starting")
+    expect(states.at(-1)).toBe("ready")
   })
 
   it("recovers perConversation agent from error when a prompt sent during restart() is cancelled", async () => {
