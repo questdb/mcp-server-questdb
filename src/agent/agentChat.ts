@@ -1974,21 +1974,6 @@ export class AgentChat implements AgentChannel {
     })
   }
 
-  private flushReplyRedactor(conversationId: string, turn: ActiveTurn): void {
-    if (!turn.reply) return
-    const pending = turn.reply.redactor.flush()
-    if (!pending) return
-    const text = turn.reply.stream.push(pending)
-    if (!text) return
-    this.deliver({
-      v: MCP_BRIDGE_VERSION,
-      type: "agent_update",
-      conversationId,
-      turnId: turn.turnId,
-      update: { kind: "message_chunk", messageId: turn.reply.messageId, text },
-    })
-  }
-
   // Sends what of the reply waited for secret redaction or the rest of an
   // image. The next piece starts a new message, unless `messageGoesOn`.
   private flushReply(
@@ -2126,16 +2111,8 @@ export class AgentChat implements AgentChannel {
       )
     if (!parsed) return
     let update = parsed
-    if (
-      update.kind === "message_chunk" ||
-      update.kind === "tool_call" ||
-      update.kind === "plan" ||
-      update.kind === "notice"
-    ) {
+    if (update.kind === "message_chunk" || update.kind === "tool_call") {
       this.flushThought(conversationId, turn)
-    }
-    if (update.kind === "plan" || update.kind === "notice") {
-      this.flushReplyRedactor(conversationId, turn)
     }
     if (update.kind === "tool_call" || update.kind === "tool_call_update") {
       if (update.status === "completed" || update.status === "failed")

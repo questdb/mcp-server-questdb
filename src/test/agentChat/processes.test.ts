@@ -1096,16 +1096,18 @@ describe("AgentChat with a process per conversation", () => {
     expect(transitions).toEqual([])
   })
 
-  it("flushes held redactor prefix before plan updates without splitting pre-plan words", async () => {
-    // Given an active secret starting with "s" and pre-plan prose ending in "s"
+  it("preserves cross-chunk secret redaction across interleaved plan and notice updates", async () => {
+    // Given an active secret split across plan and notice updates in thought and reply streams
+    const secret = "secret_token_split_across_plan"
+    const half = Math.floor(secret.length / 2)
     useAgent(
       agentThat(async ({ client, params }) => {
         const { sessionId } = params
         await client.notify("session/update", {
           sessionId,
           update: {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "Checking trades" },
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: `key=${secret.slice(0, half)}` },
           },
         })
         await client.notify("session/update", {
@@ -1117,29 +1119,82 @@ describe("AgentChat with a process per conversation", () => {
             ],
           },
         })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "notice",
+            severity: "info",
+            title: "Retrying",
+          },
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: secret.slice(half) },
+          },
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `reply=${secret.slice(0, half)}` },
+          },
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "plan",
+            entries: [
+              {
+                content: "Query table",
+                priority: "high",
+                status: "in_progress",
+              },
+            ],
+          },
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "notice",
+            severity: "info",
+            title: "Still running",
+          },
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: secret.slice(half) },
+          },
+        })
         return { stopReason: "end_turn" }
       }),
     )
     const { chat, outbox } = await startChat({
-      secrets: ["secret_token_prefix"],
+      secrets: [secret],
     })
     await waitFor(outbox, isReady)
 
     // When the turn runs
-    prompt(chat, "c1", "plan test")
+    prompt(chat, "c1", "plan redaction test")
     await waitFor(outbox, turnEnd("c1"))
 
-    // Then the entire pre-plan phrase arrives before the plan update
+    // Then both thought and reply streams redact the split secret completely
     const updates = outbox.flatMap((m) =>
       m.type === "agent_update" ? [m.update] : [],
     )
-    const planIndex = updates.findIndex((u) => u.kind === "plan")
-    expect(planIndex).toBeGreaterThan(0)
-    const beforePlan = updates
-      .slice(0, planIndex)
+    const thought = updates
+      .flatMap((u) => (u.kind === "thought_chunk" ? [u.text] : []))
+      .join("")
+    const reply = updates
       .flatMap((u) => (u.kind === "message_chunk" ? [u.text] : []))
       .join("")
-    expect(beforePlan).toBe("Checking trades")
+    expect(thought).toBe("key=[redacted]")
+    expect(reply).toBe("reply=[redacted]")
+    expect(JSON.stringify(outbox)).not.toContain(secret.slice(0, half))
+    expect(JSON.stringify(outbox)).not.toContain(secret.slice(half))
   })
 
   it("transitions through starting when restarting an already-ready shared process", async () => {
