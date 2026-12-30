@@ -7,7 +7,7 @@ import type {
 } from "../agentProtocol.js"
 import { redactKnownSecrets } from "../redactSecrets.js"
 import { contentMarkdown } from "./agentContent.js"
-import { showable } from "./agentErrors.js"
+import { redactText, showable } from "./agentErrors.js"
 
 const NOTICE_SEVERITIES: ReadonlySet<string> = new Set([
   "info",
@@ -37,11 +37,10 @@ const showableNotice = (
 // What the console gets of each session update. Every kind ACP defines is
 // listed: one added to ACP fails to compile here until it is handled or
 // dropped on purpose.
-// Chat content (messages, thoughts, tool inputs, diffs, plans) is not scrubbed
-// because bridge tokens are never placed in model prompts (browserToken stays
-// in the bridge; mcpToken is passed only to the agent process for loopback MCP
-// auth, or via QUESTDB_CONSOLE_AGENT_TOKEN for Claude Code). Non-streaming
-// notice and failed-tool error/output boundaries still redact known secrets.
+// Registered bridge and provider secrets are redacted across all tool, diff,
+// plan, and notice updates (and across streaming message/thought chunks in
+// AgentChat). Failed tool titles, text outputs, errors, and notices also apply
+// pattern-based credential scrubbing via redactText/showable.
 export const toAgentUpdate = (
   update: acp.SessionUpdate,
   agentId?: string,
@@ -74,29 +73,28 @@ export const toAgentUpdate = (
           }
         : null
     case "tool_call": {
-      const failedSecrets = update.status === "failed" ? secrets : undefined
+      const isFailed = update.status === "failed"
+      const scrubTitle = isFailed ? redactText : redactKnownSecrets
       return {
         kind: "tool_call",
         toolCallId: update.toolCallId,
-        title: redactKnownSecrets(update.title, failedSecrets),
+        title: scrubTitle(update.title, secrets),
         name: update.name ?? null,
         toolKind: update.kind ?? null,
         status: update.status ?? null,
-        content: toolContentOf(update.content, failedSecrets),
+        content: toolContentOf(update.content, secrets, isFailed),
       }
     }
     case "tool_call_update": {
-      const failedSecrets = update.status === "failed" ? secrets : undefined
+      const isFailed = update.status === "failed"
+      const scrubTitle = isFailed ? redactText : redactKnownSecrets
       return {
         kind: "tool_call_update",
         toolCallId: update.toolCallId,
-        title:
-          update.title == null
-            ? null
-            : redactKnownSecrets(update.title, failedSecrets),
+        title: update.title == null ? null : scrubTitle(update.title, secrets),
         status: update.status ?? null,
-        error: update.status === "failed" ? failureOf(update, secrets) : null,
-        content: toolContentOf(update.content, failedSecrets),
+        error: isFailed ? failureOf(update, secrets) : null,
+        content: toolContentOf(update.content, secrets, isFailed),
       }
     }
     case "usage_update":
@@ -107,7 +105,7 @@ export const toAgentUpdate = (
       return {
         kind: "plan",
         entries: update.entries.map(({ content, status }) => ({
-          content,
+          content: redactKnownSecrets(content, secrets),
           status,
         })),
       }
@@ -188,9 +186,11 @@ const cut = (text: string, limit: number): string =>
 const toolContentOf = (
   content: acp.ToolCallContent[] | null | undefined,
   secrets?: readonly string[],
+  redactPatterns = false,
 ): AgentToolContent[] | null => {
   if (!content) return null
   const shown: AgentToolContent[] = []
+  const scrubText = redactPatterns ? redactText : redactKnownSecrets
   for (const item of content) {
     if (item.type === "diff") {
       const size = (item.oldText?.length ?? 0) + item.newText.length
@@ -214,10 +214,7 @@ const toolContentOf = (
             },
       )
     } else if (item.type === "content" && item.content.type === "text") {
-      const text = redactKnownSecrets(
-        unfenced(item.content.text.trim()),
-        secrets,
-      )
+      const text = scrubText(unfenced(item.content.text.trim()), secrets)
       if (text.trim())
         shown.push({ type: "text", text: cut(text, MAX_TOOL_OUTPUT_CHARS) })
     }
@@ -246,7 +243,7 @@ const failureOf = (
       : update.rawOutput == null
         ? ""
         : JSON.stringify(update.rawOutput)
-  const failure = redactKnownSecrets(text || raw.trim(), secrets)
+  const failure = redactText(text || raw.trim(), secrets)
   if (!failure) return null
   return failure.length > FAILURE_LIMIT
     ? `${failure.slice(0, FAILURE_LIMIT - 1)}…`

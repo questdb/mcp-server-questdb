@@ -92,6 +92,7 @@ type AgentOutcome =
       path: string
       fromBundlePath?: string
       toBundlePath?: string
+      lost?: string[]
     }
   | { agent: string; kind: "current"; path: string }
   | { agent: string; kind: "absent" }
@@ -130,6 +131,7 @@ export const upgradeAgent = async (
         from: describeOldPin(result.before),
         path,
         ...bundlePathChange(result.before, result.entry),
+        ...(result.kind === "overwritten" ? { lost: result.lost } : {}),
       }
   }
 }
@@ -150,13 +152,17 @@ export const runUpgrade = async (): Promise<number> => {
     const r = await upgradeAgent(agent)
     if (r.kind === "updated") {
       if (agent.id === "cursor") grokActive = true
-      reported.push(
+      const baseLine =
         r.fromBundlePath && r.toBundlePath
           ? `  ✓ ${r.agent}: bundle path ${r.fromBundlePath} → ${r.toBundlePath}  (${r.path})`
           : r.from !== null
             ? `  ✓ ${r.agent}: ${r.from} → ${target}  (${r.path})`
-            : `  ✓ ${r.agent}: replaced existing "questdb" entry → ${target}  (${r.path})`,
-      )
+            : `  ✓ ${r.agent}: replaced existing "questdb" entry → ${target}  (${r.path})`
+      const lostNote =
+        r.lost !== undefined
+          ? ` (overwritten; removed ${r.lost.length ? `${r.lost.join(", ")} and ` : ""}any other settings you added outside env, like tool approval modes)`
+          : ""
+      reported.push(`${baseLine}${lostNote}`)
       changed++
     } else if (r.kind === "current") {
       if (agent.id === "cursor") grokActive = true

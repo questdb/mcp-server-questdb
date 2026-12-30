@@ -2293,7 +2293,7 @@ describe("BridgeSession — agent channel", () => {
       ],
       printed: [
         /is ready in the Web Console/,
-        /answered without the QuestDB tools.*questdb_console/,
+        /answered without the QuestDB tools.*tool allowlist/,
         /does not work.*The agent stopped\./,
       ],
     },

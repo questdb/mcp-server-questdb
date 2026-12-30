@@ -677,6 +677,41 @@ describe("upgradeAgent — PUT semantics", () => {
     expect(readFileSync(path, "utf-8")).toBe(raw)
   })
 
+  it("reports removed non-env Codex settings when upgrade overwrites an entry", async () => {
+    // Given a Codex entry with hand-added tool_timeout_sec and disabled_tools
+    const codexExec: ExecFn = vi.fn((args: string[]) => {
+      if (args[0] === "mcp" && args[1] === "get") {
+        return Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({
+            name: "questdb",
+            enabled: true,
+            tool_timeout_sec: 120,
+            disabled_tools: ["delete_tab"],
+            transport: {
+              type: "stdio",
+              command: "npx",
+              args: ["-y", "@questdb/mcp-server-questdb@0.5.0"],
+              env: {},
+            },
+          }),
+          stderr: "",
+        })
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" })
+    })
+
+    // When upgradeAgent replaces the Codex entry
+    const outcome = await upgradeAgent(agents.codex, codexExec)
+
+    // Then the outcome records the removed settings for runUpgrade to warn the user
+    expect(outcome).toMatchObject({
+      kind: "updated",
+      from: "0.5.0",
+      lost: ["disabled_tools", "tool_timeout_sec"],
+    })
+  })
+
   it("prints a non-fatal advisory during runUpgrade when Grok Build has ~/.grok/config.toml", async () => {
     // Given a home with an older ~/.cursor/mcp.json entry and an existing ~/.grok/config.toml
     const home = mkdtempSync(join(tmpdir(), "qdb-upgrade-grok-"))

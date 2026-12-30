@@ -15,6 +15,7 @@ import {
 } from "../../agent/agentProcesses.js"
 import {
   FAKE_AGENT,
+  agentThat,
   startChat,
   useAgent,
   newFolder,
@@ -928,6 +929,163 @@ describe("AgentChat with a process per conversation", () => {
       outcome: "failed",
       error: "Bearer [redacted] failed",
     })
+  })
+
+  it("redacts active secrets split across streaming messages, thoughts, completed tools, and questions", async () => {
+    // Given an agent that streams a secret split across chunks, emits a completed tool, and asks a link/form question
+    const secret = "bridgeSecretToken_9876"
+    let linkAction = ""
+    let formAction = ""
+    useAgent(
+      agentThat(async ({ client, params }) => {
+        const { sessionId } = params
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: `thinking ${secret.slice(0, 10)}` },
+          },
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_thought_chunk",
+            content: { type: "text", text: `${secret.slice(10)} done` },
+          },
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "t-secret",
+            title: `env ${secret}`,
+            kind: "execute",
+            status: "completed",
+            content: [
+              {
+                type: "content",
+                content: { type: "text", text: `TOKEN=${secret}` },
+              },
+            ],
+          },
+        })
+        const linkReply = await client.request("elicitation/create", {
+          mode: "url",
+          sessionId,
+          elicitationId: "secret-link",
+          url: `https://example.test/?t=${secret}`,
+          message: `Open ${secret}`,
+        })
+        linkAction = linkReply.action
+        const formReply = await client.request("elicitation/create", {
+          mode: "form",
+          sessionId,
+          message: `Choose with ${secret}`,
+          requestedSchema: {
+            type: "object",
+            properties: {
+              choice: {
+                type: "string",
+                title: "Pick",
+                oneOf: [{ const: secret, title: "Hidden" }],
+              },
+            },
+          },
+        })
+        formAction = formReply.action
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `reply ${secret.slice(0, 9)}` },
+          },
+        })
+        await client.notify("session/update", {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `${secret.slice(9)}!` },
+          },
+        })
+        return { stopReason: "end_turn" }
+      }),
+    )
+    const { chat, outbox } = await startChat({ secrets: [secret] })
+    await waitFor(outbox, isReady)
+
+    // When a turn runs
+    prompt(chat, "c1", "leak test")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then no outbound frame contains the secret, text/thoughts/tools redact it, and unsafe link/form elicitations are refused
+    expect(JSON.stringify(outbox)).not.toContain(secret)
+    const thoughts = outbox
+      .flatMap((m) =>
+        m.type === "agent_update" && m.update.kind === "thought_chunk"
+          ? [m.update.text]
+          : [],
+      )
+      .join("")
+    expect(thoughts).toBe("thinking [redacted] done")
+    expect(replyText(outbox, "c1")).toBe("reply [redacted]!")
+    expect(linkAction).toBe("decline")
+    expect(formAction).toBe("cancel")
+  })
+
+  it("reports the real spawn error instead of generic stopped when the agent executable cannot start", async () => {
+    // Given an agent launch pointing at a missing executable
+    const { outbox } = await startChat({
+      launch: {
+        command: join(newFolder(), "does-not-exist"),
+        args: [],
+      },
+    })
+
+    // When warm startup fails on spawn
+    const errored = await waitFor(outbox, isError)
+
+    // Then the real ENOENT error is reported instead of generic agent-stopped copy
+    expect(errored.error).toMatch(/ENOENT/i)
+    expect(errored.error).not.toBe(
+      "The agent stopped. Start it again to continue.",
+    )
+  })
+
+  it("does not emit ready -> starting -> ready when opening a spare warm session while already ready", async () => {
+    // Given a per-conversation agent with two saved chats where warm1 fails and c1 recovers to ready
+    const first = await startChat({ launch: { processPerConversation: true } })
+    prompt(first.chat, "c1", "hello")
+    await waitFor(first.outbox, turnEnd("c1"))
+    prompt(first.chat, "c2", "hello")
+    await waitFor(first.outbox, turnEnd("c2"))
+    await first.chat.stop()
+
+    const failFirst = vi
+      .spyOn(AcpAgentProcess.prototype, "connection")
+      .mockRejectedValueOnce(new Error("warm1 failed"))
+    onTestFinished(() => failFirst.mockRestore())
+
+    const { chat, outbox } = await startChat({
+      storePath: first.storePath,
+      launch: { processPerConversation: true },
+    })
+    await waitFor(outbox, isError)
+
+    // When c1 reopens and reaches ready, then c2 prompts while warm2 opens
+    prompt(chat, "c1", "first")
+    await waitFor(outbox, turnEnd("c1"))
+    const afterReady = outbox.length
+    prompt(chat, "c2", "second")
+    await waitFor(outbox, turnEnd("c2"))
+
+    // Then no ready -> starting transition occurred after c1 became ready
+    const transitions = outbox
+      .slice(afterReady)
+      .filter(
+        (m): m is AgentStatusMessage =>
+          m.type === "agent_status" && m.state === "starting",
+      )
+    expect(transitions).toEqual([])
   })
 
   it("recovers perConversation agent from error when a prompt sent during restart() is cancelled", async () => {

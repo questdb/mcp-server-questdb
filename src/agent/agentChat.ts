@@ -2,6 +2,10 @@ import { randomBytes } from "node:crypto"
 import type * as acp from "@agentclientprotocol/sdk"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { redactUrlCredentials } from "../consoleOrigin.js"
+import {
+  redactKnownSecrets,
+  SecretRedactionStream,
+} from "../redactSecrets.js"
 import { TURN_ENDED, type AgentChannel } from "../bridgeSession.js"
 import type {
   AgentCommand,
@@ -84,7 +88,8 @@ const LEFTOVER_REQUEST_MS = 30_000
 // those of this many conversations.
 const MAX_REPORTED_CONVERSATIONS = 10
 
-export const MISSING_TOOLS_HINT = `Check its settings for the MCP server ${QUESTDB_MCP_SERVER_NAME}, then run connect again.`
+export const MISSING_TOOLS_HINT =
+  "Check its tool allowlist or remove any conflicting QuestDB configuration, then run connect again."
 
 // For a message the agent never got.
 const STOPPED_BEFORE_SENT: AgentTurnResult = {
@@ -111,12 +116,8 @@ type AgentChatConfig = {
   store: AgentSessionStore
   send: (msg: AgentOutboundMessage) => boolean
   log: Log
-  // Bridge tokens redacted at agent stderr, error, and notice boundaries.
-  // browserToken never leaves the bridge and mcpToken is passed only to the
-  // agent process as a loopback MCP Authorization header (or
-  // QUESTDB_CONSOLE_AGENT_TOKEN for Claude Code), never in model prompts, so
-  // streamed chat text, thoughts, tool inputs, diffs, and plans are not
-  // scrubbed.
+  // Active bridge tokens and inherited provider keys redacted across stderr,
+  // errors, notices, questions, and all outbound chat updates.
   secrets?: readonly string[]
   maxBufferedBytes?: number
 }
@@ -242,11 +243,13 @@ type ActiveTurn = {
   // Gemini starts a new message when it retries an interrupted stream.
   geminiAttempt?: number
   replayError?: "expired" | "overflow"
-  // The reply, with the images it shows from disk written in.
+  // The reply, with secrets scrubbed and local images written in.
   reply?: {
     stream: LocalImageStream
+    redactor: SecretRedactionStream
     messageId: string | null
   }
+  thoughtRedactor?: SecretRedactionStream
   // The text of the message being sent, and of the one before it if the page
   // shows nothing between them.
   messages?: { current: string; previous: string }
@@ -294,6 +297,67 @@ type PendingQuestion = {
   // For a link: the agent's id for it, to close it when the agent no longer
   // needs it opened.
   elicitationId?: string
+}
+
+const containsKnownSecret = (
+  value: string,
+  secrets?: readonly string[],
+): boolean => redactKnownSecrets(value, secrets) !== value
+
+const sanitizeQuestionFields = (
+  fields: AgentQuestionField[],
+  secrets?: readonly string[],
+): AgentQuestionField[] | null => {
+  if (!secrets || secrets.length === 0) return fields
+  const sanitized: AgentQuestionField[] = []
+  for (const field of fields) {
+    if (containsKnownSecret(field.id, secrets)) return null
+    if (field.kind === "choice") {
+      if (
+        field.otherFieldId &&
+        containsKnownSecret(field.otherFieldId, secrets)
+      ) {
+        return null
+      }
+      const options = []
+      for (const option of field.options) {
+        if (containsKnownSecret(option.value, secrets)) return null
+        options.push({
+          ...option,
+          label: redactKnownSecrets(option.label, secrets),
+          description:
+            option.description === null
+              ? null
+              : redactKnownSecrets(option.description, secrets),
+        })
+      }
+      sanitized.push({
+        ...field,
+        title:
+          field.title === null
+            ? null
+            : redactKnownSecrets(field.title, secrets),
+        prompt:
+          field.prompt === null
+            ? null
+            : redactKnownSecrets(field.prompt, secrets),
+        options,
+      })
+    } else {
+      sanitized.push({
+        ...field,
+        title:
+          field.title === null
+            ? null
+            : redactKnownSecrets(field.title, secrets),
+        prompt:
+          field.prompt === null
+            ? null
+            : redactKnownSecrets(field.prompt, secrets),
+      })
+    }
+  }
+  return sanitized
 }
 
 const CANCELLED_ELICITATION: acp.CreateElicitationResponse = {
@@ -735,7 +799,9 @@ export class AgentChat implements AgentChannel {
     this.warmAttempt++
     const route = this.newRoute()
     const agentProcess = this.processes.forWarmSession()
-    this.setStatus({ state: "starting", error: null })
+    if (this.status.state !== "ready") {
+      this.setStatus({ state: "starting", error: null })
+    }
     const open = async (): Promise<WarmSession> => {
       const connection = await agentProcess.connection()
       if (warm.discarded) throw agentStopped()
@@ -971,7 +1037,7 @@ export class AgentChat implements AgentChannel {
       SESSION_REQUEST_MINUTES * 60_000,
       () =>
         new AgentUnusable(
-          `${this.config.launch.label} did not answer for ${SESSION_REQUEST_MINUTES} minutes. One of its own MCP servers or hooks may be stuck. Check them, then try again.`,
+          `${this.config.launch.label} did not answer for ${SESSION_REQUEST_MINUTES} minutes. One of its configured tools or hooks may be stuck. Check them, then try again.`,
         ),
     )
   }
@@ -989,7 +1055,7 @@ export class AgentChat implements AgentChannel {
     const entry = route && this.routes.get(route)
     if (this.config.launch.id === "gemini" && entry && !entry.toolsListed)
       throw new AgentUnusable(
-        `Gemini CLI did not load the QuestDB tools. Open Gemini CLI in ${this.info.cwd}, run /permissions trust and choose Trust folder, then try again. If you already trust it, check that Gemini allows the ${QUESTDB_MCP_SERVER_NAME} MCP server.`,
+        `Gemini CLI did not load the QuestDB tools. Open Gemini CLI in ${this.info.cwd}, run /permissions trust and choose Trust folder, then try again. If you already trust it, check that Gemini allows the QuestDB tools.`,
       )
   }
 
@@ -1025,6 +1091,7 @@ export class AgentChat implements AgentChannel {
     if (isFirstAnswer || isMissing) this.sendStatus()
     if (this.toolsState !== "missing" || this.toldMissingTools) return
     if (!this.browserAttached || turn.replayError) return
+    this.flushThought(conversationId, turn)
     this.flushReply(conversationId, turn)
     this.toldMissingTools = this.deliver({
       v: MCP_BRIDGE_VERSION,
@@ -1857,6 +1924,7 @@ export class AgentChat implements AgentChannel {
   private endTurn(conversationId: string, result: AgentTurnResult): void {
     const turn = this.activeTurns.get(conversationId)
     if (turn) {
+      this.flushThought(conversationId, turn)
       this.flushReply(conversationId, turn)
     }
     clearTimeout(turn?.stopTimer)
@@ -1893,15 +1961,30 @@ export class AgentChat implements AgentChannel {
     if (!this.stopped && session) this.updateSettingsOf(session)
   }
 
-  // Sends what of the reply waited for the rest of an image. The next piece
-  // starts a new message, unless `messageGoesOn`.
+  private flushThought(conversationId: string, turn: ActiveTurn): void {
+    const text = turn.thoughtRedactor?.flush()
+    if (!text) return
+    this.deliver({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_update",
+      conversationId,
+      turnId: turn.turnId,
+      update: { kind: "thought_chunk", text },
+    })
+  }
+
+  // Sends what of the reply waited for secret redaction or the rest of an
+  // image. The next piece starts a new message, unless `messageGoesOn`.
   private flushReply(
     conversationId: string,
     turn: ActiveTurn,
     messageGoesOn = false,
   ): void {
     if (!turn.reply) return
-    const text = turn.reply.stream.flush(messageGoesOn)
+    const pending = turn.reply.redactor.flush()
+    const pushed = pending ? turn.reply.stream.push(pending) : ""
+    const flushed = turn.reply.stream.flush(messageGoesOn)
+    const text = `${pushed}${flushed}`
     if (!text) return
     this.deliver({
       v: MCP_BRIDGE_VERSION,
@@ -2027,6 +2110,9 @@ export class AgentChat implements AgentChannel {
       )
     if (!parsed) return
     let update = parsed
+    if (update.kind !== "thought_chunk") {
+      this.flushThought(conversationId, turn)
+    }
     if (update.kind === "tool_call" || update.kind === "tool_call_update") {
       if (update.status === "completed" || update.status === "failed")
         turn.openToolCalls.delete(update.toolCallId)
@@ -2074,16 +2160,22 @@ export class AgentChat implements AgentChannel {
       }
       turn.reply ??= {
         stream: new LocalImageStream(this.info.cwd),
+        redactor: new SecretRedactionStream(this.config.secrets),
         messageId: update.messageId,
       }
       turn.reply.messageId = update.messageId
       turn.messages.current += update.text
-      const text = turn.reply.stream.push(update.text)
+      const safe = turn.reply.redactor.push(update.text)
+      const text = safe ? turn.reply.stream.push(safe) : ""
       if (!text) return
       update = { ...update, text }
     } else if (update.kind === "thought_chunk") {
       const hasOwnId = turn.reply?.messageId != null && !turn.geminiAttempt
       this.flushReply(conversationId, turn, hasOwnId)
+      turn.thoughtRedactor ??= new SecretRedactionStream(this.config.secrets)
+      const text = turn.thoughtRedactor.push(update.text)
+      if (!text) return
+      update = { ...update, text }
     } else if (update.kind === "tool_call") {
       // The console shows these after the text so far. As there, only the
       // agent's own ID says that its message goes on after them.
@@ -2211,7 +2303,10 @@ export class AgentChat implements AgentChannel {
     }
     const schema = request.requestedSchema as acp.ElicitationSchema
     const fields = questionFieldsOf(schema)
-    if (!fields) {
+    const safeFields = fields
+      ? sanitizeQuestionFields(fields, this.config.secrets)
+      : null
+    if (!safeFields) {
       this.config.log("WARN", "agent asked a question the console cannot show")
       return CANCELLED_ELICITATION
     }
@@ -2219,7 +2314,7 @@ export class AgentChat implements AgentChannel {
       conversationId,
       generation,
       request.message,
-      fields,
+      safeFields,
       signal,
     )
     switch (outcome.kind) {
@@ -2255,6 +2350,10 @@ export class AgentChat implements AgentChannel {
         "WARN",
         `agent asked to open a link that is not a web page: ${showable(redactUrlCredentials(url), this.config.secrets)}`,
       )
+      return { action: "decline" }
+    }
+    if (containsKnownSecret(address.href, this.config.secrets)) {
+      this.config.log("WARN", "agent asked to open a link containing a secret")
       return { action: "decline" }
     }
     const message =
@@ -2311,6 +2410,7 @@ export class AgentChat implements AgentChannel {
     const turn = this.activeTurns.get(conversationId)
     if (turn) {
       const hasOwnId = turn.reply?.messageId != null && !turn.geminiAttempt
+      this.flushThought(conversationId, turn)
       this.flushReply(conversationId, turn, hasOwnId)
       turn.messages = undefined
     }
@@ -2319,7 +2419,7 @@ export class AgentChat implements AgentChannel {
       type: "agent_question",
       requestId: randomBytes(8).toString("hex"),
       conversationId,
-      message: text,
+      message: redactKnownSecrets(text, this.config.secrets),
       fields,
       ...(link && { url: link.url }),
     }

@@ -41,6 +41,29 @@ export { AgentNotRunnable }
 export const agentLabelOf = (label: string): string =>
   label.trim() || DEFAULT_AGENT_NAME
 
+const PROVIDER_SECRET_ENV_KEYS = [
+  "XAI_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "CURSOR_API_KEY",
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "COPILOT_GITHUB_TOKEN",
+] as const
+
+export const inheritedProviderSecrets = (
+  env: NodeJS.ProcessEnv = process.env,
+): string[] => {
+  const secrets = new Set<string>()
+  for (const key of PROVIDER_SECRET_ENV_KEYS) {
+    const value = env[key]?.trim()
+    if (value && value.length >= 8) secrets.add(value)
+  }
+  return [...secrets]
+}
+
 // The user cancelled connect at a question in the terminal.
 export class ConnectionCancelled extends Error {
   constructor() {
@@ -233,9 +256,9 @@ export const runConnect = async (
       : null
 
   const browserToken = generateToken()
+  const providerSecrets = inheritedProviderSecrets()
   logger.addSecret(browserToken)
-  const xaiApiKey = process.env.XAI_API_KEY?.trim()
-  if (xaiApiKey && xaiApiKey.length >= 8) logger.addSecret(xaiApiKey)
+  for (const secret of providerSecrets) logger.addSecret(secret)
   let port = 0
 
   const session = new BridgeSession({
@@ -335,15 +358,9 @@ export const runConnect = async (
         headers: [{ name: "Authorization", value: authorization }],
       }),
       store,
-      // Bridge tokens (and inherited XAI_API_KEY) are redacted at log, stderr,
-      // error, and notice boundaries. browserToken never leaves the bridge and
-      // mcpToken goes only to the agent process as a loopback MCP HTTP
-      // Authorization header (or QUESTDB_CONSOLE_AGENT_TOKEN for Claude Code).
-      secrets: [
-        browserToken,
-        mcpToken,
-        ...(xaiApiKey && xaiApiKey.length >= 8 ? [xaiApiKey] : []),
-      ],
+      // Bridge tokens and inherited provider API keys are redacted at logs,
+      // stderr, errors, notices, questions, and all outbound chat updates.
+      secrets: [browserToken, mcpToken, ...providerSecrets],
       send: (msg) => {
         if (shuttingDown) return false
         if (msg.type === "agent_status")

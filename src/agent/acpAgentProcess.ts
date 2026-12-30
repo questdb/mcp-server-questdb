@@ -626,12 +626,13 @@ export class AcpAgentProcess {
       .connect(agentStreamOf(child.stdin, child.stdout))
 
     this.running = { child, close: () => connection.close(agentStopped()) }
+    let ready = false
 
     const reportExit = (): void => {
       if (this.generation !== generation) return
       this.generation = ++lastGeneration
       this.live = null
-      handlers.onExit(generation)
+      if (ready) handlers.onExit(generation)
     }
     const forget = (reason: Error): void => {
       connection.close(reason)
@@ -640,6 +641,7 @@ export class AcpAgentProcess {
     }
     child.once("error", (err) => {
       log("ERROR", `agent process error: ${err.message}`)
+      if (this.running?.child === child) this.running = null
       forget(err)
     })
     child.once("exit", (code, signal) => {
@@ -685,6 +687,7 @@ export class AcpAgentProcess {
     if (this.disposed || this.generation !== generation) {
       throw agentStopped()
     }
+    ready = true
     // Without its connection the agent is gone, also while its process has not
     // exited. It can still say why it ends, so it gets a moment to exit.
     connection.signal.addEventListener("abort", () => {

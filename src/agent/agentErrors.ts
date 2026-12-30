@@ -104,14 +104,13 @@ const looksLikeSecretValue = (value: string): boolean => {
   return /[a-z]/.test(core) && /[A-Z]/.test(core.slice(1))
 }
 
-// The reason as the console, the terminal and the log may show it. It can hold
-// what the agent's CLI printed or a line of its settings, so secrets, stack
-// traces and endless output are taken out.
-export const showable = (
-  reason: string,
+// Scrubs active bridge/provider secrets and credential patterns without
+// removing stack frames or truncating long output.
+export const redactText = (
+  text: string,
   secrets?: readonly string[],
-): string => {
-  const safe = redactKnownSecrets(reason.replace(STACK_FRAME, ""), secrets)
+): string =>
+  redactKnownSecrets(text, secrets)
     .replace(URL_CREDENTIALS, "$1[redacted]@")
     .replace(KNOWN_KEYS, "[redacted]")
     .replace(AUTHORIZATION_HEADER, (match, prefix: string, value: string) =>
@@ -126,7 +125,15 @@ export const showable = (
     .replace(NAMED_UNQUOTED_SECRETS, (match, prefix: string, value: string) =>
       looksLikeSecretValue(value) ? `${prefix}[redacted]` : match,
     )
-    .trim()
+
+// The reason as the console, the terminal and the log may show it. It can hold
+// what the agent's CLI printed or a line of its settings, so secrets, stack
+// traces and endless output are taken out.
+export const showable = (
+  reason: string,
+  secrets?: readonly string[],
+): string => {
+  const safe = redactText(reason.replace(STACK_FRAME, ""), secrets).trim()
   return safe.length > MAX_REASON_CHARS
     ? `${safe.slice(0, MAX_REASON_CHARS)}…`
     : safe

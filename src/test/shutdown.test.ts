@@ -10,7 +10,7 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { AgentChat } from "../agent/agentChat.js"
-import { runConnect } from "../agent/connect.js"
+import { inheritedProviderSecrets, runConnect } from "../agent/connect.js"
 import * as mcpHttpServer from "../agent/questdbMcpHttpServer.js"
 import { BridgeSession, type BrowserConn } from "../bridgeSession.js"
 import { Logger } from "../logger.js"
@@ -587,16 +587,25 @@ describe("runConnect", () => {
     }
   })
 
-  it("registers trimmed XAI_API_KEY in logger and AgentChat secrets across logs, stderr, and failed tool updates", async () => {
-    // Given runConnect with an exported XAI_API_KEY that does not match KNOWN_KEYS regex prefixes
+  it("registers trimmed provider API keys in logger and AgentChat secrets across logs, stderr, and tool updates", async () => {
+    // Given runConnect with exported XAI_API_KEY and GEMINI_API_KEY that do not match KNOWN_KEYS regex prefixes
     const dir = mkdtempSync(join(tmpdir(), "connect-xai-redact-"))
     const pidFile = join(dir, "agent.pids")
     const logFile = join(dir, "connect.log")
     const rawKey = "dummy-secret-placeholder-12345"
+    const geminiKey = "gemini-dummy-placeholder-67890"
     vi.stubEnv("QUESTDB_MCP_SERVER_HOME", dir)
     vi.stubEnv("LOG_LEVEL", "DEBUG")
     vi.stubEnv("LOG_PATH", logFile)
     vi.stubEnv("XAI_API_KEY", `  ${rawKey}  `)
+    vi.stubEnv("GEMINI_API_KEY", ` ${geminiKey} `)
+    expect(
+      inheritedProviderSecrets({
+        XAI_API_KEY: `  ${rawKey}  `,
+        GEMINI_API_KEY: ` ${geminiKey} `,
+        OPENAI_API_KEY: "short",
+      }),
+    ).toEqual([rawKey, geminiKey])
 
     const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const
     const before = new Map(
@@ -656,7 +665,7 @@ describe("runConnect", () => {
       )
 
       // When logging directly and running a turn whose agent echoes XAI_API_KEY to stderr and a failed tool_call_update
-      logger.log("INFO", `direct log: ${rawKey}`)
+      logger.log("INFO", `direct log: ${rawKey} ${geminiKey}`)
       const session = capturedSession!
       const received: AnyMessage[] = []
       session.attachBrowser({
@@ -711,9 +720,10 @@ describe("runConnect", () => {
       const activeLogFile = logger.getFilePath()
       expect(activeLogFile).not.toBeNull()
       const logText = readFileSync(activeLogFile!, "utf8")
-      expect(logText).toContain("direct log: [redacted]")
+      expect(logText).toContain("direct log: [redacted] [redacted]")
       expect(logText).toContain("[agent] stderr leak: [redacted]")
       expect(logText).not.toContain(rawKey)
+      expect(logText).not.toContain(geminiKey)
 
       const failedTool = received.find(
         (m) =>

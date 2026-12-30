@@ -155,13 +155,13 @@ describe("what a reply and a notice show", () => {
     expect(result).toEqual(expected)
   })
 
-  it("scrubs known bridge tokens at notice and failed tool error/output boundaries", () => {
+  it("scrubs registered secrets across all tool, diff, plan, and notice updates and pattern-scrubs failed tools", () => {
     // Given a digit-free active token
     const token = "alphaonly"
     const secrets = [token]
 
-    // When a notice, a failed tool call, a failed tool update, and a completed
-    // tool update carry that token
+    // When a notice, an in-progress tool call, a failed tool update, a
+    // completed tool update, and a plan carry that token or credential patterns
     const notice = toAgentUpdate(
       {
         sessionUpdate: "notice",
@@ -172,12 +172,12 @@ describe("what a reply and a notice show", () => {
       "codex",
       secrets,
     )
-    const failedCall = toAgentUpdate(
+    const pendingCall = toAgentUpdate(
       {
         sessionUpdate: "tool_call",
         toolCallId: "call-0",
         title: `Request with ${token}`,
-        status: "failed",
+        status: "in_progress",
         content: [
           {
             type: "content",
@@ -192,13 +192,16 @@ describe("what a reply and a notice show", () => {
       {
         sessionUpdate: "tool_call_update",
         toolCallId: "call-1",
-        title: `Retry ${token}`,
+        title: `GET https://alice:secret@api.test/?key=abc12345 ${token}`,
         status: "failed",
-        rawOutput: `Unauthorized: ${token}`,
+        rawOutput: `Unauthorized: sk-proj-abcdefghijklmnop1234 ${token}`,
         content: [
           {
             type: "content",
-            content: { type: "text", text: `Bridge rejected ${token}` },
+            content: {
+              type: "text",
+              text: `Bridge rejected ${token} with xai-abcdefghijklmnop1234 and api_key=placeholder123`,
+            },
           },
           {
             type: "diff",
@@ -215,11 +218,29 @@ describe("what a reply and a notice show", () => {
       {
         sessionUpdate: "tool_call_update",
         toolCallId: "call-2",
+        title: `Completed ${token}`,
         status: "completed",
         content: [
           {
             type: "content",
-            content: { type: "text", text: `Output mentions ${token}` },
+            content: {
+              type: "text",
+              text: `Output mentions ${token} and api_key=example123`,
+            },
+          },
+        ],
+      },
+      "codex",
+      secrets,
+    )
+    const plan = toAgentUpdate(
+      {
+        sessionUpdate: "plan",
+        entries: [
+          {
+            content: `Use token ${token}`,
+            priority: "high",
+            status: "pending",
           },
         ],
       },
@@ -227,23 +248,28 @@ describe("what a reply and a notice show", () => {
       secrets,
     )
 
-    // Then notice and failed tool error/output boundaries scrub the token,
-    // while completed tool output is left untouched
+    // Then exact secrets are scrubbed on every frame, while pattern scrubbing
+    // applies to notices and failed tool titles/outputs/errors without mangling
+    // completed tool code
     expect(notice).toEqual({
       kind: "notice",
       severity: "warning",
       title: "Header rejected for [redacted]",
       description: "Bearer [redacted]",
     })
-    expect(failedCall).toMatchObject({
+    expect(pendingCall).toMatchObject({
       title: "Request with [redacted]",
       content: [{ type: "text", text: "Authorization: Bearer [redacted]" }],
     })
     expect(failedTool).toMatchObject({
-      title: "Retry [redacted]",
-      error: "Bridge rejected [redacted]",
+      title: "GET https://[redacted]@api.test/?key=[redacted] [redacted]",
+      error:
+        "Bridge rejected [redacted] with [redacted] and api_key=[redacted]",
       content: [
-        { type: "text", text: "Bridge rejected [redacted]" },
+        {
+          type: "text",
+          text: "Bridge rejected [redacted] with [redacted] and api_key=[redacted]",
+        },
         {
           type: "diff",
           path: "/tmp/[redacted].txt",
@@ -253,7 +279,33 @@ describe("what a reply and a notice show", () => {
       ],
     })
     expect(completedTool).toMatchObject({
-      content: [{ type: "text", text: `Output mentions ${token}` }],
+      title: "Completed [redacted]",
+      content: [
+        {
+          type: "text",
+          text: "Output mentions [redacted] and api_key=example123",
+        },
+      ],
+    })
+    expect(plan).toEqual({
+      kind: "plan",
+      entries: [{ content: "Use token [redacted]", status: "pending" }],
+    })
+  })
+
+  it("pattern-scrubs rawOutput when failed tool_call_update has no text content", () => {
+    // Given a failed tool_call_update whose only output is rawOutput with credentials
+    const failed = toAgentUpdate({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call-raw",
+      status: "failed",
+      rawOutput:
+        "GET https://bob:hunter2@proxy.test/ failed with Bearer AbCdEfGhIjKlMnOpQr",
+    })
+
+    // Then failureOf scrubs credentials before sending error to the console
+    expect(failed).toMatchObject({
+      error: "GET https://[redacted]@proxy.test/ failed with Bearer [redacted]",
     })
   })
 })
