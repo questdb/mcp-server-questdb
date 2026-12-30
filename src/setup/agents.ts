@@ -1,6 +1,11 @@
+import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
-import { piAgentDir, type AgentPresetId } from "../agent/agentPresets.js"
+import {
+  grokHome,
+  piAgentDir,
+  type AgentPresetId,
+} from "../agent/agentPresets.js"
 import { BRIDGE_PACKAGE } from "../bridgePackage.js"
 import {
   DISTRIBUTION_CHANNEL,
@@ -59,6 +64,15 @@ const claudeGlobalConfigPath = (): string =>
 
 const codexHome = (): string =>
   process.env.CODEX_HOME || join(homedir(), ".codex")
+
+export const grokConfigTomlAdvisory = (
+  env = process.env,
+  home = homedir(),
+): string | null => {
+  const tomlPath = join(grokHome(env, home), "config.toml")
+  if (!existsSync(tomlPath)) return null
+  return `Note: ${tomlPath} exists and was not edited. Grok Build reads [mcp_servers.questdb] from config.toml (and ~/.claude.json) before ~/.cursor/mcp.json.`
+}
 
 export const buildAgents = (
   channel: DistributionChannel = DISTRIBUTION_CHANNEL,
@@ -130,7 +144,7 @@ export const buildAgents = (
     },
     cursor: {
       id: "cursor",
-      displayName: "Cursor",
+      displayName: "Grok Build",
       setupSince: "0.2.0",
       format: "json",
       configPaths: [join(homedir(), ".cursor", "mcp.json")],
@@ -144,7 +158,7 @@ export const buildAgents = (
         "tls",
         "placement",
       ]),
-      detectPaths: [join(homedir(), ".cursor")],
+      detectPaths: [grokHome(), join(homedir(), ".cursor")],
     },
     antigravity: {
       id: "antigravity",

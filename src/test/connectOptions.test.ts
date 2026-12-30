@@ -369,10 +369,31 @@ describe("parseConnectOptions", () => {
       expect(resolveAgentIdFromFlag(id)).toBe(id)
       expect(resolveAgentIdFromFlag(agentFlag(id))).toBe(id)
     }
+    expect(resolveAgentIdFromFlag("grok")).toBe("cursor")
+    expect(resolveAgentIdFromFlag("grok-build")).toBe("cursor")
+    expect(resolveAgentIdFromFlag("cursor")).toBe("cursor")
     expect(resolveAgentIdFromFlag("cursor-agent")).toBeUndefined()
+    expect(resolveAgentIdFromFlag("agent")).toBeUndefined()
+    expect(resolveAgentIdFromFlag("gork")).toBeUndefined()
     expect(resolveAgentIdFromFlag("toString")).toBeUndefined()
     expect(resolveAgentIdFromFlag("constructor")).toBeUndefined()
     expect(resolveAgentIdFromFlag("__proto__")).toBeUndefined()
+  })
+
+  it("marks --agent cursor as preferLegacy while --agent grok and --agent grok-build prefer native Grok Build", () => {
+    // When parsing each Grok Build / Cursor flag alias
+    const grok = connectOptionsOf(["--agent", "grok"]).agent
+    const grokBuild = connectOptionsOf(["--agent", "grok-build"]).agent
+    const cursor = connectOptionsOf(["--agent", "cursor"]).agent
+
+    // Then only explicit --agent cursor sets preferLegacy
+    expect(grok).toEqual({ kind: "preset", id: "cursor" })
+    expect(grokBuild).toEqual({ kind: "preset", id: "cursor" })
+    expect(cursor).toEqual({
+      kind: "preset",
+      id: "cursor",
+      preferLegacy: true,
+    })
   })
 
   it("rejects an unknown agent with the list of known ones", () => {
@@ -383,7 +404,7 @@ describe("parseConnectOptions", () => {
     expect(parsed).toEqual({
       kind: "error",
       error:
-        "unknown agent 'kiro'. Use one of: claude, codex, cursor, agy, opencode, pi, copilot, gemini",
+        "unknown agent 'kiro'. Use one of: claude, codex, grok, agy, opencode, pi, copilot, gemini",
     })
   })
 
@@ -494,7 +515,7 @@ describe("connectUsage", () => {
       "npx @questdb/mcp-server-questdb connect [console-url] [options]",
       "Default console-url: $CONSOLE_ORIGIN, or http://localhost:9000",
       "--agent <name>",
-      "claude, codex, cursor, agy, opencode, pi, copilot, gemini.",
+      "claude, codex, grok, agy, opencode, pi, copilot, gemini.",
       "Asks when left out.",
       "--workspace <dir>",
       "--agent-command",

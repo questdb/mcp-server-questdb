@@ -1,7 +1,11 @@
 import { BRIDGE_PACKAGE, LEGACY_BRIDGE_PACKAGE } from "../bridgePackage.js"
 import { setupCommand, shellNote } from "../distribution.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
-import { buildAgents, type AgentConfig } from "./agents.js"
+import {
+  buildAgents,
+  grokConfigTomlAdvisory,
+  type AgentConfig,
+} from "./agents.js"
 import { writeAgentEntry } from "./applyConfig.js"
 import type { ExecFn } from "./codexCli.js"
 
@@ -140,10 +144,12 @@ export const runUpgrade = async (): Promise<number> => {
   const reported: string[] = []
   let changed = 0
   let failed = 0
+  let grokActive = false
   const setup = setupCommand(target)
   for (const agent of Object.values(agents)) {
     const r = await upgradeAgent(agent)
     if (r.kind === "updated") {
+      if (agent.id === "cursor") grokActive = true
       reported.push(
         r.fromBundlePath && r.toBundlePath
           ? `  ✓ ${r.agent}: bundle path ${r.fromBundlePath} → ${r.toBundlePath}  (${r.path})`
@@ -153,6 +159,7 @@ export const runUpgrade = async (): Promise<number> => {
       )
       changed++
     } else if (r.kind === "current") {
+      if (agent.id === "cursor") grokActive = true
       reported.push(`  • ${r.agent}: already v${target}`)
     } else if (r.kind === "off") {
       reported.push(
@@ -172,6 +179,10 @@ export const runUpgrade = async (): Promise<number> => {
     )
   } else {
     console.log(reported.join("\n"))
+  }
+  if (grokActive) {
+    const advisory = grokConfigTomlAdvisory()
+    if (advisory) console.log(`\n${advisory}`)
   }
   if (changed > 0) {
     console.log(

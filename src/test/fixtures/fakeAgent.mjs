@@ -68,11 +68,21 @@ const CONFIG = () => [
 ]
 
 const AUTH_METHOD = process.env.FAKE_AGENT_AUTH_METHOD
+const ADVERTISED_AUTH_METHODS =
+  process.env.FAKE_AGENT_ADVERTISED_AUTH_METHODS !== undefined
+    ? process.env.FAKE_AGENT_ADVERTISED_AUTH_METHODS.split(",")
+        .map((id) => id.trim())
+        .filter(Boolean)
+    : AUTH_METHOD
+      ? [AUTH_METHOD]
+      : []
+const DEFAULT_AUTH_METHOD = process.env.FAKE_AGENT_DEFAULT_AUTH_METHOD
+const AUTH_LOG_FILE = process.env.FAKE_AGENT_AUTH_LOG_FILE
 const SESSION_MODELS = process.env.FAKE_AGENT_SESSION_MODELS === "1"
 const SHARED_MCP = process.env.FAKE_AGENT_SHARED_MCP === "1"
 const RESUME_KEEPS_MCP = process.env.FAKE_AGENT_RESUME_KEEPS_MCP === "1"
 
-let authenticated = !AUTH_METHOD
+let authenticated = !AUTH_METHOD || Boolean(DEFAULT_AUTH_METHOD)
 const SIGN_IN_FILE = process.env.FAKE_AGENT_SIGN_IN_FILE
 const signedInAtStart = !SIGN_IN_FILE || existsSync(SIGN_IN_FILE)
 const SIGN_IN_CHECK = process.env.FAKE_AGENT_SIGN_IN_CHECK ?? "session"
@@ -176,10 +186,21 @@ const app = acp
         mcpCapabilities: { http: true },
       },
       agentInfo: { name: "fake-agent", title: "Fake Agent", version: "1.0.0" },
-      authMethods: AUTH_METHOD ? [{ id: AUTH_METHOD, name: "Fake login" }] : [],
+      authMethods: ADVERTISED_AUTH_METHODS.map((id) => ({
+        id,
+        name: `${id} login`,
+      })),
+      ...(DEFAULT_AUTH_METHOD !== undefined
+        ? {
+            _meta: {
+              defaultAuthMethodId: DEFAULT_AUTH_METHOD || null,
+            },
+          }
+        : {}),
     }
   })
   .onRequest("authenticate", ({ params }) => {
+    if (AUTH_LOG_FILE) appendFileSync(AUTH_LOG_FILE, `${params.methodId}\n`)
     if (params.methodId !== AUTH_METHOD) throw acp.RequestError.invalidParams()
     if (process.env.FAKE_AGENT_AUTH_REJECTS === "1") {
       throw acp.RequestError.authRequired()
@@ -216,6 +237,10 @@ const app = acp
     return { sessionId, ...sessionSettings() }
   })
   .onRequest("session/resume", ({ params, client }) => {
+    if (process.env.FAKE_AGENT_RESUME_ERROR === "auth")
+      throw acp.RequestError.authRequired()
+    if (process.env.FAKE_AGENT_RESUME_ERROR === "not_found")
+      throw new acp.RequestError(-32603, "FS_NOT_FOUND")
     if (process.env.FAKE_AGENT_REJECT_RESUME === "1")
       throw acp.RequestError.invalidParams()
     const open = sessions.get(params.sessionId)

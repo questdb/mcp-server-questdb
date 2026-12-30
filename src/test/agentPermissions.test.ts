@@ -155,6 +155,20 @@ describe("agent permissions", () => {
       optionId: "always",
       changesMachine: false,
     },
+    {
+      label: "known unprefixed Grok Build QuestDB tool without kind",
+      toolCall: { name: "questdb_console__get_tables" },
+      isQuestdb: true,
+      optionId: "always",
+      changesMachine: false,
+    },
+    {
+      label: "unknown unprefixed Grok Build double-underscore tool",
+      toolCall: { name: "questdb_console__backup", kind: "read" as const },
+      isQuestdb: false,
+      optionId: "once",
+      changesMachine: false,
+    },
   ])(
     "classifies $label fail-closed",
     ({ toolCall, isQuestdb, optionId, changesMachine }) => {

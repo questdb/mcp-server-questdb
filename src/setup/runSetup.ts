@@ -17,6 +17,7 @@ import { brand, gray, green, red, renderBanner } from "./banner.js"
 import { armFastEscape, BACK, confirmBack, text } from "./prompts.js"
 import {
   buildAgents,
+  grokConfigTomlAdvisory,
   SETUP_VARIABLES,
   type AgentConfig,
   type AgentId,
@@ -223,6 +224,7 @@ export const runSetup = async (): Promise<number> => {
       const env = buildBridgeEnv(values)
       out("\n")
       let anyFail = false
+      let grokConfigured = false
       for (const id of selectedIds) {
         const { displayName } = agents[id]
         const res = await writeAgentEntry(agents[id], env)
@@ -232,10 +234,15 @@ export const runSetup = async (): Promise<number> => {
             `  ${red("✖")} ${displayName}: ${res.error}\n    ${gray(res.path)}\n\n`,
           )
         } else {
+          if (id === "cursor") grokConfigured = true
           out(
             `  ${green("✔")} ${displayName} ${setupLabelOf(res)}\n    ${gray(res.path)}\n\n`,
           )
         }
+      }
+      if (grokConfigured) {
+        const advisory = grokConfigTomlAdvisory()
+        if (advisory) out(`  ${advisory}\n\n`)
       }
       out(
         "  Done. Restart your coding agent if it was running, then ask it to connect to the QuestDB Web Console. It will show you a link to open.\n\n",

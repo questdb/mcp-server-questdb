@@ -1096,7 +1096,7 @@ export class AgentChat implements AgentChannel {
         }),
       }
     } catch (err) {
-      if (err instanceof AgentUnusable) throw err
+      if (needsFreshProcess(err)) throw err
       this.config.log(
         "WARN",
         `could not reopen agent session ${sessionId}: ${describeAgentError(err, this.config.launch, this.config.secrets)}`,

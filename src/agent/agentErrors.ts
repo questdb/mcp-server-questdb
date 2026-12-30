@@ -79,7 +79,7 @@ const STACK_FRAME =
 const URL_CREDENTIALS =
   /\b([a-z][a-z0-9+.-]{0,20}:\/\/)(?:[^\s/?#"'<>]+|[^\s/?#:[@"'<>]*:(?!\d*[/?#])(?:(?!:\/\/)[^\s"'<>]){0,200})@/gi
 
-const KNOWN_KEYS = /\b(?:sk-|AIza|gh[opsur]_|github_pat_|eyJ)[\w.-]{12,}/g
+const KNOWN_KEYS = /\b(?:sk-|xai-|AIza|gh[opsur]_|github_pat_|eyJ)[\w.-]{12,}/g
 
 const AUTHORIZATION_HEADER =
   /([Aa]uthorization["']?\s*[:=]\s*["']?(?:[Bb]earer|[Bb]asic)\s+)([\w.~+/=-]{8,})/g
@@ -163,9 +163,12 @@ export const toolsFailureIn = (
 const ANTIGRAVITY_API_KEY_ERROR =
   "Check your Google AI Studio API key in GEMINI_API_KEY, then restart the connect command."
 
+const GROK_API_KEY_ERROR =
+  "Check XAI_API_KEY or run grok login, then restart the connect command."
+
 export const needsConnectRestart = (
   error: string | null | undefined,
-): boolean => error === ANTIGRAVITY_API_KEY_ERROR
+): boolean => error === ANTIGRAVITY_API_KEY_ERROR || error === GROK_API_KEY_ERROR
 
 // Turns an agent failure into a message the console can show as is.
 export const describeAgentError = (
@@ -185,6 +188,12 @@ export const describeAgentError = (
       return launch.authMethodId === "gemini-api-key"
         ? ANTIGRAVITY_API_KEY_ERROR
         : "Sign in with agy in your terminal and try again, or export GEMINI_API_KEY and restart the connect command."
+    if (launch.id === "grok")
+      return (launch.env.XAI_API_KEY ?? process.env.XAI_API_KEY)?.trim()
+        ? GROK_API_KEY_ERROR
+        : "Sign in with grok login in your terminal and try again, or export XAI_API_KEY and restart the connect command."
+    if (launch.id === "cursor")
+      return "Run cursor-agent login in your terminal, then try again."
     return `Open ${launch.label} in your terminal and sign in, then try again.`
   }
   return (

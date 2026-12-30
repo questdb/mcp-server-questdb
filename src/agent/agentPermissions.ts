@@ -9,12 +9,12 @@ const SERVER = escapeRegExp(QUESTDB_MCP_SERVER_NAME)
 
 // The exact structured tool names agents give our MCP server's tools:
 // Claude Code and Pi use `mcp__<server>__<tool>`, Codex `mcp.<server>.<tool>`,
-// Antigravity `mcp_<server>_<8hex>_<tool>` (or `mcp_<server>_<tool>`), and
-// OpenCode `<server>_<tool>`.
+// Antigravity `mcp_<server>_<8hex>_<tool>` (or `mcp_<server>_<tool>`),
+// OpenCode `<server>_<tool>`, and Grok Build `<server>__<tool>`.
 const MCP_QUESTDB_TOOL_NAME = new RegExp(
   `^(?:mcp__${SERVER}__|mcp\\.${SERVER}\\.|mcp_${SERVER}_(?:[0-9a-fA-F]{8}_)?)([a-z][a-z_]*)$`,
 )
-const OPENCODE_QUESTDB_TOOL_NAME = new RegExp(`^${SERVER}_([a-z][a-z_]*)$`)
+const DIRECT_QUESTDB_TOOL_NAME = new RegExp(`^${SERVER}__?([a-z][a-z_]*)$`)
 
 const KNOWN_QUESTDB_TOOLS = new Set(BUNDLED_CHAT_TOOLS.map(({ name }) => name))
 
@@ -36,8 +36,8 @@ export const isQuestdbToolCall = (toolCall: acp.ToolCallUpdate): boolean => {
     if (typeof name !== "string") return false
     const mcpTool = MCP_QUESTDB_TOOL_NAME.exec(name)?.[1]
     if (mcpTool) return KNOWN_QUESTDB_TOOLS.has(mcpTool) || !isLocalAction
-    const openCodeTool = OPENCODE_QUESTDB_TOOL_NAME.exec(name)?.[1]
-    return !!openCodeTool && KNOWN_QUESTDB_TOOLS.has(openCodeTool)
+    const directTool = DIRECT_QUESTDB_TOOL_NAME.exec(name)?.[1]
+    return !!directTool && KNOWN_QUESTDB_TOOLS.has(directTool)
   })
 }
 

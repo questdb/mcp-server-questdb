@@ -55,6 +55,7 @@ it.each([
     writeFileSync(path, JSON.stringify({ mcpServers: { questdb: entry } }))
     vi.stubEnv("HOME", home)
     vi.stubEnv("USERPROFILE", home)
+    vi.stubEnv("GROK_HOME", undefined)
     const isTTY = process.stdin.isTTY
     process.stdin.isTTY = true
     let shown = ""
@@ -82,7 +83,7 @@ it.each([
     )
     for (const line of lines) expect(review).toContain(line)
     expect(review).toContain("Other variables in an existing entry stay.")
-    expect(screen).toContain("Cursor configured (updated)")
+    expect(screen).toContain("Grok Build configured (updated)")
 
     // And the address to give to connect is named when none was typed
     expect(screen.includes("your browser's address bar")).toBe(
@@ -90,9 +91,10 @@ it.each([
     )
     expect(screen).toContain(
       "CONSOLE_ORIGIN" in typed
-        ? `connect ${typed.CONSOLE_ORIGIN} --agent cursor`
+        ? `connect ${typed.CONSOLE_ORIGIN} --agent grok`
         : "`connect` uses CONSOLE_ORIGIN or http://localhost:9000.",
     )
+    expect(screen).not.toContain("config.toml")
 
     // And that is what is written
     const config = JSON.parse(readFileSync(path, "utf8")) as {
@@ -101,3 +103,40 @@ it.each([
     expect(config.mcpServers.questdb.env).toEqual(env)
   },
 )
+
+it("prints a non-fatal advisory when ~/.grok/config.toml exists without editing it", async () => {
+  // Given a Grok Build home that has config.toml alongside ~/.cursor/mcp.json
+  const home = mkdtempSync(join(tmpdir(), "qdb-run-setup-grok-"))
+  const grokDir = join(home, ".grok")
+  mkdirSync(grokDir, { recursive: true })
+  const tomlPath = join(grokDir, "config.toml")
+  const originalToml = '[mcp_servers.questdb]\ncommand = "custom"\n'
+  writeFileSync(tomlPath, originalToml)
+  vi.stubEnv("HOME", home)
+  vi.stubEnv("USERPROFILE", home)
+  vi.stubEnv("GROK_HOME", undefined)
+  const isTTY = process.stdin.isTTY
+  process.stdin.isTTY = true
+  let shown = ""
+  const write = vi.spyOn(process.stdout, "write").mockImplementation((s) => {
+    shown += String(s)
+    return true
+  })
+  onTestFinished(() => {
+    write.mockRestore()
+    process.stdin.isTTY = isTTY
+    vi.unstubAllEnvs()
+    rmSync(home, { recursive: true, force: true })
+  })
+  for (const name of Object.keys(answers)) delete answers[name]
+
+  // When setup configures Grok Build
+  expect(await runSetup()).toBe(0)
+
+  // Then it writes ~/.cursor/mcp.json, leaves config.toml untouched, and prints the precedence note
+  const screen = stripVTControlCharacters(shown)
+  expect(screen).toContain("Grok Build configured")
+  expect(screen).toContain(tomlPath)
+  expect(screen).toContain("was not edited")
+  expect(readFileSync(tomlPath, "utf8")).toBe(originalToml)
+})

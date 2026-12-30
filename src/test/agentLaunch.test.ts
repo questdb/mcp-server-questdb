@@ -68,7 +68,7 @@ describe("the Antigravity preset", () => {
   )
 })
 
-describe("the Cursor preset", () => {
+describe("the Grok Build / Cursor preset", () => {
   const folders: string[] = []
   afterEach(() => {
     vi.unstubAllEnvs()
@@ -82,33 +82,234 @@ describe("the Cursor preset", () => {
     folders.push(home)
     vi.stubEnv("HOME", home)
     vi.stubEnv("USERPROFILE", home)
+    vi.stubEnv("GROK_HOME", undefined)
+    vi.stubEnv("GROK_BIN_DIR", undefined)
+    vi.stubEnv("LOCALAPPDATA", undefined)
     return home
   }
 
-  // A Cursor CLI in ~/.local/bin, where its installer puts it, answering
-  // `help acp` with `helpAcp`.
-  const installCursor = (home: string, helpAcp: string): string => {
-    const bin = join(home, ".local", "bin")
-    mkdirSync(bin, { recursive: true })
-    const command = join(bin, "cursor-agent")
-    writeFileSync(
-      command,
-      `#!/bin/sh\nif [ "$1 $2" = "help acp" ]; then\n${helpAcp}\nfi\n`,
-    )
+  const writeExecutable = (
+    dir: string,
+    name: string,
+    script: string,
+  ): string => {
+    mkdirSync(dir, { recursive: true })
+    const command = join(dir, name)
+    writeFileSync(command, `#!/bin/sh\n${script}\n`)
     chmodSync(command, 0o755)
     return command
   }
 
-  const resolveCursor = (log = vi.fn()) =>
+  // A classic Cursor CLI in ~/.local/bin, where its installer puts it,
+  // answering `--version` with a date build and `help acp` with `helpAcp`.
+  const installCursor = (
+    home: string,
+    helpAcp: string,
+    version = `echo "2026.12.29-c9d2c23"`,
+  ): string =>
+    writeExecutable(
+      join(home, ".local", "bin"),
+      "cursor-agent",
+      `if [ "$1" = "--version" ]; then\n${version}\nexit 0\nfi\nif [ "$1 $2" = "help acp" ]; then\n${helpAcp}\nfi`,
+    )
+
+  const installGrok = (
+    dir: string,
+    name = "grok",
+    version = `echo "grok 1.0.122 (6601fc1d2a9d)"`,
+  ): string =>
+    writeExecutable(
+      dir,
+      name,
+      `if [ "$1" = "--version" ]; then\n${version}\nexit 0\nfi`,
+    )
+
+  const resolveCursor = (log = vi.fn(), preferLegacy = false) =>
     resolveAgentLaunch(
-      { kind: "preset", id: "cursor" },
+      preferLegacy
+        ? { kind: "preset", id: "cursor", preferLegacy: true }
+        : { kind: "preset", id: "cursor" },
       { log, notify: vi.fn() },
     )
 
   it.skipIf(process.platform === "win32")(
-    "runs the user's own Cursor CLI from ~/.local/bin, signing in with cursor_login",
+    "runs the native Grok Build CLI from ~/.grok/bin with per-conversation process isolation",
     async () => {
-      // Given a Cursor CLI that has ACP
+      // Given the native Grok Build CLI in ~/.grok/bin
+      const home = emptyHome()
+      vi.stubEnv("PATH", "")
+      const command = installGrok(join(home, ".grok", "bin"))
+
+      // When resolving the default preset
+      const resolved = await resolveCursor()
+
+      // Then it launches native Grok Build ACP with id "grok" and processPerConversation
+      expect(resolved).toEqual({
+        id: "grok",
+        label: "Grok Build",
+        command,
+        args: ["agent", "--no-leader", "stdio"],
+        env: {},
+        processPerConversation: true,
+      })
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "honors GROK_HOME and GROK_BIN_DIR when discovering native Grok Build",
+    async () => {
+      // Given Grok Build installed under a custom GROK_BIN_DIR
+      const home = emptyHome()
+      const customBin = join(home, "custom-grok-bin")
+      vi.stubEnv("PATH", "")
+      vi.stubEnv("GROK_BIN_DIR", customBin)
+      const command = installGrok(customBin)
+
+      // When resolving the preset
+      const resolved = await resolveCursor()
+
+      // Then it finds the binary in GROK_BIN_DIR
+      expect(resolved).toMatchObject({
+        id: "grok",
+        label: "Grok Build",
+        command,
+        args: ["agent", "--no-leader", "stdio"],
+        processPerConversation: true,
+      })
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "prefers native Grok Build by default and classic Cursor CLI when preferLegacy is set",
+    async () => {
+      // Given both native Grok Build and classic Cursor CLI installed
+      const home = emptyHome()
+      vi.stubEnv("PATH", "")
+      const grokCmd = installGrok(join(home, ".grok", "bin"))
+      const cursorCmd = installCursor(home, `echo "Usage: agent acp [options]"`)
+
+      // When resolving default vs preferLegacy (--agent cursor)
+      const defaultLaunch = await resolveCursor()
+      const legacyLaunch = await resolveCursor(vi.fn(), true)
+
+      // Then default picks native Grok Build and preferLegacy picks classic Cursor
+      expect(defaultLaunch).toMatchObject({
+        id: "grok",
+        label: "Grok Build",
+        command: grokCmd,
+        args: ["agent", "--no-leader", "stdio"],
+        processPerConversation: true,
+      })
+      expect(legacyLaunch).toMatchObject({
+        id: "cursor",
+        label: "Grok Build",
+        command: cursorCmd,
+        args: ["acp"],
+        authMethodId: "cursor_login",
+      })
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "falls back to native Grok Build when preferLegacy is set and only Grok Build is installed",
+    async () => {
+      // Given only native Grok Build installed
+      const home = emptyHome()
+      vi.stubEnv("PATH", "")
+      const grokCmd = installGrok(join(home, ".grok", "bin"))
+
+      // When resolving with preferLegacy (--agent cursor)
+      const resolved = await resolveCursor(vi.fn(), true)
+
+      // Then it falls back cleanly to native Grok Build
+      expect(resolved).toMatchObject({
+        id: "grok",
+        label: "Grok Build",
+        command: grokCmd,
+        args: ["agent", "--no-leader", "stdio"],
+      })
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "detects a cursor-agent binary switched to the Grok channel via --version",
+    async () => {
+      // Given ~/.local/bin/cursor-agent reporting a Grok CLI version
+      const home = emptyHome()
+      vi.stubEnv("PATH", "")
+      const command = installGrok(join(home, ".local", "bin"), "cursor-agent")
+
+      // When resolving with preferLegacy
+      const resolved = await resolveCursor(vi.fn(), true)
+
+      // Then it uses native Grok Build ACP arguments rather than classic `acp`
+      expect(resolved).toMatchObject({
+        id: "grok",
+        label: "Grok Build",
+        command,
+        args: ["agent", "--no-leader", "stdio"],
+        processPerConversation: true,
+      })
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "skips an unrelated grok tool on PATH and falls through to a real Grok Build or Cursor CLI",
+    async () => {
+      // Given an unrelated `grok` binary on PATH alongside a real classic Cursor CLI
+      const home = emptyHome()
+      const unrelatedBin = join(home, "unrelated")
+      const unrelatedGrok = writeExecutable(
+        unrelatedBin,
+        "grok",
+        `echo "grok-log-parser 0.9.0"`,
+      )
+      vi.stubEnv("PATH", unrelatedBin)
+      const cursorCmd = installCursor(home, `echo "Usage: agent acp [options]"`)
+      const log = vi.fn()
+
+      // When resolving the preset
+      const resolved = await resolveCursor(log)
+
+      // Then the unrelated grok is skipped with a warning and classic Cursor is launched
+      expect(resolved).toMatchObject({
+        id: "cursor",
+        label: "Grok Build",
+        command: cursorCmd,
+        args: ["acp"],
+      })
+      expect(log).toHaveBeenCalledWith(
+        "WARN",
+        expect.stringContaining(`skipping ${unrelatedGrok}`),
+      )
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "ignores generic agent on arbitrary PATH and desktop launchers",
+    async () => {
+      // Given arbitrary PATH executables named agent, cursor, grok-build, and code
+      const home = emptyHome()
+      const pathBin = join(home, "bin")
+      for (const name of ["agent", "cursor", "grok-build", "code"]) {
+        installGrok(pathBin, name)
+      }
+      vi.stubEnv("PATH", pathBin)
+
+      // When resolving the preset
+      const resolving = resolveCursor()
+
+      // Then none of them are launched
+      await expect(resolving).rejects.toThrow(
+        /Could not find Grok Build \(grok or cursor-agent\)/,
+      )
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "runs the user's classic Cursor CLI from ~/.local/bin, signing in with cursor_login",
+    async () => {
+      // Given a classic Cursor CLI that has ACP
       const home = emptyHome()
       vi.stubEnv("PATH", "")
       const command = installCursor(home, `echo "Usage: agent acp [options]"`)
@@ -119,7 +320,7 @@ describe("the Cursor preset", () => {
       // Then
       expect(resolved).toMatchObject({
         id: "cursor",
-        label: "Cursor",
+        label: "Grok Build",
         command,
         args: ["acp"],
         authMethodId: "cursor_login",
@@ -128,9 +329,9 @@ describe("the Cursor preset", () => {
   )
 
   it.skipIf(process.platform === "win32")(
-    "asks to update a Cursor CLI too old to have ACP",
+    "asks to update a classic Cursor CLI too old to have ACP",
     async () => {
-      // Given a Cursor CLI that answers `help acp` with its general help
+      // Given a classic Cursor CLI that answers `help acp` with its general help
       const home = emptyHome()
       vi.stubEnv("PATH", "")
       installCursor(home, `echo "Usage: agent [options] [command] [prompt...]"`)
@@ -140,15 +341,15 @@ describe("the Cursor preset", () => {
 
       // Then
       await expect(resolving).rejects.toThrow(
-        "Your Cursor CLI is too old to work with the QuestDB Web Console. Update it with `cursor-agent update`, then run the connect command again.",
+        "Your Cursor CLI is too old to work with the QuestDB Web Console. Update it with `cursor-agent update` or install the Grok Build CLI, then run the connect command again.",
       )
     },
   )
 
   it.skipIf(process.platform === "win32")(
-    "starts a Cursor CLI whose version cannot be checked, and logs why",
+    "starts a classic Cursor CLI whose version cannot be checked, and logs why",
     async () => {
-      // Given a Cursor CLI that fails to answer `help acp`
+      // Given a classic Cursor CLI that fails to answer `help acp`
       const home = emptyHome()
       vi.stubEnv("PATH", "")
       const command = installCursor(home, "exit 3")
@@ -166,7 +367,7 @@ describe("the Cursor preset", () => {
     },
   )
 
-  it("explains how to install the Cursor CLI when it is missing", async () => {
+  it("explains how to install the Grok Build CLI when it is missing", async () => {
     // Given
     emptyHome()
     vi.stubEnv("PATH", "")
@@ -175,7 +376,9 @@ describe("the Cursor preset", () => {
     const resolving = resolveCursor()
 
     // Then
-    await expect(resolving).rejects.toThrow(/Could not find Cursor/)
+    await expect(resolving).rejects.toThrow(
+      /Could not find Grok Build \(grok or cursor-agent\)/,
+    )
   })
 })
 

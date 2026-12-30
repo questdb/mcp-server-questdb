@@ -430,6 +430,8 @@ const killOrphanedGroup = (
   return waitForPosixGroupExit(pid, graceMs)
 }
 
+const GROK_API_KEY_AUTH_METHOD = "xai.api_key"
+
 // An agent that offers the preset's auth method is asked to use it. It signs
 // in with the credentials its own CLI stored; one that has none can hang
 // waiting for an interactive sign-in, so that counts as not signed in.
@@ -438,9 +440,28 @@ const authenticateWith = async (
   initialized: acp.InitializeResponse,
   launch: AgentLaunch,
 ): Promise<void> => {
+  if (launch.id === "grok") {
+    const defaultMethod = (
+      initialized._meta as { defaultAuthMethodId?: unknown } | null | undefined
+    )?.defaultAuthMethodId
+    // Respect Grok's active cached login first; only fall back to xai.api_key
+    // when XAI_API_KEY is present, and never proactively invoke browser OAuth.
+    if (typeof defaultMethod === "string" && defaultMethod.trim()) return
+    if (!(launch.env.XAI_API_KEY ?? process.env.XAI_API_KEY)?.trim()) return
+    await withTimeout(
+      agent.request("authenticate", { methodId: GROK_API_KEY_AUTH_METHOD }),
+      AUTHENTICATE_TIMEOUT_MS,
+      () =>
+        Object.assign(new Error("Authentication required"), {
+          code: AUTH_REQUIRED_CODE,
+        }),
+    )
+    return
+  }
   const methodId = launch.authMethodId
   if (!methodId) return
-  if (!initialized.authMethods?.some((method) => method.id === methodId)) {
+  const method = initialized.authMethods?.find((item) => item.id === methodId)
+  if (!method || (method as { type?: unknown }).type === "terminal") {
     return
   }
   await withTimeout(

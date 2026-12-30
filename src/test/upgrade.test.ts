@@ -1,5 +1,11 @@
 import { execSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join, relative } from "node:path"
 import { describe, expect, it, vi } from "vitest"
@@ -14,7 +20,7 @@ import {
   type ExecResult,
 } from "../setup/codexCli.js"
 import { setupLabelOf } from "../setup/runSetup.js"
-import { describeOldPin, upgradeAgent } from "../setup/runUpgrade.js"
+import { describeOldPin, runUpgrade, upgradeAgent } from "../setup/runUpgrade.js"
 
 const SPEC = `@questdb/mcp-server-questdb@${MCP_BRIDGE_VERSION}`
 const agents = buildAgents()
@@ -669,6 +675,57 @@ describe("upgradeAgent — PUT semantics", () => {
     const r = await upgradeAgent(at(agents.claude, path))
     expect(r.kind).toBe("failed")
     expect(readFileSync(path, "utf-8")).toBe(raw)
+  })
+
+  it("prints a non-fatal advisory during runUpgrade when Grok Build has ~/.grok/config.toml", async () => {
+    // Given a home with an older ~/.cursor/mcp.json entry and an existing ~/.grok/config.toml
+    const home = mkdtempSync(join(tmpdir(), "qdb-upgrade-grok-"))
+    const cursorDir = join(home, ".cursor")
+    const grokDir = join(home, ".grok")
+    mkdirSync(cursorDir, { recursive: true })
+    mkdirSync(grokDir, { recursive: true })
+    writeFileSync(
+      join(cursorDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          questdb: {
+            command: "npx",
+            args: ["-y", "@questdb/mcp-server-questdb@0.5.0"],
+          },
+        },
+      }),
+    )
+    const tomlPath = join(grokDir, "config.toml")
+    const originalToml = '[mcp_servers.questdb]\ncommand = "custom"\n'
+    writeFileSync(tomlPath, originalToml)
+    vi.stubEnv("HOME", home)
+    vi.stubEnv("USERPROFILE", home)
+    vi.stubEnv("PATH", "")
+    vi.stubEnv("GROK_HOME", undefined)
+    vi.stubEnv("CODEX_HOME", join(home, ".codex"))
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, ".claude"))
+    vi.stubEnv("COPILOT_HOME", join(home, ".copilot"))
+    vi.stubEnv("PI_CODING_AGENT_DIR", join(home, ".pi", "agent"))
+    const lines: string[] = []
+    const logSpy = vi
+      .spyOn(console, "log")
+      .mockImplementation((...args) => void lines.push(args.join(" ")))
+    try {
+      // When runUpgrade runs
+      const code = await runUpgrade()
+
+      // Then it upgrades ~/.cursor/mcp.json, leaves config.toml untouched, and prints the precedence note
+      expect(code).toBe(0)
+      const output = lines.join("\n")
+      expect(output).toContain("Grok Build:")
+      expect(output).toContain(tomlPath)
+      expect(output).toContain("was not edited")
+      expect(readFileSync(tomlPath, "utf8")).toBe(originalToml)
+    } finally {
+      logSpy.mockRestore()
+      vi.unstubAllEnvs()
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 })
 

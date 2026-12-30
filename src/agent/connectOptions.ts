@@ -183,7 +183,11 @@ const resolveAgentChoice = (
   }
   if (agent === undefined) return null
   const id = resolveAgentIdFromFlag(agent)
-  if (id) return { kind: "preset", id }
+  if (id) {
+    return agent === "cursor"
+      ? { kind: "preset", id, preferLegacy: true }
+      : { kind: "preset", id }
+  }
   return `unknown agent '${agent}'. Use one of: ${AGENT_FLAGS.join(", ")}`
 }
 

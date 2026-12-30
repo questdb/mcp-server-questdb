@@ -1,6 +1,6 @@
 # QuestDB MCP Server
 
-An MCP server that connects coding agents (Claude Code, Codex, Cursor, Antigravity,
+An MCP server that connects coding agents (Claude Code, Codex, Grok Build, Antigravity,
 OpenCode, Pi, GitHub Copilot, Gemini CLI) to a running QuestDB Web Console. The
 agent gets tools to create notebook cells, run queries, and build charts.
 Every action executes in the browser against your already-established
@@ -39,7 +39,7 @@ name the agent.
 
 1. Install and sign in to the coding agent you want to use. The MCP server looks for
    its executable on PATH and in known user install directories. If it cannot
-   find the selected CLI, the command exits. Cursor, Antigravity, OpenCode,
+   find the selected CLI, the command exits. Grok Build, Antigravity, OpenCode,
    GitHub Copilot, and Gemini CLI run their own ACP mode directly. Claude Code, Codex, and Pi
    also need an ACP adapter. On first use the MCP server downloads the pinned adapter
    into `~/.questdb/mcp-server/agents`. Claude Code and Codex use the selected
@@ -61,7 +61,7 @@ The agent runs in `~/.questdb/mcp-server/workspace` unless you pass
 | ---------- | -------------- | --------------------------------------- | ----------------------------------------------------------------------- |
 | `claude`   | Claude Code    | `@agentclientprotocol/claude-agent-acp` | `claude`, then /login; or `ANTHROPIC_API_KEY`                           |
 | `codex`    | Codex          | `@agentclientprotocol/codex-acp`        | `codex login`; or `OPENAI_API_KEY`                                      |
-| `cursor`   | Cursor         | your own Cursor CLI, `cursor-agent acp` | `cursor-agent login`; or `CURSOR_API_KEY`                               |
+| `grok`     | Grok Build     | your own `grok` CLI (or `cursor-agent`) | `grok login`; or `XAI_API_KEY` (`cursor-agent login` for classic CLI)   |
 | `agy`      | Antigravity    | `agy acp`                               | Sign in with `agy`, or export `GEMINI_API_KEY` before running `connect` |
 | `opencode` | OpenCode       | `opencode-ai`, `opencode acp`           | `opencode auth login` for providers that require it                     |
 | `pi`       | Pi             | `@openma/pi-acp`                        | `pi`, then /login; or its provider's API key                            |
@@ -89,16 +89,18 @@ the MCP server approves, so file edits and commands run without asking you.
 Questions the agent asks you, such as which of a few options to take, appear
 in the AI Assistant in place of the message box.
 
-Cursor is not installed by the MCP server: install the
-[Cursor CLI](https://cursor.com/cli) yourself. It needs a Cursor CLI from
-March 2026 or later, which has ACP; `cursor-agent update` updates an older
-one.
+Grok Build is not installed by the MCP server: install the
+[Grok Build CLI](https://grok.com/build) (`grok`) yourself. `--agent grok`
+(and `--agent grok-build`) prefers `grok` and falls back to a classic
+`cursor-agent` CLI; `--agent cursor` prefers classic `cursor-agent` when both
+are installed. A classic Cursor CLI needs a March 2026 or later release with
+ACP; `cursor-agent update` updates an older one.
 
-OpenCode shares MCP servers across sessions. To keep tool calls in the right
-conversation, the MCP server runs one process per conversation for OpenCode and
-for custom agents launched with `--agent-command`. It keeps up to four
-processes, retiring idle ones first. A retired conversation resumes its
-session on the next message.
+OpenCode and Grok Build share MCP servers across sessions. To keep tool calls
+in the right conversation, the MCP server runs one process per conversation for
+OpenCode, Grok Build, and custom agents launched with `--agent-command`. It
+keeps up to four processes, retiring idle ones first. A retired conversation
+resumes its session on the next message.
 
 | Argument                  | Description                                                                                                         |
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------- |
@@ -135,7 +137,7 @@ npx @questdb/mcp-server-questdb setup
 
 It walks you through two steps:
 
-1. **Pick agents**: choose from Claude Code, Codex, Cursor, Antigravity, OpenCode,
+1. **Pick agents**: choose from Claude Code, Codex, Grok Build, Antigravity, OpenCode,
    Pi, GitHub Copilot, and Gemini CLI. Detected agents appear first and are preselected.
 2. **Review settings**: optionally set `CONSOLE_ORIGIN` and
    `MCP_BRIDGE_PORT`; press Enter to keep the defaults.
@@ -183,7 +185,7 @@ a single self-contained `.mjs` file needing only Node ≥ 22. In MCP (`start`)
 mode, its only network connections are the local WebSocket to your Web Console
 and one request to GitHub for the latest QuestDB skill version, which
 `QUESTDB_SKILL_CHECK=0` turns off. In `connect` mode, it also listens on a
-loopback HTTP port for QuestDB tools; direct-CLI agents (Cursor, Antigravity,
+loopback HTTP port for QuestDB tools; direct-CLI agents (Grok Build, Antigravity,
 OpenCode, GitHub Copilot, Gemini CLI) require no outbound downloads from the MCP
 server, while Claude Code, Codex, and Pi install their locked ACP adapter via
 `npm` on first use.

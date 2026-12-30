@@ -60,6 +60,10 @@ const stubConnectEnv = (home?: string): void => {
   vi.stubEnv("NO_COLOR", undefined)
   vi.stubEnv("PI_CODING_AGENT_DIR", "")
   vi.stubEnv("GEMINI_API_KEY", undefined)
+  vi.stubEnv("GROK_HOME", undefined)
+  vi.stubEnv("GROK_BIN_DIR", undefined)
+  vi.stubEnv("LOCALAPPDATA", undefined)
+  vi.stubEnv("XAI_API_KEY", undefined)
   for (const name of PRESET_ADAPTER_ENVS) vi.stubEnv(name, "")
   if (home !== undefined) {
     vi.stubEnv("HOME", home)
@@ -194,11 +198,12 @@ it.each(ALL_AGENT_IDS)(
 
       // Then the advice is the only output, not a FATAL line or a log file
       const { label, cli } = AGENT_PRESETS[id]
+      const expectedCli = id === "cursor" ? "grok or cursor-agent" : cli
       expect(exitCode).toBe(1)
       expect(vi.mocked(writeSync).mock.calls).toEqual([
         [
           process.stderr.fd,
-          `Could not find ${label} (${cli}). Make sure its CLI is installed and available on PATH, then run connect again.\n`,
+          `Could not find ${label} (${expectedCli}). Make sure its CLI is installed and available on PATH, then run connect again.\n`,
         ],
       ])
     } finally {

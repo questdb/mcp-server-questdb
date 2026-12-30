@@ -234,6 +234,8 @@ export const runConnect = async (
 
   const browserToken = generateToken()
   logger.addSecret(browserToken)
+  const xaiApiKey = process.env.XAI_API_KEY?.trim()
+  if (xaiApiKey && xaiApiKey.length >= 8) logger.addSecret(xaiApiKey)
   let port = 0
 
   const session = new BridgeSession({
@@ -333,11 +335,15 @@ export const runConnect = async (
         headers: [{ name: "Authorization", value: authorization }],
       }),
       store,
-      // Bridge tokens are never placed in model prompts: browserToken stays in
-      // the bridge, and mcpToken goes only to the agent process as a loopback
-      // MCP HTTP Authorization header (or QUESTDB_CONSOLE_AGENT_TOKEN for
-      // Claude Code). Redact them at log, stderr, error, and notice boundaries.
-      secrets: [browserToken, mcpToken],
+      // Bridge tokens (and inherited XAI_API_KEY) are redacted at log, stderr,
+      // error, and notice boundaries. browserToken never leaves the bridge and
+      // mcpToken goes only to the agent process as a loopback MCP HTTP
+      // Authorization header (or QUESTDB_CONSOLE_AGENT_TOKEN for Claude Code).
+      secrets: [
+        browserToken,
+        mcpToken,
+        ...(xaiApiKey && xaiApiKey.length >= 8 ? [xaiApiKey] : []),
+      ],
       send: (msg) => {
         if (shuttingDown) return false
         if (msg.type === "agent_status")

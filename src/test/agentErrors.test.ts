@@ -1,14 +1,19 @@
 import * as acp from "@agentclientprotocol/sdk"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   AgentUnusable,
   describeAgentError,
+  needsConnectRestart,
   needsFreshProcess,
   showable,
   toolsFailureIn,
 } from "../agent/agentErrors.js"
 
 describe("agent errors", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
   const launch = (id: string, label: string) => ({
     id,
     label,
@@ -57,6 +62,36 @@ describe("agent errors", () => {
     expect(signedOut).toContain("Sign in with agy")
     expect(keyRejected).toContain(
       "Check your Google AI Studio API key in GEMINI_API_KEY",
+    )
+  })
+
+  it("tells Grok Build and classic Cursor users how to recover from authentication errors", () => {
+    // Given an auth-required error for native Grok Build and classic Cursor launches
+    const error = Object.assign(new Error("Authentication required"), {
+      code: -32000,
+    })
+    vi.stubEnv("XAI_API_KEY", undefined)
+
+    // When describing the error without and with XAI_API_KEY
+    const grokSignedOut = describeAgentError(error, launch("grok", "Grok Build"))
+    vi.stubEnv("XAI_API_KEY", "xai-test-key-12345678")
+    const grokBadKey = describeAgentError(error, launch("grok", "Grok Build"))
+    const classicCursor = describeAgentError(
+      error,
+      launch("cursor", "Grok Build"),
+    )
+
+    // Then each runtime gets exact recovery instructions and bad XAI_API_KEY requires connect restart
+    expect(grokSignedOut).toBe(
+      "Sign in with grok login in your terminal and try again, or export XAI_API_KEY and restart the connect command.",
+    )
+    expect(needsConnectRestart(grokSignedOut)).toBe(false)
+    expect(grokBadKey).toBe(
+      "Check XAI_API_KEY or run grok login, then restart the connect command.",
+    )
+    expect(needsConnectRestart(grokBadKey)).toBe(true)
+    expect(classicCursor).toBe(
+      "Run cursor-agent login in your terminal, then try again.",
     )
   })
 
@@ -173,6 +208,10 @@ describe("agent errors", () => {
     ],
     [
       "Incorrect API key provided: sk-proj-abcdefghijklmnop1234",
+      "Incorrect API key provided: [redacted]",
+    ],
+    [
+      "Incorrect API key provided: xai-abcdefghijklmnop1234",
       "Incorrect API key provided: [redacted]",
     ],
     [

@@ -429,8 +429,9 @@ describe("agentPermissions", () => {
     "mcp_questdb_console_ABCDEF12_run_query",
     "mcp_questdb_console_get_tables",
     "questdb_console_get_tables",
+    "questdb_console__get_tables",
   ])(
-    "grants allow_always to QuestDB tool %s across Claude, Codex, Antigravity, and OpenCode",
+    "grants allow_always to QuestDB tool %s across Claude, Codex, Antigravity, OpenCode, and Grok Build",
     (name) => {
       for (const toolCall of [
         { toolCallId: "t1", name },
@@ -514,8 +515,16 @@ describe("agentPermissions", () => {
       },
     },
     {
-      label: "OpenCode double underscore",
-      toolCall: { toolCallId: "t3", name: "questdb_console__get_tables" },
+      label: "triple underscore separator",
+      toolCall: { toolCallId: "t3", name: "questdb_console___get_tables" },
+    },
+    {
+      label: "unknown double-underscore tool",
+      toolCall: {
+        toolCallId: "t4",
+        name: "questdb_console__backup",
+        kind: "execute" as const,
+      },
     },
     {
       label: "an unknown tool of execute kind",

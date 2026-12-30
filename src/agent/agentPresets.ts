@@ -9,7 +9,7 @@ import {
   statSync,
 } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, isAbsolute, join } from "node:path"
+import { basename, dirname, isAbsolute, join } from "node:path"
 import { promisify } from "node:util"
 import type { Log } from "../types.js"
 import { pathFolders, resolveUserPath } from "../userPaths.js"
@@ -63,7 +63,15 @@ const isWindows = process.platform === "win32"
 const cursorProblem = (output: string): string | null =>
   /^Usage: \S+ acp\b/m.test(output)
     ? null
-    : "Your Cursor CLI is too old to work with the QuestDB Web Console. Update it with `cursor-agent update`, then run the connect command again."
+    : "Your Cursor CLI is too old to work with the QuestDB Web Console. Update it with `cursor-agent update` or install the Grok Build CLI, then run the connect command again."
+
+const CURSOR_ACP_CHECK: CliCheck = {
+  args: ["help", "acp"],
+  problemIn: cursorProblem,
+}
+
+const GROK_VERSION_RE = /^grok\s+v?\d+\./im
+const VERSION_PROBE_TIMEOUT_MS = 3_000
 
 // Before 0.68.0, Gemini CLI still sends a reopened session's old history after
 // it answered session/load, so it would show up in the next reply. 0.68 and
@@ -96,11 +104,10 @@ export const AGENT_PRESETS = {
   },
   codex: { label: "Codex", cli: "codex", args: [], adapterEnv: "CODEX_PATH" },
   cursor: {
-    label: "Cursor",
-    cli: "cursor-agent",
-    args: ["acp"],
-    authMethodId: "cursor_login",
-    check: { args: ["help", "acp"], problemIn: cursorProblem },
+    label: "Grok Build",
+    cli: "grok",
+    args: ["agent", "--no-leader", "stdio"],
+    processPerConversation: true,
   },
   antigravity: { label: "Antigravity", cli: "agy", args: ["acp"] },
   opencode: {
@@ -131,14 +138,17 @@ export class AgentNotRunnable extends Error {
 }
 
 // Preset ids also identify saved conversations. The CLI can use a shorter name.
-export const agentFlag = (id: AgentPresetId): string =>
-  id === "antigravity" ? AGENT_PRESETS.antigravity.cli : id
+export const agentFlag = (id: AgentPresetId): string => {
+  if (id === "antigravity") return AGENT_PRESETS.antigravity.cli
+  if (id === "cursor") return AGENT_PRESETS.cursor.cli
+  return id
+}
 
 export const ALL_AGENT_IDS = Object.keys(AGENT_PRESETS) as AgentPresetId[]
 export const AGENT_FLAGS = ALL_AGENT_IDS.map(agentFlag)
 
-const AGENT_ID_BY_FLAG: ReadonlyMap<string, AgentPresetId> = new Map(
-  ALL_AGENT_IDS.flatMap((id): [string, AgentPresetId][] => {
+const AGENT_ID_BY_FLAG: ReadonlyMap<string, AgentPresetId> = new Map([
+  ...ALL_AGENT_IDS.flatMap((id): [string, AgentPresetId][] => {
     const flag = agentFlag(id)
     return flag === id
       ? [[id, id]]
@@ -147,7 +157,8 @@ const AGENT_ID_BY_FLAG: ReadonlyMap<string, AgentPresetId> = new Map(
           [flag, id],
         ]
   }),
-)
+  ["grok-build", "cursor"],
+])
 
 export const resolveAgentIdFromFlag = (
   value: string,
@@ -164,7 +175,7 @@ export const isAgentPresetId = (value: string): value is AgentPresetId =>
   Object.hasOwn(AGENT_PRESETS, value)
 
 export type AgentChoice =
-  | { kind: "preset"; id: AgentPresetId }
+  | { kind: "preset"; id: AgentPresetId; preferLegacy?: boolean }
   | { kind: "custom"; launch: AgentLaunch }
 
 const executablePaths = (path: string) =>
@@ -229,6 +240,95 @@ export const piAgentDir = (env = process.env, home = homedir()): string =>
     home,
   )
 
+export const grokHome = (env = process.env, home = homedir()): string =>
+  resolveUserPath(
+    env.GROK_HOME?.trim() || join(home, ".grok"),
+    undefined,
+    home,
+  )
+
+const grokBinDir = (env = process.env, home = homedir()): string =>
+  env.GROK_BIN_DIR?.trim()
+    ? resolveUserPath(env.GROK_BIN_DIR.trim(), undefined, home)
+    : join(grokHome(env, home), "bin")
+
+type CursorFamilyCandidate = {
+  path: string
+  grokOnly: boolean
+}
+
+const realpathOrSelf = (path: string): string => {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
+const isGrokBinaryName = (path: string): boolean =>
+  /^grok(?:\.(?:exe|cmd|bat))?$/i.test(basename(path))
+
+// Rank native Grok Build and classic Cursor CLIs by runtime priority rather
+// than folder order, never scanning arbitrary PATH for generic `agent` or
+// desktop editor launchers.
+const findCursorFamilyClis = (
+  preferLegacy: boolean,
+  home = homedir(),
+  env = process.env,
+  cwd?: string,
+): CursorFamilyCandidate[] => {
+  const pathDirs = pathFolders(env.PATH, cwd)
+  const localBin = join(home, ".local", "bin")
+  const grokBin = grokBinDir(env, home)
+  const grokDirs = [...pathDirs, grokBin, localBin]
+  const grokCandidates: CursorFamilyCandidate[] = [
+    ...grokDirs.flatMap((dir) =>
+      executablePaths(join(dir, "grok")).map((path) => ({
+        path,
+        grokOnly: true,
+      })),
+    ),
+    ...executablePaths(join(grokBin, "agent")).map((path) => ({
+      path,
+      grokOnly: grokBin !== localBin,
+    })),
+  ]
+
+  const classicDirs = [...pathDirs, localBin]
+  const classicPaths = classicDirs.flatMap((dir) =>
+    executablePaths(join(dir, "cursor-agent")),
+  )
+  if (isWindows && env.LOCALAPPDATA) {
+    classicPaths.push(
+      ...executablePaths(
+        join(env.LOCALAPPDATA, "cursor-agent", "cursor-agent"),
+      ),
+    )
+  }
+  classicPaths.push(...executablePaths(join(localBin, "agent")))
+  const classicCandidates: CursorFamilyCandidate[] = classicPaths.map(
+    (path) => ({
+      path,
+      grokOnly: false,
+    }),
+  )
+
+  const ordered = preferLegacy
+    ? [...classicCandidates, ...grokCandidates]
+    : [...grokCandidates, ...classicCandidates]
+  const seen = new Set<string>()
+  const found: CursorFamilyCandidate[] = []
+  for (const candidate of ordered) {
+    if (!executable(candidate.path)) continue
+    const key = `${candidate.grokOnly ? "grok" : "any"}:${realpathOrSelf(candidate.path)}`
+    if (seen.has(candidate.path) || seen.has(key)) continue
+    seen.add(candidate.path)
+    seen.add(key)
+    found.push(candidate)
+  }
+  return found
+}
+
 // The Claude adapter spawns its CLI without a shell, which Windows refuses for
 // npm's claude.cmd. Only the claude.exe that the shim runs can be used.
 const CLAUDE_WINDOWS_CLIS = [
@@ -245,6 +345,8 @@ export const findAgentCli = (
   env = process.env,
   cwd?: string,
 ): string | undefined => {
+  if (id === "cursor")
+    return findCursorFamilyClis(false, home, env, cwd)[0]?.path
   const preset = AGENT_PRESETS[id]
   const override = cliOverride(preset, env)
   if (override) return executable(override.path) ? override.path : undefined
@@ -258,8 +360,6 @@ export const findAgentCli = (
   const paths = dirs.flatMap((dir) =>
     names.flatMap((name) => executablePaths(join(dir, name))),
   )
-  if (id === "cursor")
-    paths.push(join(home, ".local", "bin", isWindows ? "agent.exe" : "agent"))
   return paths.find(executable)
 }
 
@@ -354,6 +454,71 @@ const adapterEntry = async (
   return repaired
 }
 
+const probeCliVersion = async (
+  command: string,
+  log: Log,
+): Promise<string | null> => {
+  const shell = needsWindowsShell(command)
+  try {
+    const { stdout, stderr } = await promisify(execFile)(
+      spawnCommandOf({ command, shell }),
+      spawnArgsOf({ args: ["--version"], shell }),
+      { timeout: VERSION_PROBE_TIMEOUT_MS, shell, windowsHide: true },
+    )
+    return `${stdout}${stderr}`
+  } catch (err) {
+    log(
+      "DEBUG",
+      `could not read version of ${command}: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return null
+  }
+}
+
+const resolveCursorFamilyLaunch = async (
+  preferLegacy: boolean,
+  context: ResolveContext,
+): Promise<AgentLaunch> => {
+  const label = AGENT_PRESETS.cursor.label
+  const candidates = findCursorFamilyClis(preferLegacy)
+  for (const { path: cli, grokOnly } of candidates) {
+    const version = await probeCliVersion(cli, context.log)
+    if (version !== null && GROK_VERSION_RE.test(version)) {
+      context.log("INFO", `using installed ${label}: ${cli}`)
+      return {
+        id: "grok",
+        label,
+        command: cli,
+        args: ["agent", "--no-leader", "stdio"],
+        env: {},
+        processPerConversation: true,
+        ...(needsWindowsShell(cli) && { shell: true }),
+      }
+    }
+    if (grokOnly || isGrokBinaryName(cli)) {
+      context.log(
+        "WARN",
+        `skipping ${cli}: it did not identify itself as the ${label} CLI`,
+      )
+      continue
+    }
+    await runCliCheck(cli, CURSOR_ACP_CHECK, context.log)
+    context.log("INFO", `using installed ${label} (classic Cursor CLI): ${cli}`)
+    return {
+      id: "cursor",
+      label,
+      command: cli,
+      args: ["acp"],
+      env: {},
+      authMethodId: "cursor_login",
+      ...(needsWindowsShell(cli) && { shell: true }),
+    }
+  }
+  throw new AgentNotRunnable(
+    `Could not find ${label} (grok or cursor-agent). Make sure its CLI is installed and available on PATH, then run connect again.`,
+  )
+}
+
 export const resolveAgentLaunch = async (
   choice: AgentChoice,
   context: ResolveContext,
@@ -380,6 +545,9 @@ export const resolveAgentLaunch = async (
       processPerConversation: true,
       ...(needsWindowsShell(found) && { shell: true }),
     }
+  }
+  if (choice.id === "cursor") {
+    return resolveCursorFamilyLaunch(Boolean(choice.preferLegacy), context)
   }
   const preset: AgentPreset = AGENT_PRESETS[choice.id]
   const cli = findAgentCli(choice.id)

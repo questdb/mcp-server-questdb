@@ -1,4 +1,4 @@
-import { writeFileSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import * as acp from "@agentclientprotocol/sdk"
 import { describe, expect, it, onTestFinished, vi } from "vitest"
@@ -157,6 +157,129 @@ describe("AgentChat", () => {
       (msg): msg is AgentStatusMessage => msg.type === "agent_status",
     )
     expect(statuses.at(-1)?.error).toMatch(/in your terminal and sign in/)
+  })
+
+  it("handles Grok Build auth precedence: cached login skips authenticate, unlisted xai.api_key authenticates, and signed-out fails fast", async () => {
+    // Given 3 Grok Build configurations
+    const folder = newFolder()
+    const defaultAuthLog = join(folder, "default-auth.log")
+    const apiKeyAuthLog = join(folder, "apikey-auth.log")
+    const signedOutAuthLog = join(folder, "signedout-auth.log")
+
+    // Case 1: active cached login (_meta.defaultAuthMethodId) wins even with XAI_API_KEY present
+    const cached = await startChat({
+      launch: {
+        id: "grok",
+        label: "Grok Build",
+        env: {
+          FAKE_AGENT_AUTH_METHOD: "xai.api_key",
+          FAKE_AGENT_ADVERTISED_AUTH_METHODS: "grok.com",
+          FAKE_AGENT_DEFAULT_AUTH_METHOD: "grok.com",
+          FAKE_AGENT_AUTH_LOG_FILE: defaultAuthLog,
+          XAI_API_KEY: "xai-test-key-12345678",
+        },
+      },
+    })
+    // Case 2: no default auth + XAI_API_KEY calls unlisted xai.api_key and succeeds
+    const apiKey = await startChat({
+      launch: {
+        id: "grok",
+        label: "Grok Build",
+        env: {
+          FAKE_AGENT_AUTH_METHOD: "xai.api_key",
+          FAKE_AGENT_ADVERTISED_AUTH_METHODS: "grok.com",
+          FAKE_AGENT_DEFAULT_AUTH_METHOD: "",
+          FAKE_AGENT_AUTH_LOG_FILE: apiKeyAuthLog,
+          XAI_API_KEY: "xai-test-key-12345678",
+        },
+      },
+    })
+    // Case 3: signed out with no XAI_API_KEY skips grok.com and fails fast with -32000
+    vi.stubEnv("XAI_API_KEY", undefined)
+    onTestFinished(() => void vi.unstubAllEnvs())
+    const signedOut = await startChat({
+      launch: {
+        id: "grok",
+        label: "Grok Build",
+        env: {
+          FAKE_AGENT_AUTH_METHOD: "grok.com",
+          FAKE_AGENT_ADVERTISED_AUTH_METHODS: "grok.com",
+          FAKE_AGENT_DEFAULT_AUTH_METHOD: "",
+          FAKE_AGENT_AUTH_LOG_FILE: signedOutAuthLog,
+        },
+      },
+    })
+
+    // When prompting the authenticated runs and waiting for the signed-out run to error
+    prompt(cached.chat, "c1", "hello")
+    prompt(apiKey.chat, "c1", "hello")
+    await waitFor(cached.outbox, turnEnd("c1"))
+    await waitFor(apiKey.outbox, turnEnd("c1"))
+    const signedOutError = await waitFor(signedOut.outbox, isError)
+
+    // Then cached login never called authenticate, apiKey called unlisted xai.api_key, and signed-out failed fast
+    expect(replyText(cached.outbox, "c1")).toBe("echo:hello")
+    expect(existsSync(defaultAuthLog)).toBe(false)
+    expect(replyText(apiKey.outbox, "c1")).toBe("echo:hello")
+    expect(readFileSync(apiKeyAuthLog, "utf8").trim()).toBe("xai.api_key")
+    expect(existsSync(signedOutAuthLog)).toBe(false)
+    expect(signedOutError.error).toBe(
+      "Sign in with grok login in your terminal and try again, or export XAI_API_KEY and restart the connect command.",
+    )
+  })
+
+  it("rethrows auth failures from session/resume without overwriting the saved session, while falling back on missing sessions", async () => {
+    // Given a saved session on disk
+    const first = await startChat({ launch: { id: "grok", label: "Grok Build" } })
+    prompt(first.chat, "c1", "hello")
+    await waitFor(first.outbox, turnEnd("c1"))
+    const saved = await first.store.get("c1")
+    expect(saved).toBeDefined()
+    await first.chat.stop()
+
+    // When session/resume fails with -32000 auth error
+    vi.stubEnv("XAI_API_KEY", undefined)
+    onTestFinished(() => void vi.unstubAllEnvs())
+    const authFail = await startChat({
+      storePath: first.storePath,
+      launch: {
+        id: "grok",
+        label: "Grok Build",
+        env: { FAKE_AGENT_RESUME_ERROR: "auth" },
+      },
+    })
+    await waitFor(authFail.outbox, isReady)
+    prompt(authFail.chat, "c1", "resume me")
+    const authEnd = await waitFor(authFail.outbox, turnEnd("c1"))
+
+    // Then the turn fails with sign-in instructions and keeps the saved session intact
+    expect(authEnd.result).toEqual({
+      outcome: "failed",
+      error:
+        "Sign in with grok login in your terminal and try again, or export XAI_API_KEY and restart the connect command.",
+    })
+    expect(await authFail.store.get("c1")).toEqual(saved)
+    await authFail.chat.stop()
+
+    // When session/resume fails with a missing-session error (-32603 FS_NOT_FOUND)
+    const missing = await startChat({
+      storePath: first.storePath,
+      launch: {
+        id: "grok",
+        label: "Grok Build",
+        env: { FAKE_AGENT_RESUME_ERROR: "not_found" },
+      },
+    })
+    await waitFor(missing.outbox, isReady)
+    prompt(missing.chat, "c1", "fresh session")
+    const missingEnd = await waitFor(missing.outbox, turnEnd("c1"))
+
+    // Then it falls back to session/new and updates the stored mapping
+    expect(missingEnd.result.outcome).toBe("completed")
+    expect(replyText(missing.outbox, "c1")).toBe("echo:fresh session")
+    expect((await missing.store.get("c1"))?.sessionId).not.toBe(
+      saved?.sessionId,
+    )
   })
 })
 

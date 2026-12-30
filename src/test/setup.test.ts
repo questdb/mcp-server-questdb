@@ -1,4 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { access } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -6,7 +12,11 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { parseCli } from "../cli.js"
 import { ALL_AGENT_IDS } from "../agent/agentPresets.js"
 import { buildAgents, BRIDGE_PACKAGE_SPEC } from "../setup/agents.js"
-import { resolveConfigPath, writeAgentEntry } from "../setup/applyConfig.js"
+import {
+  detectInstalledAgents,
+  resolveConfigPath,
+  writeAgentEntry,
+} from "../setup/applyConfig.js"
 import { agentFlagOf, setupLabelOf } from "../setup/runSetup.js"
 import type { ExecFn, ExecResult } from "../setup/codexCli.js"
 import {
@@ -710,8 +720,34 @@ describe("writeAgentEntry — JSON files", () => {
 describe("agentFlagOf", () => {
   it("names the one agent set up, so connect has nothing to ask", () => {
     expect(agentFlagOf(["codex"])).toBe(" --agent codex")
+    expect(agentFlagOf(["cursor"])).toBe(" --agent grok")
     expect(agentFlagOf(["antigravity"])).toBe(" --agent agy")
     expect(agentFlagOf(["claude"])).toBe(" --agent claude")
     expect(agentFlagOf(["codex", "gemini"])).toBe("")
+  })
+})
+
+describe("detectInstalledAgents — Grok Build", () => {
+  it("detects Grok Build from GROK_HOME even without ~/.cursor", async () => {
+    // Given an empty home with only GROK_HOME present
+    const home = makeTempDir()
+    const customGrokHome = join(home, "custom-grok")
+    mkdirSync(customGrokHome, { recursive: true })
+    vi.stubEnv("HOME", home)
+    vi.stubEnv("USERPROFILE", home)
+    vi.stubEnv("PATH", "")
+    vi.stubEnv("GROK_HOME", customGrokHome)
+    vi.stubEnv("GROK_BIN_DIR", undefined)
+    vi.stubEnv("LOCALAPPDATA", undefined)
+
+    // When detecting installed agents
+    const detected = await detectInstalledAgents(buildAgents())
+
+    // Then the cursor (Grok Build) preset is detected while keeping ~/.cursor/mcp.json as its JSON config path
+    expect(detected.has("cursor")).toBe(true)
+    expect(buildAgents().cursor.displayName).toBe("Grok Build")
+    expect(buildAgents().cursor.configPaths).toEqual([
+      join(home, ".cursor", "mcp.json"),
+    ])
   })
 })
