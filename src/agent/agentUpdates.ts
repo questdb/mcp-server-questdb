@@ -5,7 +5,6 @@ import type {
   AgentToolContent,
   AgentUpdate,
 } from "../agentProtocol.js"
-import { redactKnownSecrets } from "../redactSecrets.js"
 import { contentMarkdown } from "./agentContent.js"
 import { showable } from "./agentErrors.js"
 
@@ -17,12 +16,9 @@ const NOTICE_SEVERITIES: ReadonlySet<string> = new Set([
 
 const showableNotice = (
   update: Extract<acp.SessionUpdate, { sessionUpdate: "notice" }>,
-  secrets?: readonly string[],
 ): Extract<AgentUpdate, { kind: "notice" }> | null => {
-  const title = showable(update.title, secrets)
-  const description = update.description
-    ? showable(update.description, secrets)
-    : ""
+  const title = showable(update.title)
+  const description = update.description ? showable(update.description) : ""
   if (!title && !description) return null
   return {
     kind: "notice",
@@ -37,10 +33,13 @@ const showableNotice = (
 // What the console gets of each session update. Every kind ACP defines is
 // listed: one added to ACP fails to compile here until it is handled or
 // dropped on purpose.
+// Chat updates carry model output and tool activity, never bridge tokens
+// (browserToken never leaves the bridge and mcpToken is sent only as a
+// loopback MCP HTTP header on session setup, not to the model), so secret
+// redaction stays at log, stderr, and error boundaries.
 export const toAgentUpdate = (
   update: acp.SessionUpdate,
   agentId?: string,
-  secrets?: readonly string[],
 ): AgentUpdate | null => {
   switch (update.sessionUpdate) {
     case "agent_message_chunk": {
@@ -50,7 +49,7 @@ export const toAgentUpdate = (
         : {
             kind: "message_chunk",
             messageId: update.messageId ?? null,
-            text: redactKnownSecrets(text, secrets),
+            text,
           }
     }
     case "agent_thought_chunk":
@@ -65,30 +64,27 @@ export const toAgentUpdate = (
       return update.content.type === "text"
         ? {
             kind: "thought_chunk",
-            text: redactKnownSecrets(update.content.text, secrets),
+            text: update.content.text,
           }
         : null
     case "tool_call":
       return {
         kind: "tool_call",
         toolCallId: update.toolCallId,
-        title: redactKnownSecrets(update.title, secrets),
+        title: update.title,
         name: update.name ?? null,
         toolKind: update.kind ?? null,
         status: update.status ?? null,
-        content: toolContentOf(update.content, secrets),
+        content: toolContentOf(update.content),
       }
     case "tool_call_update":
       return {
         kind: "tool_call_update",
         toolCallId: update.toolCallId,
-        title:
-          update.title == null
-            ? null
-            : redactKnownSecrets(update.title, secrets),
+        title: update.title ?? null,
         status: update.status ?? null,
-        error: update.status === "failed" ? failureOf(update, secrets) : null,
-        content: toolContentOf(update.content, secrets),
+        error: update.status === "failed" ? failureOf(update) : null,
+        content: toolContentOf(update.content),
       }
     case "usage_update":
       // Agents report cost each their own way, some per model call, some
@@ -98,12 +94,12 @@ export const toAgentUpdate = (
       return {
         kind: "plan",
         entries: update.entries.map(({ content, status }) => ({
-          content: redactKnownSecrets(content, secrets),
+          content,
           status,
         })),
       }
     case "notice":
-      return showableNotice(update, secrets)
+      return showableNotice(update)
     // Dropped on purpose:
     // - user_message_chunk: the user's own message, replayed when a session
     //   is reopened;
@@ -178,7 +174,6 @@ const cut = (text: string, limit: number): string =>
 // call showed.
 const toolContentOf = (
   content: acp.ToolCallContent[] | null | undefined,
-  secrets?: readonly string[],
 ): AgentToolContent[] | null => {
   if (!content) return null
   const shown: AgentToolContent[] = []
@@ -197,15 +192,12 @@ const toolContentOf = (
           : {
               type: "diff",
               path: item.path,
-              oldText:
-                item.oldText == null
-                  ? null
-                  : redactKnownSecrets(item.oldText, secrets),
-              newText: redactKnownSecrets(item.newText, secrets),
+              oldText: item.oldText ?? null,
+              newText: item.newText,
             },
       )
     } else if (item.type === "content" && item.content.type === "text") {
-      const text = redactKnownSecrets(unfenced(item.content.text.trim()), secrets)
+      const text = unfenced(item.content.text.trim())
       if (text.trim())
         shown.push({ type: "text", text: cut(text, MAX_TOOL_OUTPUT_CHARS) })
     }
@@ -216,10 +208,7 @@ const toolContentOf = (
 const FAILURE_LIMIT = 500
 
 // What a failed tool call reported: its text output, else its raw output.
-const failureOf = (
-  update: acp.ToolCallUpdate,
-  secrets?: readonly string[],
-): string | null => {
+const failureOf = (update: acp.ToolCallUpdate): string | null => {
   const text = (update.content ?? [])
     .map((item) =>
       item.type === "content" && item.content.type === "text"
@@ -234,7 +223,7 @@ const failureOf = (
       : update.rawOutput == null
         ? ""
         : JSON.stringify(update.rawOutput)
-  const failure = redactKnownSecrets(text || raw.trim(), secrets)
+  const failure = text || raw.trim()
   if (!failure) return null
   return failure.length > FAILURE_LIMIT
     ? `${failure.slice(0, FAILURE_LIMIT - 1)}…`

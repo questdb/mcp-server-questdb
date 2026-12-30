@@ -180,7 +180,7 @@ export const elicitationContentOf = (
   // properties or the __proto__ setter.
   const content = new Map<string, acp.ElicitationContentValue>()
   for (const [id, property] of propertiesOf(schema)) {
-    const values = answerValues(answers, id)
+    const values = answerValues(answers, id, isChoice(property))
     if (!values.length) continue
     switch (property.type) {
       case "array":

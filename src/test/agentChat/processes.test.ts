@@ -751,107 +751,6 @@ describe("AgentChat with a process per conversation", () => {
     })
   })
 
-  it("redacts bridge tokens split across streamed message and thought chunks without losing normal prefixes", async () => {
-    // Given a chat configured with live browser and MCP bridge tokens
-    const browserToken = "browserSecretToken_01"
-    const mcpToken = "mcpSecretToken_02+x"
-    const mcpEncoded = encodeURIComponent(mcpToken)
-    useAgent(
-      agentThat(async ({ client, params }) => {
-        const send = (update: acp.SessionUpdate) =>
-          client.notify("session/update", { sessionId: params.sessionId, update })
-        const thought = (text: string) =>
-          send({
-            sessionUpdate: "agent_thought_chunk",
-            content: { type: "text", text },
-          })
-        const message = (text: string) =>
-          send({
-            sessionUpdate: "agent_message_chunk",
-            messageId: "m1",
-            content: { type: "text", text },
-          })
-
-        // Thought stream with split mcpToken and a trailing false-prefix "m" before tool_call
-        await thought("Checking header mcp")
-        await thought("SecretTo")
-        await thought("ken_02+x with m")
-        await send({
-          sessionUpdate: "tool_call",
-          toolCallId: "t1",
-          title: "inspect",
-        })
-
-        // Reply stream with split browserToken, split URL-encoded mcpToken across usage_update,
-        // and trailing false-prefix characters flushed before tool_call and turn_end
-        await message("Tokens: ")
-        for (const char of browserToken) await message(char)
-        await message(" and ")
-        await message(mcpEncoded.slice(0, 10))
-        await send({ sessionUpdate: "usage_update", used: 50, size: 1_000 })
-        await message(mcpEncoded.slice(10))
-        await message(" prefix b")
-        await send({
-          sessionUpdate: "tool_call",
-          toolCallId: "t2",
-          title: "finish",
-        })
-        await message(" done m")
-        return { stopReason: "end_turn" }
-      }),
-    )
-    const { chat, outbox } = await startChat({
-      secrets: [browserToken, mcpToken],
-    })
-    await waitFor(outbox, isReady)
-
-    // When the turn runs
-    prompt(chat, "c1", "stream-secrets")
-    await waitFor(outbox, turnEnd("c1"))
-
-    // Then neither token leaks anywhere in outbound frames, no empty text frames are sent,
-    // and held false prefixes flush in order before tool calls and turn end
-    const serialized = JSON.stringify(outbox)
-    expect(serialized).not.toContain(browserToken)
-    expect(serialized).not.toContain(mcpToken)
-    expect(serialized).not.toContain(mcpEncoded)
-
-    const updates = outbox.flatMap((msg) =>
-      msg.type === "agent_update" && msg.update.kind !== "dispatched"
-        ? [msg.update]
-        : [],
-    )
-    expect(
-      updates.some(
-        (update) =>
-          (update.kind === "message_chunk" ||
-            update.kind === "thought_chunk") &&
-          update.text === "",
-      ),
-    ).toBe(false)
-
-    const timeline: string[] = []
-    for (const update of updates) {
-      if (update.kind === "thought_chunk" || update.kind === "message_chunk") {
-        const prefix = `${update.kind}:`
-        if (timeline.at(-1)?.startsWith(prefix)) {
-          timeline[timeline.length - 1] += update.text
-        } else {
-          timeline.push(`${prefix}${update.text}`)
-        }
-      } else if (update.kind === "tool_call") {
-        timeline.push(`tool_call:${update.toolCallId}`)
-      }
-    }
-    expect(timeline).toEqual([
-      "thought_chunk:Checking header [redacted] with m",
-      "tool_call:t1",
-      "message_chunk:Tokens: [redacted] and [redacted] prefix b",
-      "tool_call:t2",
-      "message_chunk: done m",
-    ])
-  })
-
   it("recovers perConversation agent from error when a prompt sent during restart() is cancelled", async () => {
     // Given a per-conversation agent that enters error state after an auth failure in c1
     const { chat, outbox } = await startChat({
@@ -894,5 +793,117 @@ describe("AgentChat with a process per conversation", () => {
       expect(latest?.state).toBe("ready")
       expect(latest?.error).toBeNull()
     })
+  })
+
+  it("leaves starting state when a perConversation spare warm process exits while a reopened session is live", async () => {
+    // Given a per-conversation agent with a saved session for c1 from an earlier run
+    const first = await startChat({ launch: { processPerConversation: true } })
+    await waitFor(first.outbox, isReady)
+    prompt(first.chat, "c1", "save session")
+    await waitFor(first.outbox, turnEnd("c1"))
+    await first.chat.stop()
+
+    // When a second bridge starts, c1 reopens while starting after its prompt is stopped,
+    // and the replacement spare warm process exits during session/new (after initialize)
+    const pidFile = join(newFolder(), "pids")
+    let offerCount = 0
+    let killedSpare = false
+    const second = await startChat({
+      storePath: first.storePath,
+      launch: {
+        processPerConversation: true,
+        env: {
+          FAKE_AGENT_PID_FILE: pidFile,
+          FAKE_AGENT_START_DELAY_MS: "200",
+        },
+      },
+      onMcpServerOffered: () => {
+        offerCount++
+        if (offerCount === 2) {
+          killedSpare = true
+          process.kill(pidsIn(pidFile).at(-1)!, "SIGKILL")
+        }
+      },
+    })
+    const statuses = () =>
+      second.outbox.filter(
+        (msg): msg is AgentStatusMessage => msg.type === "agent_status",
+      )
+    await vi.waitFor(() => expect(pidsIn(pidFile)).toHaveLength(1))
+    expect(statuses().at(-1)?.state).toBe("starting")
+    prompt(second.chat, "c1", "reopen while starting")
+    await vi.waitFor(() => expect(pidsIn(pidFile)).toHaveLength(2))
+    stopTurn(second.chat, "c1")
+    await waitFor(second.outbox, turnEnd("c1"))
+
+    // Then after the spare warm process exits during session/new, AgentChat leaves starting and reports ready
+    await vi.waitFor(() => expect(killedSpare).toBe(true), { timeout: 2_000 })
+    await vi.waitFor(
+      () => {
+        const latest = statuses().at(-1)
+        expect(latest?.state).toBe("ready")
+        expect(latest?.error).toBeNull()
+      },
+      { timeout: 2_000 },
+    )
+  })
+
+  it("discards claimed warm session and route on abandonNewChat without poisoning toolsState", async () => {
+    // Given a shared-process agent whose first warm session is slow to open
+    let sessionOpens = 0
+    let releaseFirst = () => {}
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const firstClient: { current: acp.AgentContext | null } = { current: null }
+    useAgent(
+      acp
+        .agent()
+        .onRequest("initialize", () => ({
+          protocolVersion: acp.PROTOCOL_VERSION,
+        }))
+        .onRequest("session/new", async ({ client }) => {
+          sessionOpens++
+          const id = `s-${sessionOpens}`
+          if (sessionOpens === 1) {
+            firstClient.current = client
+            await firstGate
+          }
+          return { sessionId: id }
+        })
+        .onRequest("session/prompt", () => ({ stopReason: "end_turn" })),
+    )
+    const offered: string[] = []
+    const { chat, outbox } = await startChat({
+      onMcpServerOffered: (_chat, route) => offered.push(route),
+    })
+
+    // When a new chat claims warm1 while starting and is stopped before warm1 resolves
+    prompt(chat, "c1", "cancelled first")
+    await vi.waitFor(() =>
+      expect(chat.routeOf(offered[0])?.conversationId).toBe("c1"),
+    )
+    stopTurn(chat, "c1")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then warm1's route is cleaned up, warm2 reaches ready, and a late tools-failure
+    // notice for abandoned s-1 does not poison toolsState
+    await waitFor(outbox, isReady)
+    expect(chat.routeOf(offered[0])).toBeNull()
+    releaseFirst()
+    await firstClient.current?.notify("session/update", {
+      sessionId: "s-1",
+      update: {
+        sessionUpdate: "notice",
+        severity: "error",
+        title: "MCP server questdb_console failed to start",
+      },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(chat.toolsState).not.toBe("failed")
+    const statuses = outbox.filter(
+      (msg): msg is AgentStatusMessage => msg.type === "agent_status",
+    )
+    expect(statuses.at(-1)?.state).toBe("ready")
   })
 })

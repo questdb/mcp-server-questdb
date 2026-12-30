@@ -195,4 +195,41 @@ describe("agent questions", () => {
     // Then it returns null so the bridge cancels the unrenderable form
     expect(fields).toBeNull()
   })
+
+  it("preserves empty and whitespace-only choice option values while still rejecting blank text", () => {
+    // Given choice options with empty and tab values alongside a required text field
+    const schema = {
+      type: "object" as const,
+      properties: {
+        delimiter: {
+          type: "string" as const,
+          oneOf: [
+            { const: "\t", title: "Tab" },
+            { const: "", title: "None" },
+          ],
+        },
+        prefixes: {
+          type: "array" as const,
+          items: {
+            anyOf: [
+              { const: "", title: "None" },
+              { const: " ", title: "Space" },
+            ],
+          },
+        },
+        note: { type: "string" as const },
+      },
+      required: ["delimiter", "prefixes", "note"],
+    }
+    const fields = questionFieldsOf(schema) ?? []
+    const answers = { delimiter: "", prefixes: ["", "\t"], note: "   " }
+
+    // When validating answers and building ACP elicitation content
+    const errors = fields.map((field) => questionAnswerError(field, answers))
+    const content = elicitationContentOf(schema, answers)
+
+    // Then choice fields accept blank option values while text still requires non-whitespace
+    expect(errors).toEqual([null, null, "This question requires an answer."])
+    expect(content).toEqual({ delimiter: "", prefixes: ["", "\t"] })
+  })
 })

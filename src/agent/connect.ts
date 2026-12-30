@@ -333,6 +333,10 @@ export const runConnect = async (
         headers: [{ name: "Authorization", value: authorization }],
       }),
       store,
+      // Bridge tokens are never shared with the model: browserToken stays in
+      // the bridge, and mcpToken goes only to the agent process as a loopback
+      // MCP HTTP Authorization header during session setup. Redact them only
+      // at log, stderr, and error boundaries.
       secrets: [browserToken, mcpToken],
       send: (msg) => {
         if (shuttingDown) return false
