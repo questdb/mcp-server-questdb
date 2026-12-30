@@ -586,6 +586,158 @@ describe("runConnect", () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it("registers trimmed XAI_API_KEY in logger and AgentChat secrets across logs, stderr, and failed tool updates", async () => {
+    // Given runConnect with an exported XAI_API_KEY that does not match KNOWN_KEYS regex prefixes
+    const dir = mkdtempSync(join(tmpdir(), "connect-xai-redact-"))
+    const pidFile = join(dir, "agent.pids")
+    const logFile = join(dir, "connect.log")
+    const rawKey = "dummy-secret-placeholder-12345"
+    vi.stubEnv("QUESTDB_MCP_SERVER_HOME", dir)
+    vi.stubEnv("LOG_LEVEL", "DEBUG")
+    vi.stubEnv("LOG_PATH", logFile)
+    vi.stubEnv("XAI_API_KEY", `  ${rawKey}  `)
+
+    const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const
+    const before = new Map(
+      signals.map((sig) => [sig, new Set(process.listeners(sig))]),
+    )
+    const added = (sig: (typeof signals)[number]) =>
+      process.listeners(sig).filter((fn) => !before.get(sig)!.has(fn))
+
+    let capturedSession: BridgeSession | null = null
+    let capturedToken = ""
+    vi.spyOn(sessionStore, "findFreePort").mockResolvedValue(43_218)
+    vi.spyOn(wsServer, "startWsServer").mockImplementation((cfg) => {
+      capturedSession = cfg.session
+      capturedToken = cfg.token
+      return Promise.resolve({ stop: () => Promise.resolve() })
+    })
+    vi.spyOn(mcpHttpServer, "startQuestdbMcpHttpServer").mockResolvedValue({
+      urlFor: (route: string) => `http://127.0.0.1:43219/${route}`,
+      stop: () => Promise.resolve(),
+    })
+
+    let resolveExit!: (code: number | undefined) => void
+    const exited = new Promise<number | undefined>((r) => (resolveExit = r))
+    vi.spyOn(process, "exit").mockImplementation(((code?: number) =>
+      resolveExit(code)) as never)
+
+    const readPids = (): number[] =>
+      existsSync(pidFile)
+        ? readFileSync(pidFile, "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map(Number)
+        : []
+
+    try {
+      const logger = new Logger({ stderrLevel: "ERROR" })
+      await runConnect(
+        {
+          agent: {
+            kind: "custom",
+            launch: {
+              id: "custom-xai-redact",
+              label: "Fake Agent",
+              command: process.execPath,
+              args: [FAKE_AGENT],
+              env: { FAKE_AGENT_PID_FILE: pidFile },
+            },
+          },
+          workspace: dir,
+          consoleUrl: "http://localhost:9000",
+          isDefaultConsoleUrl: false,
+          pinnedPort: null,
+          openBrowser: false,
+        },
+        logger,
+      )
+
+      // When logging directly and running a turn whose agent echoes XAI_API_KEY to stderr and a failed tool_call_update
+      logger.log("INFO", `direct log: ${rawKey}`)
+      const session = capturedSession!
+      const received: AnyMessage[] = []
+      session.attachBrowser({
+        send: (msg) => {
+          received.push(msg)
+          return true
+        },
+        close: () => undefined,
+        terminate: () => undefined,
+      })
+      session.handleMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "hello",
+        token: capturedToken,
+        userAgent: "test",
+        expectedBridgeVersion: MCP_BRIDGE_VERSION,
+        consoleOrigin: "http://localhost:9000",
+        tools: [],
+        permissions: { grantSchemaAccess: true, read: true, write: false },
+      })
+      await vi.waitFor(() => {
+        expect(
+          received.some(
+            (m) => m.type === "agent_status" && m.state === "ready",
+          ),
+        ).toBe(true)
+      })
+      session.handleMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_prompt",
+        conversationId: "c1",
+        turnId: "t-redact",
+        prompt: [{ type: "text", text: "failtool" }],
+      })
+      await vi.waitFor(() => {
+        expect(
+          received.some(
+            (m) =>
+              m.type === "agent_turn_end" &&
+              m.turnId === "t-redact" &&
+              m.result.outcome === "completed",
+          ),
+        ).toBe(true)
+      })
+
+      const sigterm = added("SIGTERM")
+      expect(sigterm).toHaveLength(1)
+      ;(sigterm[0] as () => void)()
+      await expect(exited).resolves.toBe(0)
+
+      // Then logger lines, agent stderr, and failed tool updates all redact the key
+      const activeLogFile = logger.getFilePath()
+      expect(activeLogFile).not.toBeNull()
+      const logText = readFileSync(activeLogFile!, "utf8")
+      expect(logText).toContain("direct log: [redacted]")
+      expect(logText).toContain("[agent] stderr leak: [redacted]")
+      expect(logText).not.toContain(rawKey)
+
+      const failedTool = received.find(
+        (m) =>
+          m.type === "agent_update" &&
+          m.update.kind === "tool_call_update" &&
+          m.update.status === "failed",
+      )
+      expect(failedTool).toBeDefined()
+      expect(JSON.stringify(failedTool)).toContain("[redacted]")
+      expect(JSON.stringify(failedTool)).not.toContain(rawKey)
+    } finally {
+      for (const sig of signals) {
+        for (const fn of added(sig)) process.removeListener(sig, fn)
+      }
+      for (const pid of readPids()) {
+        try {
+          process.kill(process.platform === "win32" ? pid : -pid, "SIGKILL")
+        } catch {
+          /* already exited */
+        }
+      }
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe("runConnect startup cleanup", () => {

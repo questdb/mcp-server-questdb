@@ -35,7 +35,7 @@ afterEach(() => {
 })
 
 describe("choosing the agent connect runs", () => {
-  it("finds runnable CLIs on PATH or in a user bin directory, including fresh installs", () => {
+  it("finds runnable CLIs on PATH or in a user bin directory, including fresh installs", async () => {
     const home = homeWith(".gemini", ".local/bin", "tools")
     const windows = process.platform === "win32"
     for (const file of [
@@ -44,20 +44,44 @@ describe("choosing the agent connect runs", () => {
     ]) {
       writeFileSync(file, "", { mode: 0o755 })
     }
-    expect([...installedAgents(home, { PATH: join(home, "tools") })]).toEqual([
-      "claude",
-      "codex",
-    ])
+    expect([
+      ...(await installedAgents(home, { PATH: join(home, "tools") })),
+    ]).toEqual(["claude", "codex"])
   })
 
   it.skipIf(process.platform === "win32")(
     "ignores non-executable files and stale config folders",
-    () => {
+    async () => {
       const home = homeWith(".codex", "bin")
       const file = join(home, "bin", "codex")
       writeFileSync(file, "")
       chmodSync(file, 0o644)
-      expect(installedAgents(home, { PATH: join(home, "bin") }).size).toBe(0)
+      expect(
+        (await installedAgents(home, { PATH: join(home, "bin") })).size,
+      ).toBe(0)
+    },
+  )
+
+  it.skipIf(process.platform === "win32")(
+    "does not mark Grok Build installed for an unrelated grok binary on PATH",
+    async () => {
+      // Given an unrelated executable named `grok` on PATH
+      const home = homeWith("bin")
+      const unrelated = join(home, "bin", "grok")
+      writeFileSync(unrelated, '#!/bin/sh\necho "grok-log-parser 0.9.0"\n')
+      chmodSync(unrelated, 0o755)
+
+      // When checking installed agents
+      const found = await installedAgents(home, { PATH: join(home, "bin") })
+
+      // Then Grok Build is not falsely reported as installed
+      expect(found.has("cursor")).toBe(false)
+
+      // When replaced with a real Grok Build CLI
+      writeFileSync(unrelated, '#!/bin/sh\necho "grok 1.0.122 (6601fc1d2a9d)"\n')
+      chmodSync(unrelated, 0o755)
+      const foundReal = await installedAgents(home, { PATH: join(home, "bin") })
+      expect(foundReal.has("cursor")).toBe(true)
     },
   )
 

@@ -158,21 +158,36 @@ describe("the Grok Build / Cursor preset", () => {
   it.skipIf(process.platform === "win32")(
     "honors GROK_HOME and GROK_BIN_DIR when discovering native Grok Build",
     async () => {
-      // Given Grok Build installed under a custom GROK_BIN_DIR
+      // Given Grok Build installed under custom GROK_HOME/bin and later overridden by GROK_BIN_DIR
       const home = emptyHome()
-      const customBin = join(home, "custom-grok-bin")
+      const customHome = join(home, "custom-grok-home")
+      const homeBinCmd = installGrok(join(customHome, "bin"))
       vi.stubEnv("PATH", "")
-      vi.stubEnv("GROK_BIN_DIR", customBin)
-      const command = installGrok(customBin)
+      vi.stubEnv("GROK_HOME", customHome)
 
-      // When resolving the preset
-      const resolved = await resolveCursor()
+      // When resolving with GROK_HOME alone
+      const fromGrokHome = await resolveCursor()
 
-      // Then it finds the binary in GROK_BIN_DIR
-      expect(resolved).toMatchObject({
+      // Then it finds <GROK_HOME>/bin/grok
+      expect(fromGrokHome).toMatchObject({
         id: "grok",
         label: "Grok Build",
-        command,
+        command: homeBinCmd,
+        args: ["agent", "--no-leader", "stdio"],
+        processPerConversation: true,
+      })
+
+      // When GROK_BIN_DIR is also set
+      const customBin = join(home, "custom-grok-bin")
+      const binDirCmd = installGrok(customBin)
+      vi.stubEnv("GROK_BIN_DIR", customBin)
+      const fromBinDir = await resolveCursor()
+
+      // Then GROK_BIN_DIR takes precedence over GROK_HOME/bin
+      expect(fromBinDir).toMatchObject({
+        id: "grok",
+        label: "Grok Build",
+        command: binDirCmd,
         args: ["agent", "--no-leader", "stdio"],
         processPerConversation: true,
       })

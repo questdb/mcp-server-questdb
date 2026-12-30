@@ -6,7 +6,7 @@ import {
   ALL_AGENT_IDS,
   installedFirst,
   AGENT_PRESETS,
-  findAgentCli,
+  hasAgentCli,
   isAgentPresetId,
   type AgentPresetId,
 } from "./agentPresets.js"
@@ -16,15 +16,17 @@ import { lastAgentPath } from "./bridgeHome.js"
 // `connect` without --agent asks which agent to run. Agents the user already
 // uses come first, and the last choice is preselected, so it is one Enter.
 
-export const installedAgents = (
+export const installedAgents = async (
   home: string = homedir(),
   env: NodeJS.ProcessEnv = process.env,
-): Set<AgentPresetId> =>
-  new Set(
-    ALL_AGENT_IDS.filter((id) =>
-      findAgentCli(id, home, env),
+): Promise<Set<AgentPresetId>> => {
+  const found = await Promise.all(
+    ALL_AGENT_IDS.map(async (id) =>
+      (await hasAgentCli(id, home, env)) ? id : null,
     ),
   )
+  return new Set(found.filter((id): id is AgentPresetId => id !== null))
+}
 
 export type AgentOption = {
   id: AgentPresetId
@@ -99,6 +101,6 @@ export const agentQuestionOf = (
 export const askForAgent = async (): Promise<AgentPresetId> => {
   const { select } = await import("@inquirer/prompts")
   return select<AgentPresetId>(
-    agentQuestionOf(installedAgents(), await readLastAgent()),
+    agentQuestionOf(await installedAgents(), await readLastAgent()),
   )
 }

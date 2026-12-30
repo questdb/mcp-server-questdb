@@ -750,4 +750,31 @@ describe("detectInstalledAgents — Grok Build", () => {
       join(home, ".cursor", "mcp.json"),
     ])
   })
+
+  it.skipIf(process.platform === "win32")(
+    "ignores an unrelated grok binary on PATH during setup detection",
+    async () => {
+      // Given a clean home with an unrelated `grok` binary on PATH and no ~/.grok or ~/.cursor
+      const home = makeTempDir()
+      const bin = join(home, "bin")
+      mkdirSync(bin, { recursive: true })
+      writeFileSync(
+        join(bin, "grok"),
+        '#!/bin/sh\necho "grok-log-parser 0.9.0"\n',
+        { mode: 0o755 },
+      )
+      vi.stubEnv("HOME", home)
+      vi.stubEnv("USERPROFILE", home)
+      vi.stubEnv("PATH", bin)
+      vi.stubEnv("GROK_HOME", join(home, ".grok"))
+      vi.stubEnv("GROK_BIN_DIR", undefined)
+      vi.stubEnv("LOCALAPPDATA", undefined)
+
+      // When detecting installed agents
+      const detected = await detectInstalledAgents(buildAgents())
+
+      // Then Grok Build is not preselected in setup
+      expect(detected.has("cursor")).toBe(false)
+    },
+  )
 })

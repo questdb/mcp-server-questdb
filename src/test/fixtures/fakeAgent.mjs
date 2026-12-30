@@ -337,6 +337,36 @@ const app = acp
     }
 
     if (prompt.startsWith("throw:")) throw new Error(prompt.slice(6))
+    if (prompt === "failtool") {
+      const secret = (process.env.XAI_API_KEY ?? "").trim()
+      process.stderr.write(`stderr leak: ${secret}\n`)
+      await client.notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "fail-1",
+          title: `Failed ${secret}`,
+          kind: "execute",
+          status: "in_progress",
+        },
+      })
+      await client.notify("session/update", {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "fail-1",
+          title: `Failed ${secret}`,
+          status: "failed",
+          content: [
+            {
+              type: "content",
+              content: { type: "text", text: `output ${secret}` },
+            },
+          ],
+        },
+      })
+      return { stopReason: "end_turn" }
+    }
     if (prompt.includes("auth")) {
       throw acp.RequestError.authRequired()
     }

@@ -1,7 +1,7 @@
 import { access, mkdir } from "node:fs/promises"
 import { dirname } from "node:path"
 import { isDeepStrictEqual } from "node:util"
-import { findAgentCli } from "../agent/agentPresets.js"
+import { hasAgentCli } from "../agent/agentPresets.js"
 import type { AgentConfig, AgentId, BridgeEnv } from "./agents.js"
 import { SERVER_NAME, SETUP_VARIABLES } from "./agents.js"
 import {
@@ -56,7 +56,7 @@ export const detectInstalledAgents = async (
 ): Promise<Set<AgentId>> => {
   const detected = new Set<AgentId>()
   for (const agent of Object.values(agents)) {
-    if (findAgentCli(agent.id)) {
+    if (await hasAgentCli(agent.id)) {
       detected.add(agent.id)
       continue
     }

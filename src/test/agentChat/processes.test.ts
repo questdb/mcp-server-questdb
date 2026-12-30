@@ -159,77 +159,135 @@ describe("AgentChat", () => {
     expect(statuses.at(-1)?.error).toMatch(/in your terminal and sign in/)
   })
 
-  it("handles Grok Build auth precedence: cached login skips authenticate, unlisted xai.api_key authenticates, and signed-out fails fast", async () => {
-    // Given 3 Grok Build configurations
-    const folder = newFolder()
-    const defaultAuthLog = join(folder, "default-auth.log")
-    const apiKeyAuthLog = join(folder, "apikey-auth.log")
-    const signedOutAuthLog = join(folder, "signedout-auth.log")
-
-    // Case 1: active cached login (_meta.defaultAuthMethodId) wins even with XAI_API_KEY present
-    const cached = await startChat({
+  it("skips authenticate for Grok Build when cached login is active even with process.env.XAI_API_KEY set", async () => {
+    // Given an active cached Grok login alongside exported process.env.XAI_API_KEY
+    const authLog = join(newFolder(), "default-auth.log")
+    vi.stubEnv("XAI_API_KEY", "xai-test-key-12345678")
+    onTestFinished(() => void vi.unstubAllEnvs())
+    const { chat, outbox } = await startChat({
       launch: {
         id: "grok",
         label: "Grok Build",
+        processPerConversation: true,
         env: {
           FAKE_AGENT_AUTH_METHOD: "xai.api_key",
           FAKE_AGENT_ADVERTISED_AUTH_METHODS: "grok.com",
           FAKE_AGENT_DEFAULT_AUTH_METHOD: "grok.com",
-          FAKE_AGENT_AUTH_LOG_FILE: defaultAuthLog,
-          XAI_API_KEY: "xai-test-key-12345678",
+          FAKE_AGENT_AUTH_LOG_FILE: authLog,
         },
       },
     })
-    // Case 2: no default auth + XAI_API_KEY calls unlisted xai.api_key and succeeds
-    const apiKey = await startChat({
+
+    // When prompting Grok Build
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then the cached login succeeds without calling authenticate
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+    expect(existsSync(authLog)).toBe(false)
+  })
+
+  it("authenticates Grok Build with unlisted xai.api_key from inherited process.env.XAI_API_KEY", async () => {
+    // Given a production Grok Build launch (no XAI_API_KEY in launch.env) and inherited process.env.XAI_API_KEY
+    const authLog = join(newFolder(), "apikey-auth.log")
+    vi.stubEnv("XAI_API_KEY", "xai-test-key-12345678")
+    onTestFinished(() => void vi.unstubAllEnvs())
+    const { chat, outbox } = await startChat({
       launch: {
         id: "grok",
         label: "Grok Build",
+        processPerConversation: true,
         env: {
           FAKE_AGENT_AUTH_METHOD: "xai.api_key",
           FAKE_AGENT_ADVERTISED_AUTH_METHODS: "grok.com",
           FAKE_AGENT_DEFAULT_AUTH_METHOD: "",
-          FAKE_AGENT_AUTH_LOG_FILE: apiKeyAuthLog,
-          XAI_API_KEY: "xai-test-key-12345678",
+          FAKE_AGENT_AUTH_LOG_FILE: authLog,
         },
       },
     })
-    // Case 3: signed out with no XAI_API_KEY skips grok.com and fails fast with -32000
-    vi.stubEnv("XAI_API_KEY", undefined)
+
+    // When prompting Grok Build
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+
+    // Then authenticate("xai.api_key") runs and the turn succeeds
+    expect(replyText(outbox, "c1")).toBe("echo:hello")
+    expect(readFileSync(authLog, "utf8").trim()).toBe("xai.api_key")
+  })
+
+  it("reports GROK_API_KEY_ERROR and ends the child process when Grok Build rejects process.env.XAI_API_KEY", async () => {
+    // Given a Grok Build process that rejects xai.api_key authentication
+    const folder = newFolder()
+    const pidFile = join(folder, "pids")
+    const authLog = join(folder, "rejected-auth.log")
+    vi.stubEnv("XAI_API_KEY", "xai-test-key-12345678")
     onTestFinished(() => void vi.unstubAllEnvs())
-    const signedOut = await startChat({
+    const { outbox } = await startChat({
       launch: {
         id: "grok",
         label: "Grok Build",
+        processPerConversation: true,
+        env: {
+          FAKE_AGENT_AUTH_METHOD: "xai.api_key",
+          FAKE_AGENT_ADVERTISED_AUTH_METHODS: "grok.com",
+          FAKE_AGENT_DEFAULT_AUTH_METHOD: "",
+          FAKE_AGENT_AUTH_REJECTS: "1",
+          FAKE_AGENT_AUTH_LOG_FILE: authLog,
+          FAKE_AGENT_PID_FILE: pidFile,
+        },
+      },
+    })
+
+    // When warm startup fails on rejected xai.api_key
+    const errored = await waitFor(outbox, isError)
+    const [pid] = pidsIn(pidFile)
+    await vi.waitFor(
+      () => {
+        if (pid === undefined || isRunning(pid)) throw new Error("running")
+      },
+      { timeout: 10_000 },
+    )
+
+    // Then authenticate("xai.api_key") was attempted, the error points to XAI_API_KEY/grok login, and the child exited
+    expect(readFileSync(authLog, "utf8").trim()).toBe("xai.api_key")
+    expect(errored.error).toBe(
+      "Check XAI_API_KEY or run grok login, then restart the connect command.",
+    )
+  })
+
+  it("fails fast without invoking grok.com OAuth when Grok Build is signed out and XAI_API_KEY is unset", async () => {
+    // Given Grok Build with no active login and no XAI_API_KEY
+    const authLog = join(newFolder(), "signedout-auth.log")
+    vi.stubEnv("XAI_API_KEY", undefined)
+    onTestFinished(() => void vi.unstubAllEnvs())
+    const { outbox } = await startChat({
+      launch: {
+        id: "grok",
+        label: "Grok Build",
+        processPerConversation: true,
         env: {
           FAKE_AGENT_AUTH_METHOD: "grok.com",
           FAKE_AGENT_ADVERTISED_AUTH_METHODS: "grok.com",
           FAKE_AGENT_DEFAULT_AUTH_METHOD: "",
-          FAKE_AGENT_AUTH_LOG_FILE: signedOutAuthLog,
+          FAKE_AGENT_AUTH_LOG_FILE: authLog,
         },
       },
     })
 
-    // When prompting the authenticated runs and waiting for the signed-out run to error
-    prompt(cached.chat, "c1", "hello")
-    prompt(apiKey.chat, "c1", "hello")
-    await waitFor(cached.outbox, turnEnd("c1"))
-    await waitFor(apiKey.outbox, turnEnd("c1"))
-    const signedOutError = await waitFor(signedOut.outbox, isError)
+    // When warm startup opens a session
+    const signedOutError = await waitFor(outbox, isError)
 
-    // Then cached login never called authenticate, apiKey called unlisted xai.api_key, and signed-out failed fast
-    expect(replyText(cached.outbox, "c1")).toBe("echo:hello")
-    expect(existsSync(defaultAuthLog)).toBe(false)
-    expect(replyText(apiKey.outbox, "c1")).toBe("echo:hello")
-    expect(readFileSync(apiKeyAuthLog, "utf8").trim()).toBe("xai.api_key")
-    expect(existsSync(signedOutAuthLog)).toBe(false)
+    // Then authenticate is skipped and session/new fails fast with sign-in guidance
+    expect(existsSync(authLog)).toBe(false)
     expect(signedOutError.error).toBe(
       "Sign in with grok login in your terminal and try again, or export XAI_API_KEY and restart the connect command.",
     )
   })
 
   it("rethrows auth failures from session/resume without overwriting the saved session, while falling back on missing sessions", async () => {
-    // Given a saved session on disk
+    // Given a saved session on disk with ambient XAI_API_KEY cleared
+    vi.stubEnv("XAI_API_KEY", undefined)
+    onTestFinished(() => void vi.unstubAllEnvs())
     const first = await startChat({ launch: { id: "grok", label: "Grok Build" } })
     prompt(first.chat, "c1", "hello")
     await waitFor(first.outbox, turnEnd("c1"))
@@ -238,8 +296,6 @@ describe("AgentChat", () => {
     await first.chat.stop()
 
     // When session/resume fails with -32000 auth error
-    vi.stubEnv("XAI_API_KEY", undefined)
-    onTestFinished(() => void vi.unstubAllEnvs())
     const authFail = await startChat({
       storePath: first.storePath,
       launch: {

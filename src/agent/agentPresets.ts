@@ -363,6 +363,26 @@ export const findAgentCli = (
   return paths.find(executable)
 }
 
+export const hasAgentCli = async (
+  id: AgentPresetId,
+  home = homedir(),
+  env = process.env,
+  cwd?: string,
+): Promise<boolean> => {
+  if (id !== "cursor") return Boolean(findAgentCli(id, home, env, cwd))
+  for (const { path: cli, grokOnly } of findCursorFamilyClis(
+    false,
+    home,
+    env,
+    cwd,
+  )) {
+    if (!grokOnly && !isGrokBinaryName(cli)) return true
+    const version = await probeCliVersion(cli, () => {})
+    if (version !== null && GROK_VERSION_RE.test(version)) return true
+  }
+  return false
+}
+
 // Pi's standalone installer uses a launcher outside the SDK package.
 const piPackageFor = (cli: string): string => {
   if (process.env.PI_ACP_PI_PACKAGE_DIR)
