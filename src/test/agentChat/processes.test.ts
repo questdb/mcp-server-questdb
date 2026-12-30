@@ -906,4 +906,36 @@ describe("AgentChat with a process per conversation", () => {
     )
     expect(statuses.at(-1)?.state).toBe("ready")
   })
+
+  it("releases a perConversation process on abandonNewChat when warm is null so follow-up turns run on a fresh route", async () => {
+    // Given a per-conversation agent where c1 already claimed the warm session
+    const pidFile = join(newFolder(), "pids")
+    const offered: string[] = []
+    const { chat, outbox } = await startChat({
+      launch: {
+        processPerConversation: true,
+        env: { FAKE_AGENT_PID_FILE: pidFile, FAKE_AGENT_START_DELAY_MS: "150" },
+      },
+      onMcpServerOffered: (_chat, route) => offered.push(route),
+    })
+    await waitFor(outbox, isReady)
+    prompt(chat, "c1", "claim warm")
+    await waitFor(outbox, turnEnd("c1"))
+    expect(pidsIn(pidFile)).toHaveLength(1)
+
+    // When a second new conversation c2 starts its own process and is stopped while session/new is in flight
+    prompt(chat, "c2", "first")
+    await vi.waitFor(() => expect(pidsIn(pidFile)).toHaveLength(2))
+    const abandonedPid = pidsIn(pidFile)[1]
+    stopTurn(chat, "c2")
+    await waitFor(outbox, turnEnd("c2"))
+
+    // Then abandonNewChat disposes c2's unused process, and a later prompt in c2 succeeds on a fresh process and route
+    await vi.waitFor(() => expect(isRunning(abandonedPid)).toBe(false))
+    outbox.length = 0
+    prompt(chat, "c2", "second")
+    await waitFor(outbox, turnEnd("c2"))
+    expect(pidsIn(pidFile)).toHaveLength(3)
+    expect(replyText(outbox, "c2")).toBe("echo:second")
+  })
 })

@@ -5,6 +5,7 @@ import type {
   AgentToolContent,
   AgentUpdate,
 } from "../agentProtocol.js"
+import { redactKnownSecrets } from "../redactSecrets.js"
 import { contentMarkdown } from "./agentContent.js"
 import { showable } from "./agentErrors.js"
 
@@ -16,9 +17,12 @@ const NOTICE_SEVERITIES: ReadonlySet<string> = new Set([
 
 const showableNotice = (
   update: Extract<acp.SessionUpdate, { sessionUpdate: "notice" }>,
+  secrets?: readonly string[],
 ): Extract<AgentUpdate, { kind: "notice" }> | null => {
-  const title = showable(update.title)
-  const description = update.description ? showable(update.description) : ""
+  const title = showable(update.title, secrets)
+  const description = update.description
+    ? showable(update.description, secrets)
+    : ""
   if (!title && !description) return null
   return {
     kind: "notice",
@@ -33,13 +37,15 @@ const showableNotice = (
 // What the console gets of each session update. Every kind ACP defines is
 // listed: one added to ACP fails to compile here until it is handled or
 // dropped on purpose.
-// Chat updates carry model output and tool activity, never bridge tokens
-// (browserToken never leaves the bridge and mcpToken is sent only as a
-// loopback MCP HTTP header on session setup, not to the model), so secret
-// redaction stays at log, stderr, and error boundaries.
+// Chat content (messages, thoughts, tool inputs, diffs, plans) is not scrubbed
+// because bridge tokens are never placed in model prompts (browserToken stays
+// in the bridge; mcpToken is passed only to the agent process for loopback MCP
+// auth, or via QUESTDB_CONSOLE_AGENT_TOKEN for Claude Code). Non-streaming
+// notice and failed-tool error boundaries still redact known secrets.
 export const toAgentUpdate = (
   update: acp.SessionUpdate,
   agentId?: string,
+  secrets?: readonly string[],
 ): AgentUpdate | null => {
   switch (update.sessionUpdate) {
     case "agent_message_chunk": {
@@ -83,7 +89,7 @@ export const toAgentUpdate = (
         toolCallId: update.toolCallId,
         title: update.title ?? null,
         status: update.status ?? null,
-        error: update.status === "failed" ? failureOf(update) : null,
+        error: update.status === "failed" ? failureOf(update, secrets) : null,
         content: toolContentOf(update.content),
       }
     case "usage_update":
@@ -99,7 +105,7 @@ export const toAgentUpdate = (
         })),
       }
     case "notice":
-      return showableNotice(update)
+      return showableNotice(update, secrets)
     // Dropped on purpose:
     // - user_message_chunk: the user's own message, replayed when a session
     //   is reopened;
@@ -208,7 +214,10 @@ const toolContentOf = (
 const FAILURE_LIMIT = 500
 
 // What a failed tool call reported: its text output, else its raw output.
-const failureOf = (update: acp.ToolCallUpdate): string | null => {
+const failureOf = (
+  update: acp.ToolCallUpdate,
+  secrets?: readonly string[],
+): string | null => {
   const text = (update.content ?? [])
     .map((item) =>
       item.type === "content" && item.content.type === "text"
@@ -223,7 +232,7 @@ const failureOf = (update: acp.ToolCallUpdate): string | null => {
       : update.rawOutput == null
         ? ""
         : JSON.stringify(update.rawOutput)
-  const failure = text || raw.trim()
+  const failure = redactKnownSecrets(text || raw.trim(), secrets)
   if (!failure) return null
   return failure.length > FAILURE_LIMIT
     ? `${failure.slice(0, FAILURE_LIMIT - 1)}…`

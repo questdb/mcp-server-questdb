@@ -107,10 +107,11 @@ type AgentChatConfig = {
   store: AgentSessionStore
   send: (msg: AgentOutboundMessage) => boolean
   log: Log
-  // Bridge tokens redacted from agent stderr and error strings only.
-  // browserToken never leaves the bridge and mcpToken is sent only as a
-  // loopback MCP HTTP Authorization header during session setup (never in
-  // model prompts), so chat updates, questions, and status frames are not
+  // Bridge tokens redacted at agent stderr, error, and notice boundaries.
+  // browserToken never leaves the bridge and mcpToken is passed only to the
+  // agent process as a loopback MCP Authorization header (or
+  // QUESTDB_CONSOLE_AGENT_TOKEN for Claude Code), never in model prompts, so
+  // streamed chat text, thoughts, tool inputs, diffs, and plans are not
   // scrubbed.
   secrets?: readonly string[]
   maxBufferedBytes?: number
@@ -1119,7 +1120,12 @@ export class AgentChat implements AgentChannel {
     if (!forNewChat) return
     this.openings.delete(conversationId)
     if (forNewChat.warm) this.discardWarm(forNewChat.warm)
-    if (!this.sessions.has(conversationId)) {
+    if (forNewChat.ownsProcess) {
+      void this.processes.release(conversationId)
+    } else if (
+      !this.processes.perConversation &&
+      !this.sessions.has(conversationId)
+    ) {
       const route =
         forNewChat.route ?? this.routeByConversation.get(conversationId)
       if (route) {
@@ -1129,7 +1135,6 @@ export class AgentChat implements AgentChannel {
         this.routes.delete(route)
       }
     }
-    if (forNewChat.ownsProcess) void this.processes.release(conversationId)
     this.replaceWarmSession()
   }
 
@@ -1157,7 +1162,7 @@ export class AgentChat implements AgentChannel {
         : null
     if (isNew) {
       current().forNewChat = {
-        ownsProcess: perConversation && warm !== null,
+        ownsProcess: perConversation,
         warm,
         route: warm?.route ?? null,
       }
@@ -1921,7 +1926,11 @@ export class AgentChat implements AgentChannel {
     const session = this.sessions.get(conversationId)
     let notice: AgentUpdate | null = null
     if (notification.update.sessionUpdate === "notice") {
-      notice = toAgentUpdate(notification.update, this.config.launch.id)
+      notice = toAgentUpdate(
+        notification.update,
+        this.config.launch.id,
+        this.config.secrets,
+      )
       if (notice?.kind !== "notice") return
       this.config.log(
         notice.severity === "info" ? "INFO" : "WARN",
@@ -1953,6 +1962,7 @@ export class AgentChat implements AgentChannel {
           ? { ...sent, sessionUpdate: "tool_call_update" }
           : sent,
         this.config.launch.id,
+        this.config.secrets,
       )
     if (!parsed) return
     let update = parsed
