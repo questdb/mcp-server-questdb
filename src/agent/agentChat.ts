@@ -52,6 +52,7 @@ import {
 import {
   AgentUnusable,
   describeAgentError,
+  needsConnectRestart,
   needsFreshProcess,
   showable,
   toolsFailureIn,
@@ -757,10 +758,13 @@ export class AgentChat implements AgentChannel {
 
   private sendStatus(): void {
     if (this.stopped) return
+    const restartConnect =
+      this.status.state === "error" && needsConnectRestart(this.status.error)
     this.deliver({
       v: MCP_BRIDGE_VERSION,
       type: "agent_status",
       ...this.status,
+      ...(restartConnect ? { needsConnectRestart: true } : {}),
       config: this.newConversationConfig(),
       conversationConfigs: Object.fromEntries(
         [...this.sessions]

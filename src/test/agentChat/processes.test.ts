@@ -254,6 +254,31 @@ describe("AgentChat", () => {
     expect(errored.error).toBe(
       "Check XAI_API_KEY or run grok login, then restart the connect command.",
     )
+    expect(errored.needsConnectRestart).toBe(true)
+  })
+
+  it("sets needsConnectRestart on Antigravity gemini-api-key auth failures", async () => {
+    // Given an Antigravity launch using GEMINI_API_KEY whose auth fails
+    const { outbox } = await startChat({
+      launch: {
+        id: "antigravity",
+        label: "Antigravity",
+        authMethodId: "gemini-api-key",
+        env: {
+          FAKE_AGENT_AUTH_METHOD: "gemini-api-key",
+          FAKE_AGENT_AUTH_REJECTS: "1",
+        },
+      },
+    })
+
+    // When warm startup fails on rejected gemini-api-key
+    const errored = await waitFor(outbox, isError)
+
+    // Then the status marks the error as requiring a connect restart
+    expect(errored.error).toBe(
+      "Check your Google AI Studio API key in GEMINI_API_KEY, then restart the connect command.",
+    )
+    expect(errored.needsConnectRestart).toBe(true)
   })
 
   it("fails fast without invoking grok.com OAuth when Grok Build is signed out and XAI_API_KEY is unset", async () => {
@@ -283,6 +308,7 @@ describe("AgentChat", () => {
     expect(signedOutError.error).toBe(
       "Sign in with grok login in your terminal and try again, or export XAI_API_KEY and restart the connect command.",
     )
+    expect(signedOutError.needsConnectRestart).toBeUndefined()
   })
 
   it("rethrows auth failures from session/resume without overwriting the saved session, while falling back on missing sessions", async () => {
