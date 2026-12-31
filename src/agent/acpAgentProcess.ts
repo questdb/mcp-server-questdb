@@ -574,6 +574,12 @@ export class AcpAgentProcess {
     await this.stop()
   }
 
+  async whenSettled(): Promise<void> {
+    while (this.pendingStops.size > 0) {
+      await Promise.all([...this.pendingStops])
+    }
+  }
+
   private authenticate(
     agent: acp.ClientContext,
     initialized: acp.InitializeResponse,
@@ -691,10 +697,32 @@ export class AcpAgentProcess {
     // Without its connection the agent is gone, also while its process has not
     // exited. It can still say why it ends, so it gets a moment to exit.
     connection.signal.addEventListener("abort", () => {
+      const graceEnd = new Promise<void>((resolve) => {
+        const onDone = (): void => {
+          clearTimeout(timer)
+          child.off("exit", onDone)
+          child.off("error", onDone)
+          resolve()
+        }
+        const timer = setTimeout(() => {
+          child.off("exit", onDone)
+          child.off("error", onDone)
+          if (this.running?.child === child) {
+            void this.endRunning().finally(resolve)
+          } else {
+            resolve()
+          }
+        }, this.stopGraceMs)
+        timer.unref()
+        if (hasExited(child)) {
+          onDone()
+        } else {
+          child.once("exit", onDone)
+          child.once("error", onDone)
+        }
+      })
+      void this.trackStop(graceEnd)
       reportExit()
-      setTimeout(() => {
-        if (this.running?.child === child) void this.endRunning()
-      }, this.stopGraceMs).unref()
     })
     log(
       "INFO",

@@ -39,6 +39,9 @@ export class AgentProcesses {
   // In-flight teardowns from stopAll() and retireExtra() so shutdown always
   // waits for every evicted or concurrent stop to finish exiting.
   private readonly pendingStops = new Set<Promise<void>>()
+  // Recently exited per-conversation or spare processes whose orphan-group or
+  // post-abort grace teardown is still settling, so stopAll can end them too.
+  private readonly retiring = new Set<AcpAgentProcess>()
 
   constructor(private readonly config: AgentProcessesConfig) {
     this.shared = config.launch.processPerConversation ? null : this.create()
@@ -74,13 +77,15 @@ export class AgentProcesses {
 
   async stopAll({ dispose = true }: { dispose?: boolean } = {}): Promise<void> {
     if (dispose) this.stopped = true
-    const all = [
+    const all = new Set([
       ...(this.shared ? [this.shared] : []),
       ...(this.spare ? [this.spare] : []),
       ...this.byConversation.values(),
-    ]
+      ...this.retiring,
+    ])
     this.spare = null
     this.byConversation.clear()
+    this.retiring.clear()
     for (const agentProcess of all) {
       const shouldDispose = this.stopped || agentProcess !== this.shared
       void this.trackStop(
@@ -88,6 +93,13 @@ export class AgentProcesses {
       )
     }
     await Promise.all([...this.pendingStops])
+  }
+
+  private trackRetiring(agentProcess: AcpAgentProcess): void {
+    this.retiring.add(agentProcess)
+    void agentProcess.whenSettled().finally(() => {
+      this.retiring.delete(agentProcess)
+    })
   }
 
   private trackStop(stopping: Promise<void>): Promise<void> {
@@ -110,11 +122,13 @@ export class AgentProcesses {
           if (this.shared) return handlers.onExit(generation)
           if (this.spare === agentProcess) {
             this.spare = null
+            this.trackRetiring(agentProcess)
             return handlers.onExit(generation)
           }
           for (const [conversationId, owned] of this.byConversation) {
             if (owned === agentProcess) {
               this.byConversation.delete(conversationId)
+              this.trackRetiring(agentProcess)
               this.config.onRetired(conversationId)
             }
           }

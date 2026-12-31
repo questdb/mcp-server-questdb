@@ -858,6 +858,30 @@ describe("AgentChat with a process per conversation", () => {
     expect(isRunning(afterPids[MAX_CONVERSATION_PROCESSES])).toBe(true)
   })
 
+  it("terminates a post-abort per-conversation child during stop() even after onExit retired its slot", async () => {
+    // Given a per-conversation agent that closes stdout while staying alive past stdin EOF
+    const pidFile = join(newFolder(), "pids")
+    const { chat, outbox } = await startChat({
+      launch: {
+        processPerConversation: true,
+        env: { FAKE_AGENT_PID_FILE: pidFile },
+      },
+    })
+    prompt(chat, "c1", "hello")
+    await waitFor(outbox, turnEnd("c1"))
+    const [childPid] = pidsIn(pidFile)
+    expect(isRunning(childPid)).toBe(true)
+
+    // When stdout aborts so onExit retires c1's slot while the child stays alive, then chat.stop() runs immediately
+    prompt(chat, "c1", "drop-stdout")
+    await vi.waitFor(() => expect(configOf(outbox, "c1")).toBeUndefined())
+    expect(isRunning(childPid)).toBe(true)
+    await chat.stop()
+
+    // Then stop() terminated the retired child before resolving
+    expect(isRunning(childPid)).toBe(false)
+  })
+
   it("retires the warm process and route instead of adopting them when reopening a saved chat", async () => {
     // Given a conversation with a saved session from an earlier run
     const first = await startChat({ launch: { processPerConversation: true } })

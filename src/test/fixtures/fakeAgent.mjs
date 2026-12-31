@@ -38,7 +38,7 @@
 //                                answers session/new
 //   FAKE_AGENT_START_DELAY_MS  — waits this long before it reads `initialize`
 //   FAKE_AGENT_PID_FILE        — appends its process id to this file
-import { appendFileSync, existsSync } from "node:fs"
+import { appendFileSync, closeSync, existsSync } from "node:fs"
 import { Readable, Writable } from "node:stream"
 import * as acp from "@agentclientprotocol/sdk"
 
@@ -592,6 +592,11 @@ const app = acp
         text(sessionId, `model:${sessionModel}`),
       )
       return { stopReason: "end_turn" }
+    }
+    if (prompt === "drop-stdout") {
+      setInterval(() => {}, 10_000)
+      closeSync(1)
+      return new Promise(() => {})
     }
     if (prompt.includes("tool")) {
       const result = await callQuestdbTool(mcpServersOf(sessionId)[0])
