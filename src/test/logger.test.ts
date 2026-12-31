@@ -3,6 +3,7 @@ import {
   chmodSync,
   closeSync,
   constants,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -290,6 +291,34 @@ describe.skipIf(process.platform === "win32")(
         expect.stringContaining(`log file ${livePath} write failed`),
         "[INFO] after-replace",
       ])
+    })
+
+    it("rejects a hard-linked LOG_PATH at startup without writing to or chmodding the target", () => {
+      // Given a LOG_PATH hard link pointing to a loose regular file
+      const target = join(dir, "target.txt")
+      writeFileSync(target, "untouched")
+      chmodSync(target, 0o644)
+      const hardLink = join(dir, "hardlink.log")
+      linkSync(target, hardLink)
+      vi.stubEnv("LOG_PATH", hardLink)
+
+      // When the logger initializes and writes a log entry
+      const logger = new Logger()
+      logger.log("INFO", "via-hardlink-fallback")
+
+      // Then target content and mode stay unchanged and logging falls back to bridgeHome/logs
+      expect(readFileSync(target, "utf8")).toBe("untouched")
+      expect(statSync(target).mode & 0o777).toBe(0o644)
+      const fallbackPath = logger.getFilePath()
+      expect(fallbackPath).not.toBeNull()
+      expect(fallbackPath).not.toBe(hardLink)
+      expect(dirname(fallbackPath!)).toBe(join(dir, "home", "logs"))
+      expect(readFileSync(fallbackPath!, "utf8")).toContain(
+        "[INFO] via-hardlink-fallback",
+      )
+      expect(stderrLines()).toContainEqual(
+        expect.stringContaining("must not be a hard link"),
+      )
     })
 
     it("rejects a FIFO LOG_PATH without blocking and refuses non-regular files", () => {

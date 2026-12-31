@@ -169,6 +169,28 @@ describe("agent permissions", () => {
       optionId: "once",
       changesMachine: false,
     },
+    {
+      label: "non-QuestDB primary name with conflicting QuestDB _meta.toolName",
+      toolCall: {
+        name: "Bash",
+        kind: "execute" as const,
+        _meta: { toolName: "mcp__questdb_console__get_tables" },
+      },
+      isQuestdb: false,
+      optionId: "once",
+      changesMachine: true,
+    },
+    {
+      label: "blank primary name falling back to QuestDB _meta.toolName",
+      toolCall: {
+        name: "   ",
+        kind: "read" as const,
+        _meta: { toolName: "mcp__questdb_console__get_tables" },
+      },
+      isQuestdb: true,
+      optionId: "always",
+      changesMachine: false,
+    },
   ])(
     "classifies $label fail-closed",
     ({ toolCall, isQuestdb, optionId, changesMachine }) => {

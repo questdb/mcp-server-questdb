@@ -112,8 +112,12 @@ export class AgentProcesses {
             this.spare = null
             return handlers.onExit(generation)
           }
-          for (const [conversationId, owned] of this.byConversation)
-            if (owned === agentProcess) this.config.onRetired(conversationId)
+          for (const [conversationId, owned] of this.byConversation) {
+            if (owned === agentProcess) {
+              this.byConversation.delete(conversationId)
+              this.config.onRetired(conversationId)
+            }
+          }
         },
       },
       log,

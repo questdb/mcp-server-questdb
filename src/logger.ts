@@ -9,10 +9,11 @@ import {
   mkdirSync,
   openSync,
   readdirSync,
+  realpathSync,
   unlinkSync,
   writeSync,
 } from "node:fs"
-import { dirname, join as joinPath, resolve } from "node:path"
+import { basename, dirname, join as joinPath, resolve } from "node:path"
 import { bridgeHome } from "./agent/bridgeHome.js"
 import { redactSecretVariants, secretVariantsOf } from "./redactSecrets.js"
 import type { Log, LogLevel } from "./types.js"
@@ -205,11 +206,15 @@ export class Logger {
   }
 
   private openVerifiedLogFile(path: string): number {
-    if (typeof constants.O_NOFOLLOW !== "number") {
+    const lacksNoFollow = typeof constants.O_NOFOLLOW !== "number"
+    let preOpenStat: ReturnType<typeof lstatSync> | null = null
+    if (lacksNoFollow) {
       try {
-        if (lstatSync(path).isSymbolicLink()) {
+        const stat = lstatSync(path, { bigint: true })
+        if (stat.isSymbolicLink()) {
           throw new Error(`log path ${path} must not be a symbolic link`)
         }
+        preOpenStat = stat
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err
       }
@@ -219,6 +224,31 @@ export class Logger {
       const stats = fstatSync(fd)
       if (!stats.isFile()) {
         throw new Error(`log path ${path} is not a regular file`)
+      }
+      if (stats.nlink > 1) {
+        throw new Error(`log path ${path} must not be a hard link`)
+      }
+      if (lacksNoFollow) {
+        const openBig = fstatSync(fd, { bigint: true })
+        const canonicalParent = realpathSync(dirname(path))
+        const expectedPath = joinPath(canonicalParent, basename(path))
+        const postLstat = lstatSync(expectedPath, { bigint: true })
+        const resolvedPath = realpathSync(expectedPath)
+        const pathChanged =
+          process.platform === "win32"
+            ? resolvedPath.toLowerCase() !== expectedPath.toLowerCase()
+            : resolvedPath !== expectedPath
+        if (
+          postLstat.isSymbolicLink() ||
+          postLstat.dev !== openBig.dev ||
+          postLstat.ino !== openBig.ino ||
+          (preOpenStat !== null &&
+            (preOpenStat.dev !== openBig.dev ||
+              preOpenStat.ino !== openBig.ino)) ||
+          pathChanged
+        ) {
+          throw new Error(`log path ${path} changed during open`)
+        }
       }
       if (process.platform !== "win32") {
         const uid = process.getuid?.()
@@ -230,6 +260,7 @@ export class Logger {
           const post = fstatSync(fd)
           if (
             !post.isFile() ||
+            post.nlink > 1 ||
             (uid !== undefined && post.uid !== uid) ||
             (post.mode & 0o777) !== LOG_FILE_MODE
           ) {

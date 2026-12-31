@@ -223,6 +223,10 @@ export const runConnect = async (
   onAgentResolved: () => Promise<void> = async () => {},
 ): Promise<void> => {
   const { log } = logger
+  const browserToken = generateToken()
+  const providerSecrets = inheritedProviderSecrets()
+  logger.addSecret(browserToken)
+  for (const secret of providerSecrets) logger.addSecret(secret)
 
   const resolveLaunch = async () => {
     try {
@@ -255,10 +259,6 @@ export const runConnect = async (
       ? await resolveLaunch()
       : null
 
-  const browserToken = generateToken()
-  const providerSecrets = inheritedProviderSecrets()
-  logger.addSecret(browserToken)
-  for (const secret of providerSecrets) logger.addSecret(secret)
   let port = 0
 
   const session = new BridgeSession({

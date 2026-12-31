@@ -820,6 +820,44 @@ describe("AgentChat with a process per conversation", () => {
     expect(chat.routeOf(route)).toMatchObject({ conversationId: "c1" })
   })
 
+  it("releases an exited per-conversation slot so opening another chat does not evict live idle chats", async () => {
+    // Given MAX_CONVERSATION_PROCESSES live conversations with per-conversation processes
+    const pidFile = join(newFolder(), "pids")
+    const { chat, outbox } = await startChat({
+      launch: {
+        processPerConversation: true,
+        env: { FAKE_AGENT_PID_FILE: pidFile },
+      },
+    })
+    for (let i = 1; i <= MAX_CONVERSATION_PROCESSES; i++) {
+      prompt(chat, `c${i}`, "hello")
+      await waitFor(outbox, turnEnd(`c${i}`))
+    }
+    const beforePids = pidsIn(pidFile)
+    expect(beforePids).toHaveLength(MAX_CONVERSATION_PROCESSES)
+
+    // When the newest conversation's child process exits unexpectedly and a new chat opens
+    const deadPid = beforePids[MAX_CONVERSATION_PROCESSES - 1]
+    process.kill(deadPid, "SIGKILL")
+    await vi.waitFor(() => {
+      expect(isRunning(deadPid)).toBe(false)
+      expect(
+        configOf(outbox, `c${MAX_CONVERSATION_PROCESSES}`),
+      ).toBeUndefined()
+    })
+    const nextChat = `c${MAX_CONVERSATION_PROCESSES + 1}`
+    prompt(chat, nextChat, "hello")
+    await waitFor(outbox, turnEnd(nextChat))
+
+    // Then the oldest live idle chats stay running without premature eviction
+    const afterPids = pidsIn(pidFile)
+    expect(afterPids).toHaveLength(MAX_CONVERSATION_PROCESSES + 1)
+    expect(
+      beforePids.slice(0, MAX_CONVERSATION_PROCESSES - 1).map(isRunning),
+    ).toEqual(Array(MAX_CONVERSATION_PROCESSES - 1).fill(true))
+    expect(isRunning(afterPids[MAX_CONVERSATION_PROCESSES])).toBe(true)
+  })
+
   it("retires the warm process and route instead of adopting them when reopening a saved chat", async () => {
     // Given a conversation with a saved session from an earlier run
     const first = await startChat({ launch: { processPerConversation: true } })

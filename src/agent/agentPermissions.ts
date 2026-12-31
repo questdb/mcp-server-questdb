@@ -29,16 +29,17 @@ const LOCAL_ACTION_KINDS = new Set(["execute", "edit", "delete", "move"])
 // text the agent writes (often the command or file path), so it never counts.
 export const isQuestdbToolCall = (toolCall: acp.ToolCallUpdate): boolean => {
   const isLocalAction = !toolCall.kind || LOCAL_ACTION_KINDS.has(toolCall.kind)
+  const rawName = typeof toolCall.name === "string" ? toolCall.name.trim() : ""
   const metaToolName = (
     toolCall._meta as { toolName?: unknown } | null | undefined
   )?.toolName
-  return [toolCall.name, metaToolName].some((name) => {
-    if (typeof name !== "string") return false
-    const mcpTool = MCP_QUESTDB_TOOL_NAME.exec(name)?.[1]
-    if (mcpTool) return KNOWN_QUESTDB_TOOLS.has(mcpTool) || !isLocalAction
-    const directTool = DIRECT_QUESTDB_TOOL_NAME.exec(name)?.[1]
-    return !!directTool && KNOWN_QUESTDB_TOOLS.has(directTool)
-  })
+  const name =
+    rawName || (typeof metaToolName === "string" ? metaToolName.trim() : "")
+  if (!name) return false
+  const mcpTool = MCP_QUESTDB_TOOL_NAME.exec(name)?.[1]
+  if (mcpTool) return KNOWN_QUESTDB_TOOLS.has(mcpTool) || !isLocalAction
+  const directTool = DIRECT_QUESTDB_TOOL_NAME.exec(name)?.[1]
+  return !!directTool && KNOWN_QUESTDB_TOOLS.has(directTool)
 }
 
 // Only narrow a preference (allow_always -> allow_once), never widen
