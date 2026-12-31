@@ -5,6 +5,59 @@ export class InvalidConsoleOriginError extends Error {
   }
 }
 
+// Matches authority userinfo before any path, query, fragment, or backslash
+// delimiter, with or without a scheme (e.g. `https://user:pass@host`,
+// `user:pass@host`, `user@host:9000`, `:pass@host`).
+const AUTHORITY_CREDENTIALS_RE =
+  /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?(?:\/\/)?[^/?#\\]+@/
+
+type UrlCredentialInspection = {
+  parsed: URL | null
+  // Authority credentials detected either via WHATWG URL parsing or an
+  // authority-userinfo prefix (including schemeless or unparseable forms).
+  hasCredentials: boolean
+  // True whenever raw input might carry credentials (including unencoded
+  // `/`, `?`, `#`, or `\` inside credentials before `@`), so callers must not
+  // interpolate raw input verbatim into logs or error messages.
+  mayContainCredentials: boolean
+  // Safe URL with authority userinfo replaced by `[redacted]`, only when
+  // cleanly parsed without remaining `@` ambiguity in host/path/query/hash.
+  redactedUrl: string | null
+}
+
+export const inspectUrlCredentials = (raw: string): UrlCredentialInspection => {
+  let parsed: URL | null
+  try {
+    parsed = new URL(raw)
+  } catch {
+    parsed = null
+  }
+  const parsedHasCredentials = Boolean(
+    parsed && (parsed.username || parsed.password),
+  )
+  const hasCredentials =
+    parsedHasCredentials || AUTHORITY_CREDENTIALS_RE.test(raw.trim())
+  const mayContainCredentials = hasCredentials || raw.includes("@")
+  let redactedUrl: string | null = null
+  if (parsed && parsedHasCredentials) {
+    const remainder = `${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`
+    if (!remainder.includes("@")) {
+      redactedUrl = `${parsed.protocol}//[redacted]@${remainder}`
+    }
+  }
+  return { parsed, hasCredentials, mayContainCredentials, redactedUrl }
+}
+
+export const redactUrlCredentials = (raw: string): string => {
+  const { parsed, redactedUrl, mayContainCredentials } =
+    inspectUrlCredentials(raw)
+  if (redactedUrl !== null) return redactedUrl
+  if (mayContainCredentials) {
+    return parsed ? "[redacted URL]" : "[redacted malformed URL]"
+  }
+  return raw
+}
+
 export const parseConsoleUrl = (consoleUrl: unknown): URL => {
   if (typeof consoleUrl !== "string") {
     throw new InvalidConsoleOriginError("The Web Console URL must be a string.")

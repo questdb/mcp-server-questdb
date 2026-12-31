@@ -9,6 +9,7 @@ import {
   type DistributionChannel,
 } from "./distribution.js"
 import { requireBridgeVersion } from "./protocolVersion.js"
+import { buildAgents, SERVER_NAME } from "./setup/agents.js"
 import type { SkillCheck } from "./skillVersion.js"
 import type {
   MCPPermissions,
@@ -204,6 +205,9 @@ const buildUpgradeCommand = (
   }
 }
 
+const isOlderVersion = (version: string, than: string): boolean =>
+  version.localeCompare(than, "en", { numeric: true }) < 0
+
 // The exact version-switch instruction for a target version, rendered per
 // distribution channel. The target bundle is saved beside the current durable
 // install.
@@ -212,11 +216,20 @@ const upgradeInstruction = (
   channel: DistributionChannel = DISTRIBUTION_CHANNEL,
 ): string => {
   const upgrade = buildUpgradeCommand(version, channel)
-  if (channel !== "standalone") return `run \`${upgrade.rendered}\``
-  return (
-    `download ${upgrade.downloadUrl} to ${upgrade.installPath} and in ` +
-    `${commandShellLabel(upgrade.shell)} run \`${upgrade.rendered}\``
-  )
+  const run =
+    channel === "standalone"
+      ? `download ${upgrade.downloadUrl} to ${upgrade.installPath} and in ` +
+        `${commandShellLabel(upgrade.shell)} run \`${upgrade.rendered}\``
+      : `run \`${upgrade.rendered}\``
+  // The command runs the target version, which skips agents added after it.
+  const unknown = Object.values(buildAgents())
+    .filter((agent) => isOlderVersion(version, agent.setupSince))
+    .map((agent) => `${agent.displayName} (${agent.configPaths[0]})`)
+  return unknown.length === 0
+    ? run
+    : `${run}. That command does not update ${unknown.join(", ")}. If this ` +
+        `coding agent is one of them, instead edit the \`${SERVER_NAME}\` ` +
+        `entry to launch \`${upgrade.args[0]}\``
 }
 
 // Pre-rendered text the assistant SHOULD show the user verbatim — same forcing
@@ -230,8 +243,8 @@ const buildVersionUserMessage = (
   const pkg = bridgePackageForVersion(m.expectedBridgeVersion)
   const instruction = upgradeInstruction(m.expectedBridgeVersion, channel)
   return (
-    `Web Console expects ${pkg} v${m.expectedBridgeVersion} but ` +
-    `you're running v${m.bridgeVersion}. ` +
+    `The QuestDB Web Console needs ${pkg} v${m.expectedBridgeVersion}, but ` +
+    `this coding agent runs v${m.bridgeVersion}. ` +
     `${instruction.charAt(0).toUpperCase()}${instruction.slice(1)}, then restart ` +
     `this coding agent (the running MCP server keeps the old version until restart).`
   )
@@ -318,10 +331,10 @@ const buildBindFailurePayload = (err: unknown): ToolResultPayload => ({
         reason: "bridge_bind_failed",
         error: err instanceof Error ? err.message : String(err),
         userMessage:
-          "The QuestDB MCP server could not open its local connection — its " +
-          "WebSocket port could not be bound. If you set MCP_BRIDGE_PORT, make " +
+          "The QuestDB MCP server could not open its local connection — the " +
+          "port could not be bound. If you set MCP_BRIDGE_PORT, make " +
           "sure that port is free (or unset it to auto-allocate a port), then " +
-          "try pairing again.",
+          "try connecting again.",
         assistantNextActions: [
           "Show the `userMessage` text to the user.",
           "If MCP_BRIDGE_PORT is pinned, suggest freeing that port or unsetting it, then call get_pairing_credentials again to retry.",
@@ -362,7 +375,7 @@ export const createPairingToolHandlers = (
         consoleOrigin: state.consoleOrigin,
         permissions: state.permissions,
         message:
-          "Already paired with the QuestDB Web Console; notebook tools are available.",
+          "Already connected to the QuestDB Web Console; notebook tools are available.",
         ...skillNote(),
       }
       if (state.versionMismatch) {
@@ -395,15 +408,17 @@ export const createPairingToolHandlers = (
         : "Automatic browser open was skipped (auto_open_browser:false). Show the user the userMessage so they can open the deep link or pair manually."
     const userMessage =
       (opened
-        ? `A browser tab pointing at the QuestDB Web Console should have just ` +
-          `opened — follow the pairing instructions there.\n\n` +
-          `If no tab opened, pair manually:\n\n`
-        : `To pair with the QuestDB Web Console:\n\n`) +
-      `  Option 1 — click this link and follow the instructions: ${url}\n\n` +
-      `  Option 2 — open the QuestDB Web Console, click the MCP connection status at\n` +
-      `  the bottom of the screen, and enter these values manually:\n` +
-      `    WebSocket URL: ${wsUrl}\n` +
-      `    Token:         ${token}\n`
+        ? `A QuestDB Web Console tab should have just opened — accept the ` +
+          `connection there.\n\n` +
+          `If no tab opened, connect another way:\n\n`
+        : `To connect to the QuestDB Web Console:\n\n`) +
+      `  Option 1 — open this link and accept the connection: ${url}\n\n` +
+      `  Option 2 — in the QuestDB Web Console, click the agent status at the\n` +
+      `  bottom of the screen ("Connect agent", or "MCP not connected" in\n` +
+      `  older consoles), open "Enter details manually" if it is there, and\n` +
+      `  enter (if an agent is connected there, disconnect it first):\n` +
+      `    Address (older consoles: WebSocket URL): ${wsUrl}\n` +
+      `    Key (older consoles: Token):             ${token}\n`
     return {
       content: [
         {

@@ -1,7 +1,38 @@
+// Glossary. Code names follow the protocols; the user only ever sees "your
+// coding agent" or the agent's name (Claude Code, Codex, ...).
+//
+// - bridge: this process. It speaks MCP to a coding agent and WebSocket to one
+//   Web Console tab. Users know the package as the "MCP server"; the console
+//   never names it.
+// - pair / pairing: the WebSocket handshake with a console tab (deep link or
+//   address + key, then consent). The user sees it as "connect".
+// - MCP mode (`index.ts`, started by the agent's MCP config): the user talks to
+//   the agent in their terminal or IDE; the agent calls console tools. The
+//   agent's MCP clientInfo name reaches the console as `mcpClient`.
+// - Chat mode (`connect`, `src/agent/`): this process runs an ACP agent and the
+//   user chats with it in the console's AI Assistant. The console learns it
+//   through `agent` (deep link `mcp-agent`, hello_ack `agent`). `agent` and
+//   `mcpClient` are never sent together: the console reads the mode from them.
+// - "agent" in `src/setup/` means a coding agent whose MCP config we write; in
+//   `src/agent/` it means the agent process chat mode runs. Same programs,
+//   different roles.
 import { parseConsoleUrl, deriveAllowedOrigins, InvalidConsoleOriginError } from "./consoleOrigin.js"
 import { randomBytes } from "node:crypto"
 import { MCP_BRIDGE_VERSION, parseMajor } from "./protocolVersion.js"
 import type {
+  AgentInboundMessage,
+  AgentInfo,
+  AgentOutboundMessage,
+  AgentResume,
+} from "./agentProtocol.js"
+import {
+  parseAgentResume,
+  parseInboundAgentMessage,
+  rejectionOf,
+  type InboundRejection,
+} from "./agent/inboundMessages.js"
+import type {
+  AnnotatedToolSchema,
   AnyMessage,
   CancelMessage,
   HelloAckMessage,
@@ -18,6 +49,7 @@ import type {
 } from "./types.js"
 import { WS_CLOSE_CODES } from "./types.js"
 import type { PairingSnapshot, VersionMismatch } from "./pairingTools.js"
+import { BUNDLED_CHAT_TOOLS, consoleChatTool } from "./bundledTools.js"
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv"
 import { chartArgsForConsole } from "./chartToolCompatibility.js"
 
@@ -43,6 +75,20 @@ const DISCONNECT_UNVERIFIED_TEXT =
   "console before the drop — only its result was lost. Verify current state " +
   "first (e.g. get_notebook_state or a read query); do NOT retry a " +
   "data-modifying call unless verification shows it did not apply."
+
+const INTERRUPTED_TURN_TEXT =
+  "CANCELLED: the turn was interrupted while the tool call was in progress. " +
+  "The call may have completed in the console. Verify current state first; " +
+  "do NOT retry a data-modifying call unless verification shows it did not apply."
+
+// Why a turn's signal aborts when the turn ended without being stopped.
+export const TURN_ENDED = "ended"
+
+const ENDED_TURN_TEXT =
+  "turn_ended: your reply in the Web Console chat ended before this tool call " +
+  "finished. The call may have completed in the console. Verify current state " +
+  "first; do NOT retry a data-modifying call unless verification shows it did " +
+  "not apply."
 
 // A deadline timeout means the result was lost, not that the work was rolled
 // back — the console may have committed it (e.g. a long INSERT that finished
@@ -110,10 +156,35 @@ const DENIED_PERMISSIONS: MCPPermissions = {
 }
 
 export type BrowserConn = {
-  send: (msg: AnyMessage) => void
+  // Whether the frame was written to the socket; false when the socket is no
+  // longer open or its outbound buffer overflowed.
+  send: (msg: AnyMessage) => boolean
   close: (code: number, reason: string) => void
   terminate: () => void
 }
+
+export type AgentChannel = {
+  info: AgentInfo
+  // Aborts when the turn is stopped, or with TURN_ENDED when it ends otherwise.
+  turnSignalFor: (conversationId: string) => AbortSignal | undefined
+  handleBrowserMessage: (msg: AgentInboundMessage) => void
+  // A frame that failed validation, which the console waits on an answer to.
+  handleRejectedMessage: (rejection: InboundRejection) => void
+  // `sameConsole`: the console that left is back, with the turns it started.
+  // False for a fresh console, like a reloaded page, which knows none of them.
+  // `resume`: what that console has, if it says.
+  onBrowserAttached: (sameConsole: boolean, resume?: AgentResume) => void
+  // Returns what to call once the console answered the ping: it has handled
+  // everything sent before by then.
+  onPingSent: () => () => void
+  onBrowserDetached: () => void
+}
+
+const DEFAULT_NOT_PAIRED_RECOVERY =
+  `Recovery: call \`get_pairing_credentials\` to get a pairing URL ` +
+  `(present its \`userMessage\` to the user: it has BOTH the link AND ` +
+  `the manual address + key), then call \`wait_for_pairing\` until ` +
+  `{paired:true}, then retry this tool.`
 
 export type BridgeSessionConfig = {
   token: string
@@ -121,6 +192,9 @@ export type BridgeSessionConfig = {
   consoleOrigin?: string
   getDeadlineMs: (toolName: string) => number | null
   log?: Log
+  // What a tool call made while no console is paired tells the caller to do.
+  // Defaults to the pairing flow of the MCP server's pairing tools.
+  notPairedRecovery?: string
 }
 
 type InflightCall = {
@@ -154,6 +228,16 @@ const generateSessionId = (): string => {
   return `s-${t}-${r}`
 }
 
+// The name an MCP client sends in `initialize` (clientInfo.name), cleaned for
+// a URL and the console: control characters dropped, at most 64 characters.
+const MAX_MCP_CLIENT_NAME = 64
+export const mcpClientNameOf = (raw: unknown): string | null => {
+  if (typeof raw !== "string") return null
+  // eslint-disable-next-line no-control-regex
+  const name = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim()
+  return name ? name.slice(0, MAX_MCP_CLIENT_NAME) : null
+}
+
 export class BridgeSession {
   private state: SessionState = "S0"
   private browser: BrowserConn | null = null
@@ -170,13 +254,21 @@ export class BridgeSession {
   private inflight = new Map<string, InflightCall>()
   private pairWaiters: PairWaiter[] = []
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
-  private outstandingPing: { nonce: string; sentAtNs: bigint } | null = null
+  private outstandingPing: {
+    nonce: string
+    sentAtNs: bigint
+    onAnswered?: () => void
+  } | null = null
   private pongTimer: ReturnType<typeof setTimeout> | null = null
   private helloTimer: ReturnType<typeof setTimeout> | null = null
   private closeFallbackTimer: ReturnType<typeof setTimeout> | null = null
   private connClosing = false
   private detachedSessionId: string | null = null
   private connectingLastSessionId: string | undefined = undefined
+  private agentChannel: AgentChannel | null = null
+  // MCP mode only: the coding agent that started this server, so the console
+  // can name it. Chat mode names its agent through `agentChannel` instead.
+  private mcpClientName: string | null = null
 
   private consoleUrl?: URL
 
@@ -188,6 +280,35 @@ export class BridgeSession {
 
   getAllowedOrigins(): string[] {
     return this.consoleUrl ? deriveAllowedOrigins(this.consoleUrl) : []
+  }
+
+  attachAgentChannel(channel: AgentChannel): void {
+    this.agentChannel = channel
+  }
+
+  turnSignalFor(conversationId: string): AbortSignal | undefined {
+    return this.agentChannel?.turnSignalFor(conversationId)
+  }
+
+  setMcpClient(rawName: unknown): void {
+    this.mcpClientName = mcpClientNameOf(rawName)
+  }
+
+  // The MCP client's name, only when no chat agent is attached: the console
+  // reads `agent` as chat mode and `mcpClient` as MCP mode, never both.
+  private mcpClientForConsole(): string | null {
+    return this.agentChannel ? null : this.mcpClientName
+  }
+
+  sendToBrowser(msg: AgentOutboundMessage): boolean {
+    if (this.state !== "S1" || !this.browser) return false
+    return this.browser.send(msg)
+  }
+
+  getChatTools(): AnnotatedToolSchema[] {
+    return this.browserTools.length > 0
+      ? this.browserTools.map(consoleChatTool)
+      : BUNDLED_CHAT_TOOLS
   }
 
   getState(): SessionState {
@@ -210,6 +331,14 @@ export class BridgeSession {
       "mcp-ws": this.wsUrl(),
       "mcp-token": this.config.token,
     })
+    // The console names the agent and its workspace in the consent dialog,
+    // before any connection exists.
+    if (this.agentChannel) {
+      params.set("mcp-agent", this.agentChannel.info.label)
+      params.set("mcp-agent-cwd", this.agentChannel.info.cwd)
+    }
+    const mcpClient = this.mcpClientForConsole()
+    if (mcpClient) params.set("mcp-client", mcpClient)
     if (!this.consoleUrl) throw new Error("Web Console origin is required")
     const link = new URL(this.consoleUrl)
     link.search = params.toString()
@@ -240,7 +369,7 @@ export class BridgeSession {
           reason: "console_origin_conflict",
           userMessage: this.config.consoleOrigin !== undefined
             ? `CONSOLE_ORIGIN is set to ${this.consoleUrl.origin}. Update it and restart the MCP server to use another origin.`
-            : `This MCP server is pairing with ${this.consoleUrl.origin}. Restart it to pair with another origin.`,
+            : `This MCP server is set to connect to ${this.consoleUrl.origin}. Restart it to connect to another origin.`,
         }
       }
       // One token belongs to one console origin for the lifetime of this bridge.
@@ -304,7 +433,7 @@ export class BridgeSession {
     lastSessionId?: string,
   ): "accepted" | "superseded" {
     if (this.browser) {
-      if (this.isReconnectOfLiveSession(lastSessionId)) {
+      if (this.isOwnerOfSocket(lastSessionId)) {
         this.connectingLastSessionId = lastSessionId
         this.resumeSessionOn(conn)
         return "accepted"
@@ -324,13 +453,12 @@ export class BridgeSession {
   // A reconnecting console echoes the sessionId we last issued to it; a
   // different console cannot, never having received it. This is what tells a
   // recoverable reconnect — the stale socket is dead but its close still lags
-  // the heartbeat pong-timeout — apart from a genuine second tab.
-  private isReconnectOfLiveSession(lastSessionId?: string): boolean {
-    return (
-      lastSessionId !== undefined &&
-      this.state === "S1" &&
-      lastSessionId === this.sessionId
-    )
+  // the heartbeat pong-timeout — apart from a genuine second tab. The stale
+  // socket can also be an earlier try of that reconnect, before its hello.
+  private isOwnerOfSocket(lastSessionId?: string): boolean {
+    const owner =
+      this.state === "S1" ? this.sessionId : this.connectingLastSessionId
+    return lastSessionId !== undefined && lastSessionId === owner
   }
 
   private armHelloTimer(): void {
@@ -363,7 +491,7 @@ export class BridgeSession {
     this.armHelloTimer()
     this.config.log?.(
       "INFO",
-      `reconnect takeover: stale socket replaced (session ${this.sessionId}), in-flight calls preserved`,
+      `reconnect takeover: stale socket replaced (session ${this.connectingLastSessionId}), in-flight calls preserved`,
     )
   }
 
@@ -404,9 +532,28 @@ export class BridgeSession {
       case "pong":
         this.handlePong(msg)
         return
+      case "agent_prompt":
+      case "agent_cancel":
+      case "agent_question_answer":
+      case "agent_settings":
+      case "agent_restart":
+        this.routeAgentMessage(msg)
+        return
       default:
         return
     }
+  }
+
+  private routeAgentMessage(msg: unknown): void {
+    if (this.state !== "S1" || !this.agentChannel) return
+    const parsed = parseInboundAgentMessage(msg)
+    if (!parsed) {
+      this.config.log?.("WARN", "agent frame rejected: malformed")
+      const rejection = rejectionOf(msg)
+      if (rejection) this.agentChannel.handleRejectedMessage(rejection)
+      return
+    }
+    this.agentChannel.handleBrowserMessage(parsed)
   }
 
   handleSocketClose(conn: BrowserConn): void {
@@ -417,8 +564,29 @@ export class BridgeSession {
   callBrowserTool(
     toolName: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal,
+    callerSignal?: AbortSignal,
+    conversationId?: string,
   ): Promise<ToolResultPayload> {
+    // In chat mode, a tool call runs only for a bound conversation with a live
+    // non-aborted turn. Capture this turn's signal so a later turn in the same
+    // conversation is never affected.
+    const turnSignal =
+      conversationId === undefined
+        ? undefined
+        : this.agentChannel?.turnSignalFor(conversationId)
+    if (this.agentChannel && (!turnSignal || turnSignal.aborted)) {
+      return Promise.resolve({
+        content: [
+          {
+            type: "text",
+            text: turnSignal?.aborted
+              ? "CANCELLED: the user stopped this turn, so the call did not run."
+              : "CANCELLED: no active turn in this conversation, so the call did not run.",
+          },
+        ],
+        isError: true,
+      })
+    }
     if (this.state !== "S1" || !this.browser) {
       return Promise.resolve({
         content: [
@@ -427,15 +595,16 @@ export class BridgeSession {
             text:
               `BRIDGE_NOT_PAIRED: This tool requires a paired QuestDB Web ` +
               `Console.\n` +
-              `Recovery: call \`get_pairing_credentials\` to get a pairing URL ` +
-              `(present BOTH the deep link AND the manual ws_url + token to ` +
-              `the user), then call \`wait_for_pairing\` until ` +
-              `{paired:true}, then retry this tool.`,
+              (this.config.notPairedRecovery ?? DEFAULT_NOT_PAIRED_RECOVERY),
           },
         ],
         isError: true,
       })
     }
+    const signal =
+      turnSignal && callerSignal
+        ? AbortSignal.any([turnSignal, callerSignal])
+        : (turnSignal ?? callerSignal)
     if (signal?.aborted) {
       return Promise.resolve({
         content: [
@@ -551,7 +720,14 @@ export class BridgeSession {
           } satisfies CancelMessage)
           resolve({
             content: [
-              { type: "text", text: "cancelled: caller cancelled tool call" },
+              {
+                type: "text",
+                text: !turnSignal?.aborted
+                  ? "cancelled: caller cancelled tool call"
+                  : turnSignal.reason === TURN_ENDED
+                    ? ENDED_TURN_TEXT
+                    : INTERRUPTED_TURN_TEXT,
+              },
             ],
             isError: true,
           })
@@ -568,6 +744,7 @@ export class BridgeSession {
         name: toolName,
         arguments: args,
         deadlineMs: deadlineMs,
+        ...(conversationId !== undefined ? { conversationId } : {}),
       }
       try {
         this.browser?.send(call)
@@ -640,10 +817,17 @@ export class BridgeSession {
             expectedBridgeVersion: msg.expectedBridgeVersion,
           }
 
-    // Kept across a reconnect (resumeSessionOn leaves it set) so the console's
-    // stored value stays valid; minted fresh for a first pairing or a re-pair
-    // after a real detach, where transitionToS0 nulled it.
-    this.sessionId = this.sessionId ?? generateSessionId()
+    // The console that left is back when it echoes the session it was issued:
+    // the one it detached from, or the live one it takes over. A reloaded page
+    // echoes none.
+    const lastSessionId = this.connectingLastSessionId
+    const isSameConsole =
+      lastSessionId !== undefined &&
+      (lastSessionId === this.detachedSessionId ||
+        lastSessionId === this.sessionId)
+    // The same console keeps its ID: this answer can get lost, and it then
+    // comes back with the ID it has.
+    this.sessionId = isSameConsole ? lastSessionId : generateSessionId()
     this.browserConsoleOrigin = msg.consoleOrigin
     this.browserTools = msg.tools
     this.rebuildToolValidators()
@@ -664,12 +848,17 @@ export class BridgeSession {
         this.cancelDisconnectGrace(call)
       }
     }
+    const mcpClient = this.mcpClientForConsole()
     const ack: HelloAckMessage = {
       v: MCP_BRIDGE_VERSION,
       type: "hello_ack",
       sessionId: this.sessionId,
       heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
       seenToolCount: this.browserTools.length,
+      ...(this.agentChannel
+        ? { agent: this.agentChannel.info, resumed: isSameConsole }
+        : {}),
+      ...(mcpClient ? { mcpClient: { name: mcpClient } } : {}),
     }
     this.browser?.send(ack)
 
@@ -682,6 +871,11 @@ export class BridgeSession {
     }
 
     this.startHeartbeat()
+    if (!this.agentChannel) return
+    const resume = parseAgentResume(msg.agentResume)
+    if (msg.agentResume !== undefined && !resume)
+      this.config.log?.("WARN", "hello: agentResume ignored: malformed")
+    this.agentChannel.onBrowserAttached(isSameConsole, resume)
   }
 
   private handleToolResult(msg: ToolResultMessage): void {
@@ -723,6 +917,7 @@ export class BridgeSession {
       (monotonicNs() - this.outstandingPing.sentAtNs) / 1_000_000n,
     )
     this.config.log?.("DEBUG", `heartbeat: pong in ${elapsedMs}ms`)
+    this.outstandingPing.onAnswered?.()
     this.outstandingPing = null
     if (this.pongTimer) {
       clearTimeout(this.pongTimer)
@@ -755,7 +950,11 @@ export class BridgeSession {
     if (this.outstandingPing) return
     const nonce = generateNonce()
     const sentAtNs = monotonicNs()
-    this.outstandingPing = { nonce, sentAtNs }
+    this.outstandingPing = {
+      nonce,
+      sentAtNs,
+      onAnswered: this.agentChannel?.onPingSent(),
+    }
     this.browser.send({
       v: MCP_BRIDGE_VERSION,
       type: "ping",
@@ -778,7 +977,11 @@ export class BridgeSession {
     this.stopHeartbeat()
     this.browser = null
     this.connClosing = false
+    // A retry that closed before hello never paired. Keep the last paired
+    // session ID and the original disconnect grace for the next attempt.
+    if (this.sessionId === null) return
     this.transitionToS0()
+    this.agentChannel?.onBrowserDetached()
   }
 
   private rebuildToolValidators(): void {

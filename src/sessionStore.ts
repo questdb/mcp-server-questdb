@@ -5,8 +5,10 @@ export const generateToken = (): string =>
   randomBytes(16).toString("base64url")
 
 export const tokensMatch = (a: string, b: string): boolean => {
-  if (a.length !== b.length) return false
-  return timingSafeEqual(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"))
+  const aBuf = Buffer.from(a, "utf8")
+  const bBuf = Buffer.from(b, "utf8")
+  if (aBuf.length !== bBuf.length) return false
+  return timingSafeEqual(aBuf, bBuf)
 }
 
 export const findFreePort = async (): Promise<number> => {

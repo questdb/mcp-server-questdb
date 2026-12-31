@@ -33,10 +33,12 @@ export const selfPath = (
     ? resolve(argv1)
     : fileURLToPath(import.meta.url)
 
-// User-facing commands target one explicit shell. Windows instructions target
-// PowerShell, whose single-quoted strings are verbatim; doubling an embedded
-// apostrophe preserves it. This prevents legal path text such as `$()` from
-// being evaluated. POSIX shells use the standard close/escape/reopen form.
+// The user pastes a command into a shell we can't know: Command Prompt,
+// PowerShell or Git Bash on Windows. A plain word needs no quotes, and double
+// quotes work in all of them. Only a value that some shell would change inside
+// double quotes, such as `$()` or `%NAME%`, is quoted for one shell, and
+// `shellNote` names it: PowerShell on Windows, a POSIX shell elsewhere. Their
+// single-quoted strings are verbatim but for the apostrophe.
 export type CommandShell = "posix" | "powershell"
 
 export const commandShell = (): CommandShell =>
@@ -49,10 +51,19 @@ export const commandShellLabel = (
 export const commandArg = (
   value: string,
   shell: CommandShell = commandShell(),
-): string =>
-  shell === "powershell"
-    ? `'${value.replace(/'/g, "''")}'`
-    : `'${value.replace(/'/g, `'\\''`)}'`
+): string => {
+  if (/^[\w./:-]+$/.test(value)) return value
+  // A Windows path's single backslashes are literal in every shell's double
+  // quotes; a doubled one or one before the closing quote is not.
+  if (!/["\u201C-\u201E$`%!]|\\\\|\\$/.test(value)) return `"${value}"`
+  return `'${value.replace(/'/g, shell === "powershell" ? "''" : `'\\''`)}'`
+}
+
+// Names the shell after a command that `commandArg` quoted for only one.
+export const shellNote = (
+  command: string,
+  shell: CommandShell = commandShell(),
+): string => (command.includes(" '") ? ` in ${commandShellLabel(shell)}` : "")
 
 export type LaunchSpec = { command: string; args: string[] }
 

@@ -6,11 +6,11 @@ import {
   bundleInstallPath,
   bundleDownloadUrl,
   commandArg,
-  commandShellLabel,
   DISTRIBUTION_CHANNEL,
   hasStandaloneBundle,
   launchSpec,
   setupCommand,
+  shellNote,
 } from "../distribution.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { buildAgents, type AgentConfig } from "../setup/agents.js"
@@ -288,25 +288,41 @@ describe("upgradeAgent — cross-channel PUT", () => {
 })
 
 describe("commandArg", () => {
+  it.each([
+    // No shell reads these as anything but one plain word.
+    [
+      "https://questdb.example.com:9000/a",
+      "https://questdb.example.com:9000/a",
+    ],
+    ["/opt/q/b.mjs", "/opt/q/b.mjs"],
+    // Command Prompt, PowerShell and POSIX shells agree on these quotes.
+    ["http://[::1]:9000", '"http://[::1]:9000"'],
+    ["C:\\Program Files\\q\\b.mjs", '"C:\\Program Files\\q\\b.mjs"'],
+    ["/o'brien/a&b.mjs", '"/o\'brien/a&b.mjs"'],
+  ])("renders %s the same for every shell", (value, rendered) => {
+    for (const shell of ["posix", "powershell"] as const) {
+      expect(commandArg(value, shell)).toBe(rendered)
+      expect(shellNote(`node ${rendered} setup`, shell)).toBe("")
+    }
+  })
+
   it("quotes metacharacter paths for POSIX shells", () => {
-    expect(commandArg("/opt/q/b.mjs", "posix")).toBe("'/opt/q/b.mjs'")
     expect(commandArg("/Users/a b/$(id -u)/b.mjs", "posix")).toBe(
       "'/Users/a b/$(id -u)/b.mjs'",
     )
-    expect(commandArg("/o'brien/b.mjs", "posix")).toBe("'/o'\\''brien/b.mjs'")
+    expect(commandArg("/o'brien/$x/b.mjs", "posix")).toBe(
+      "'/o'\\''brien/$x/b.mjs'",
+    )
   })
 
-  it("renders Windows paths as literal PowerShell arguments", () => {
-    expect(commandArg("C:\\Program Files\\q\\b.mjs", "powershell")).toBe(
-      "'C:\\Program Files\\q\\b.mjs'",
-    )
+  it("renders Windows metacharacter paths as literal PowerShell arguments", () => {
     expect(
       commandArg("C:\\drop\\$(calc)\\%USERNAME%\\o'brien.mjs", "powershell"),
     ).toBe("'C:\\drop\\$(calc)\\%USERNAME%\\o''brien.mjs'")
-    expect(commandShellLabel("powershell")).toBe("PowerShell")
-    expect(setupCommand("0.4.1", "standalone", "powershell")).toMatch(
-      /^node '.*mcp-server-questdb-0\.4\.1\.mjs' setup$/,
-    )
+    process.argv[1] = "/opt/$q/b.mjs"
+    const command = setupCommand("0.4.1", "standalone", "powershell")
+    expect(command).toMatch(/^node '.*mcp-server-questdb-0\.4\.1\.mjs' setup$/)
+    expect(shellNote(command, "powershell")).toBe(" in PowerShell")
   })
 })
 

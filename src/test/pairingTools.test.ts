@@ -7,6 +7,7 @@ import {
   isPairingToolName,
   type PairingToolsContext,
 } from "../pairingTools.js"
+import { buildAgents } from "../setup/agents.js"
 
 const PAIRING_TOOLS = [CONNECT_TOOL, WAIT_TOOL] as const
 
@@ -165,7 +166,7 @@ describe("get_pairing_credentials handler", () => {
       expect(parsed.browserOpened).toMatch(/userMessage/)
       // No misleading "a tab just opened" lead-in on the failure path.
       expect(parsed.userMessage as string).toMatch(
-        /^To pair with the QuestDB Web Console/,
+        /^To connect to the QuestDB Web Console/,
       )
     }
   })
@@ -192,7 +193,7 @@ describe("get_pairing_credentials handler", () => {
     expect(parsed.browserOpened).toMatch(/auto_open_browser/)
     // Manual-pairing lead-in, and the credentials still returned in full.
     expect(parsed.userMessage as string).toMatch(
-      /^To pair with the QuestDB Web Console/,
+      /^To connect to the QuestDB Web Console/,
     )
     expect(parsed.userMessage as string).toContain("mcp-pair=1")
     expect(parsed.userMessage as string).toContain("ws://127.0.0.1:57123")
@@ -395,6 +396,43 @@ describe("get_pairing_credentials handler", () => {
     expect(parsed.userMessage as string).not.toContain("check the releases")
   })
 
+  it.each([
+    ["npm", "0.6.0", "@questdb/mcp-server-questdb@0.6.0"],
+    ["standalone", "0.6.0", bundleInstallPath("0.6.0", "standalone")],
+    ["npm", "0.7.0", null],
+  ] as const)(
+    "names the entry to edit for agents the %s upgrade of v%s does not know",
+    async (channel, expectedBridgeVersion, pin) => {
+      // Given a console that expects another version
+      const mismatch = { bridgeVersion: "0.8.0", expectedBridgeVersion }
+      const { handleConnectWebConsole } = createPairingToolHandlers(
+        makeCtx({
+          getPairingState: () => ({ paired: false, incompatible: mismatch }),
+        }),
+        undefined,
+        channel,
+      )
+
+      // When the agent asks to connect
+      const { content } = await handleConnectWebConsole()
+      const { userMessage, assistantNextActions } = JSON.parse(
+        content[0].text ?? "",
+      ) as { userMessage: string; assistantNextActions: string[] }
+
+      // Then the user and the agent read which entries to pin by hand
+      const { claude, antigravity, pi, copilot } = buildAgents()
+      for (const text of [userMessage, assistantNextActions.join("\n")]) {
+        expect(text).not.toContain(claude.configPaths[0])
+        for (const { displayName, configPaths } of [antigravity, pi, copilot]) {
+          const entry = `${displayName} (${configPaths[0]})`
+          if (pin) expect(text).toContain(entry)
+          else expect(text).not.toContain(entry)
+        }
+        if (pin) expect(text).toContain(`entry to launch \`${pin}\``)
+      }
+    },
+  )
+
   it("returns an actionable incompatible_bridge error when the console was refused", async () => {
     const { handleConnectWebConsole } = createPairingToolHandlers(
       makeCtx({
@@ -486,7 +524,7 @@ describe("get_pairing_credentials handler", () => {
         ensureListening: () =>
           Promise.reject(
             new Error(
-              "could not bind MCP_BRIDGE_PORT=9999 (EADDRINUSE). Pick a different port or unset MCP_BRIDGE_PORT to auto-allocate.",
+              "Port 9999 (set by MCP_BRIDGE_PORT) is in use. Pick a different port, or unset MCP_BRIDGE_PORT to use a free one.",
             ),
           ),
         buildDeepLink: () => {
@@ -503,8 +541,13 @@ describe("get_pairing_credentials handler", () => {
     >
     expect(parsed.paired).toBe(false)
     expect(parsed.reason).toBe("bridge_bind_failed")
-    expect(parsed.error as string).toContain("MCP_BRIDGE_PORT=9999")
+    expect(parsed.error as string).toContain(
+      "Port 9999 (set by MCP_BRIDGE_PORT)",
+    )
     expect(typeof parsed.userMessage).toBe("string")
+    expect(parsed.userMessage as string).toContain("MCP server")
+    expect(parsed.userMessage as string).toContain("try connecting again")
+    expect(parsed.userMessage as string).not.toMatch(/WebSocket|\bpair/i)
     expect(Array.isArray(parsed.assistantNextActions)).toBe(true)
     // Bind failed → we must not hand out a dead deep link.
     expect(built).toBe(false)

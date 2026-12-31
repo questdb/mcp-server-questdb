@@ -1,5 +1,9 @@
 import { createRequire } from "node:module"
-import type { AnnotatedToolSchema, ToolAnnotations } from "./types.js"
+import type {
+  AnnotatedToolSchema,
+  ToolAnnotations,
+  ToolSchema,
+} from "./types.js"
 
 // The standalone build replaces this identifier with the parsed JSON object,
 // letting esbuild inline it. The npm build keeps createRequire, avoiding
@@ -68,6 +72,7 @@ const annotationsByName: Readonly<Partial<Record<string, ToolAnnotations>>> = {
   get_table_schema: read,
   get_table_details: read,
   validate_query: read,
+  suggest_query: write,
   get_questdb_toc: read,
   get_questdb_documentation: read,
   create_notebook: write,
@@ -111,13 +116,62 @@ const annotationsByName: Readonly<Partial<Record<string, ToolAnnotations>>> = {
   get_recent_user_actions: read,
 }
 
-export const BUNDLED_FUNCTIONAL_TOOLS: AnnotatedToolSchema[] = sharedDefinitions
+const annotationsFor = (name: string) =>
+  Object.hasOwn(annotationsByName, name) ? annotationsByName[name] : undefined
+
+const bundledTool = ({
+  name,
+  description,
+  inputSchema,
+}: SharedDefinition): AnnotatedToolSchema => {
+  const annotations = annotationsFor(name)
+  if (!annotations) throw new Error(`Missing MCP tool annotations for ${name}`)
+  return { name, description, inputSchema, annotations }
+}
+
+export const BUNDLED_FUNCTIONAL_TOOLS = sharedDefinitions
   .filter(isMcpSurfaced)
-  .map(({ name, description, inputSchema }) => {
-    const annotations = annotationsByName[name]
-    if (!annotations)
-      throw new Error(`Missing MCP tool annotations for ${name}`)
-    return { name, description, inputSchema, annotations }
+  .map(bundledTool)
+
+export const CHAT_TOOL_RETRY =
+  "Retry this tool once after a short wait; if it fails again, stop and tell " +
+  "the user that the Web Console is disconnected."
+
+const CHAT_NOTEBOOK_GUIDANCE =
+  `On BRIDGE_NOT_PAIRED: ${CHAT_TOOL_RETRY} ` +
+  "Call get_workspace_state at the start of every notebook turn; " +
+  "the digest of edits since your last fetch is in get_recent_user_actions."
+
+// The shared notebook tools put terminal recovery in a separate first
+// paragraph. Keep the rest of the description from the advertising console.
+const withChatRecovery = (tool: AnnotatedToolSchema): AnnotatedToolSchema => {
+  const { description } = tool
+  if (typeof description !== "string") return tool
+  const [intro] = description.split("\n\n", 1)
+  if (
+    !intro.includes("BRIDGE_NOT_PAIRED") ||
+    !intro.includes("get_pairing_credentials")
+  ) {
+    return tool
+  }
+  return {
+    ...tool,
+    description: CHAT_NOTEBOOK_GUIDANCE + description.slice(intro.length),
+  }
+}
+
+// A warm chat session discovers tools before hello. Match the console's
+// bridgeTools, not the terminal catalog, even for that first discovery.
+export const BUNDLED_CHAT_TOOLS = sharedDefinitions
+  .filter((def) => isMcpSurfaced(def) || def.surfaces?.includes("ai"))
+  .map(bundledTool)
+  .map(withChatRecovery)
+
+// A newer console can advertise a tool this server has not classified.
+export const consoleChatTool = (tool: ToolSchema): AnnotatedToolSchema =>
+  withChatRecovery({
+    ...tool,
+    annotations: annotationsFor(tool.name) ?? overwrite,
   })
 
 export const BUNDLED_TOOL_NAMES = new Set(

@@ -3,6 +3,10 @@ import { WebSocketServer, WebSocket } from "ws"
 import { tokensMatch } from "./sessionStore.js"
 import { WS_CLOSE_CODES, type AnyMessage, type Log } from "./types.js"
 import type { BridgeSession, BrowserConn } from "./bridgeSession.js"
+import {
+  MAX_IMAGE_DATA_CHARS,
+  MAX_PROMPT_IMAGES,
+} from "./agent/inboundMessages.js"
 
 type WsServerConfig = {
   port: number
@@ -45,8 +49,14 @@ const extractLastSessionId = (req: IncomingMessage): string | undefined => {
   return url.searchParams.get("lastSessionId") ?? undefined
 }
 
-const WS_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
-const WS_OUTBOUND_BUFFER_LIMIT_BYTES = 4 * 1024 * 1024
+// A message can carry images both ways: the ones the user attaches, and the
+// ones an agent shows in its reply. Room for a few of the largest, plus text.
+const MAX_IMAGES_BYTES = MAX_PROMPT_IMAGES * MAX_IMAGE_DATA_CHARS
+const WS_MAX_PAYLOAD_BYTES = MAX_IMAGES_BYTES + 4 * 1024 * 1024
+// What a returning console missed goes out at once, before the socket sends
+// any of it on. There is still room for a message of the largest size.
+export const MAX_REPLAY_BYTES = 32 * 1024 * 1024
+const WS_OUTBOUND_BUFFER_LIMIT_BYTES = MAX_REPLAY_BYTES + WS_MAX_PAYLOAD_BYTES
 
 type SocketLike = {
   readyState: number
@@ -64,20 +74,29 @@ export const createBrowserConn = (
     config.bufferLimitBytes ?? WS_OUTBOUND_BUFFER_LIMIT_BYTES
   return {
     send: (msg: AnyMessage) => {
-      if (ws.readyState !== WebSocket.OPEN) return
-      if (ws.bufferedAmount > bufferLimitBytes) {
+      if (ws.readyState !== WebSocket.OPEN) return false
+      const overflow = (bytes: number) => {
         config.log?.(
           "WARN",
-          `outbound buffer overflow (${ws.bufferedAmount} bytes); terminating`,
+          `outbound buffer overflow (${bytes} bytes); terminating`,
         )
         try {
           ws.terminate()
         } catch (err) {
           void err
         }
-        return
+        return false
       }
-      ws.send(JSON.stringify(msg))
+      if (ws.bufferedAmount > bufferLimitBytes) {
+        return overflow(ws.bufferedAmount)
+      }
+      const payload = JSON.stringify(msg)
+      const projectedBytes = ws.bufferedAmount + Buffer.byteLength(payload)
+      if (projectedBytes > bufferLimitBytes) {
+        return overflow(projectedBytes)
+      }
+      ws.send(payload)
+      return true
     },
     close: (code: number, reason: string) => {
       try {
@@ -98,11 +117,17 @@ export const createBrowserConn = (
 
 export const handleServerRuntimeError = (
   err: Error & { code?: string },
-  config: { log?: Log; onFatalError?: (kind: FatalErrorKind, err: Error) => void },
+  config: {
+    log?: Log
+    onFatalError?: (kind: FatalErrorKind, err: Error) => void
+  },
 ): void => {
   const code = err.code
   if (code === "EMFILE" || code === "ENFILE") {
-    config.log?.("ERROR", `httpServer FATAL: ${code} (file descriptor exhaustion).`)
+    config.log?.(
+      "ERROR",
+      `httpServer FATAL: ${code} (file descriptor exhaustion).`,
+    )
     if (config.onFatalError) {
       config.onFatalError("fd-exhaustion", err)
       return
@@ -167,10 +192,7 @@ export const startWsServer = (config: WsServerConfig) => {
       void err
     })
 
-    const accept = config.session.attachBrowser(
-      conn,
-      extractLastSessionId(req),
-    )
+    const accept = config.session.attachBrowser(conn, extractLastSessionId(req))
     if (accept === "superseded") {
       ws.close(WS_CLOSE_CODES.superseded, "another_browser_connected")
       return

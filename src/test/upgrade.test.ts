@@ -1,17 +1,26 @@
 import { execSync } from "node:child_process"
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { describe, expect, it } from "vitest"
+import { join, relative } from "node:path"
+import { describe, expect, it, vi } from "vitest"
+import { ALL_AGENT_IDS } from "../agent/agentPresets.js"
 import { parseCli } from "../cli.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { buildAgents, type AgentConfig } from "../setup/agents.js"
+import { writeAgentEntry } from "../setup/applyConfig.js"
 import {
   codexNotFoundError,
   type ExecFn,
   type ExecResult,
 } from "../setup/codexCli.js"
-import { describeOldPin, upgradeAgent } from "../setup/runUpgrade.js"
+import { setupLabelOf } from "../setup/runSetup.js"
+import { describeOldPin, runUpgrade, upgradeAgent } from "../setup/runUpgrade.js"
 
 const SPEC = `@questdb/mcp-server-questdb@${MCP_BRIDGE_VERSION}`
 const agents = buildAgents()
@@ -57,7 +66,7 @@ describe("describeOldPin", () => {
 })
 
 describe("upgradeAgent — PUT semantics", () => {
-  it("replaces a hand-written entry wholesale, carrying only env", async () => {
+  it("replaces how a hand-written entry starts, carrying only env", async () => {
     const path = tmpPath(
       "config.json",
       JSON.stringify({
@@ -135,7 +144,10 @@ describe("upgradeAgent — PUT semantics", () => {
       "config.json",
       JSON.stringify({
         mcpServers: {
-          questdb: { command: "npx", args: ["-y", "@questdb/mcp-bridge@0.0.1"] },
+          questdb: {
+            command: "npx",
+            args: ["-y", "@questdb/mcp-bridge@0.0.1"],
+          },
           other: sibling,
         },
       }),
@@ -178,8 +190,6 @@ describe("upgradeAgent — PUT semantics", () => {
             type: "local",
             command: ["npx", "-y", "@questdb/mcp-bridge@0.1.0"],
             environment: { CONSOLE_ORIGIN: "http://x" },
-            // PUT: a hand-disabled entry comes back enabled, like setup wrote it
-            enabled: false,
           },
         },
       }),
@@ -198,16 +208,166 @@ describe("upgradeAgent — PUT semantics", () => {
     })
   })
 
+  const oldLaunch = {
+    command: "npx",
+    args: ["-y", "@questdb/mcp-server-questdb@0.5.0"],
+    env: { CONSOLE_ORIGIN: "http://x" },
+  }
+  const newLaunch = { ...oldLaunch, args: ["-y", SPEC] }
+  const remote = { url: "http://x/mcp", headers: { Authorization: "Bearer a" } }
+  const copilotLimit = { type: "local", tools: ["list_notebooks"] }
+  it.each([
+    ["copilot", oldLaunch, { ...copilotLimit, timeout: 5000 }],
+    ["antigravity", oldLaunch, { enabledTools: ["list_notebooks"] }],
+    ["pi", oldLaunch, { excludeTools: ["run_query"], disabled: false }],
+    // An entry can't both launch a command and point at a remote server.
+    [
+      "copilot",
+      { type: "http", ...remote, oauthClientId: "a", oauthScopes: ["b"] },
+      { ...copilotLimit, oidc: true },
+    ],
+    [
+      "antigravity",
+      { serverUrl: "http://x/mcp", headers: {}, oauth: { clientId: "a" } },
+      { disabledTools: ["a"], timeoutSeconds: 600 },
+    ],
+    ["pi", { type: "http", ...remote }, { exposure: "direct", timeout: 9 }],
+    ["pi", { ...remote, oauth: {}, auth: { provider: "a" } }, { cwd: "/a" }],
+    ["claude", oldLaunch, { timeout: 600_000 }],
+    ["claude", { type: "http", ...remote, headersHelper: "a" }, { timeout: 9 }],
+    ["cursor", oldLaunch, { enabledTools: ["a"], envFile: "/a/.env" }],
+    [
+      "cursor",
+      { ...remote, auth: { CLIENT_ID: "a" }, tls: {}, placement: "client" },
+      { enabledTools: ["a"] },
+    ],
+    ["gemini", oldLaunch, { includeTools: ["a"], trust: true, timeout: 9 }],
+    [
+      "gemini",
+      { httpUrl: "http://x/mcp", headers: {}, authProviderType: "a" },
+      { excludeTools: ["a"], description: "a" },
+    ],
+  ] as const)(
+    "changes only how the %s entry starts the server (from %j)",
+    async (id, launch, userFields) => {
+      // Given an entry the user limited by hand
+      const config = JSON.stringify({
+        mcpServers: { questdb: { ...userFields, ...launch } },
+      })
+      const upgraded = at(agents[id], tmpPath("mcp.json", config))
+      const setUp = at(agents[id], tmpPath("mcp.json", config))
+
+      // When upgrading it, or running setup again
+      expect((await upgradeAgent(upgraded)).kind).toBe("updated")
+      await writeAgentEntry(setUp, newLaunch.env)
+
+      // Then it launches this version and the user's fields stay
+      const entryOf = (agent: AgentConfig) =>
+        (
+          JSON.parse(readFileSync(agent.configPaths[0], "utf-8")) as {
+            mcpServers: { questdb: Record<string, unknown> }
+          }
+        ).mcpServers.questdb
+      const { env, ...bareLaunch } = newLaunch
+      expect(entryOf(upgraded)).toEqual({
+        ...userFields,
+        ...("command" in launch ? newLaunch : bareLaunch),
+      })
+      expect(entryOf(setUp)).toEqual({ ...userFields, ...bareLaunch, env })
+      expect((await upgradeAgent(upgraded)).kind).toBe("current")
+    },
+  )
+
+  it.each(
+    ALL_AGENT_IDS.filter((id) => id !== "codex").flatMap((id) => [
+      [id, { disabled: true }] as const,
+      [id, { enabled: false }] as const,
+    ]),
+  )("turns a %s entry with %j on in setup, not in upgrade", async (id, off) => {
+    // Given an entry that is turned off, of this version and of another
+    const agent = agents[id]
+    const entryOf = ({ configPaths }: AgentConfig) =>
+      (
+        JSON.parse(readFileSync(configPaths[0], "utf-8")) as Record<
+          string,
+          Record<string, unknown>
+        >
+      )[agent.configKey].questdb
+    const right = agent.buildEntry({}, { timeout: 9 })
+    const old = { ...right, command: "old" }
+    const write = (entry: Record<string, unknown>) =>
+      at(
+        agent,
+        tmpPath(
+          "mcp.json",
+          JSON.stringify({
+            [agent.configKey]: { questdb: { ...entry, ...off } },
+          }),
+        ),
+      )
+
+    // When upgrading each
+    const [upgraded, upgradedOld] = [write(right), write(old)]
+    const kinds = [
+      (await upgradeAgent(upgraded)).kind,
+      (await upgradeAgent(upgradedOld)).kind,
+    ]
+
+    // Then both have this version and stay off
+    expect(kinds).toEqual(["current", "updated"])
+    expect(entryOf(upgraded)).toEqual({ ...right, ...off })
+    expect(entryOf(upgradedOld)).toEqual({ ...right, ...off })
+
+    // And when setup runs on each, twice, it turns them on and says so once
+    for (const target of [write(right), write(old)]) {
+      const first = await writeAgentEntry(target, {})
+      const second = await writeAgentEntry(target, {})
+      expect([first, second].map(setupLabelOf)).toEqual([
+        "configured (updated)",
+        "configured",
+      ])
+      expect(entryOf(target)).toEqual(right)
+    }
+  })
+
+  it("keeps the timeout and folder of an OpenCode entry", async () => {
+    // Given a remote entry with fields the user added
+    const userFields = { timeout: 60_000, cwd: "/a" }
+    const config = JSON.stringify({
+      mcp: { questdb: { type: "remote", ...remote, oauth: {}, ...userFields } },
+    })
+    const upgraded = tmpPath("opencode.json", config)
+    const setUp = tmpPath("opencode.json", config)
+
+    // When upgrading it, or running setup again
+    await upgradeAgent(at(agents.opencode, upgraded))
+    await writeAgentEntry(at(agents.opencode, setUp), {})
+
+    // Then it launches this version and those fields stay
+    for (const path of [upgraded, setUp])
+      expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({
+        mcp: {
+          questdb: {
+            ...userFields,
+            type: "local",
+            command: ["npx", "-y", SPEC],
+            enabled: true,
+          },
+        },
+      })
+  })
+
   // Codex is delegated to its own CLI: `codex mcp get --json` to read,
   // `codex mcp add` to PUT. These tests fake the exec; the real binary is
   // exercised by the integration suite below.
   const codexGetJson = (
     args: string[],
     env?: Record<string, string>,
+    enabled = true,
   ): string =>
     JSON.stringify({
       name: "questdb",
-      enabled: true,
+      enabled,
       transport: {
         type: "stdio",
         command: "npx",
@@ -231,6 +391,59 @@ describe("upgradeAgent — PUT semantics", () => {
     }
     return { exec, calls }
   }
+
+  const windows = process.platform === "win32"
+  it.each(windows ? ["absolute"] : ["absolute", "relative", "unusable"])(
+    "does not skip an existing Codex entry (%s PATH lookup)",
+    async (kind) => {
+      // Given a stand-in CLI on PATH and no other Codex installation
+      const bin = mkdtempSync(join(tmpdir(), "qdb-upgrade-"))
+      const entry = codexGetJson(["-y", "@questdb/mcp-server-questdb@0.3.0"])
+      try {
+        vi.stubEnv("HOME", bin)
+        vi.stubEnv("USERPROFILE", bin)
+        vi.stubEnv("APPDATA", undefined)
+        vi.stubEnv("CODEX_HOME", bin)
+        vi.stubEnv("CODEX_PATH", undefined)
+        vi.stubEnv(
+          "PATH",
+          kind === "absolute" ? bin : relative(process.cwd(), bin),
+        )
+        const interpreter =
+          kind === "unusable" ? join(bin, "missing") : "/bin/sh"
+        writeFileSync(
+          join(bin, windows ? "codex.cmd" : "codex"),
+          windows
+            ? `@echo off\r\n>>"%CODEX_HOME%\\calls" echo %*\r\nif "%2"=="get" echo ${entry}\r\n`
+            : `#!${interpreter}\necho "$*" >> "$CODEX_HOME/calls"\nif [ "$2" = get ]; then echo '${entry}'; fi\n`,
+          { mode: 0o755 },
+        )
+
+        // When upgrade discovers Codex and asks it to update the entry
+        const result = await upgradeAgent(buildAgents().codex)
+
+        // Then upgrade either reports an actionable failure or updates the pin
+        if (kind === "unusable") {
+          expect(result.kind).toBe("failed")
+          if (result.kind === "failed")
+            expect(result.error).toContain(
+              "set CODEX_PATH to the absolute path",
+            )
+          return
+        }
+        expect(result).toMatchObject({ kind: "updated", from: "0.3.0" })
+        expect(
+          readFileSync(join(bin, "calls"), "utf8").trim().split(/\r?\n/),
+        ).toEqual([
+          "mcp get questdb --json",
+          `mcp add questdb -- npx -y ${SPEC}`,
+        ])
+      } finally {
+        vi.unstubAllEnvs()
+        rmSync(bin, { recursive: true, force: true })
+      }
+    },
+  )
 
   it("re-pins codex via `codex mcp add`, re-passing the existing env", async () => {
     const { exec, calls } = fakeCodex([
@@ -268,6 +481,30 @@ describe("upgradeAgent — PUT semantics", () => {
     expect(r.kind).toBe("current")
     expect(calls).toHaveLength(1)
   })
+
+  it.each([
+    [SPEC, "current"],
+    ["@questdb/mcp-server-questdb@0.5.0", "off"],
+  ])(
+    "leaves a Codex entry of %s alone that is turned off",
+    async (spec, kind) => {
+      // Given an entry that `codex mcp add` would turn on
+      const { exec, calls } = fakeCodex([
+        {
+          code: 0,
+          stdout: codexGetJson(["-y", spec], undefined, false),
+          stderr: "",
+        },
+      ])
+
+      // When upgrading it
+      const r = await upgradeAgent(agents.codex, exec)
+
+      // Then it is only read
+      expect(r.kind).toBe(kind)
+      expect(calls).toEqual([["mcp", "get", "questdb", "--json"]])
+    },
+  )
 
   it("reports codex absent when no questdb server is configured", async () => {
     const { exec } = fakeCodex([
@@ -399,7 +636,10 @@ describe("upgradeAgent — PUT semantics", () => {
       "config.json",
       JSON.stringify({
         mcpServers: {
-          questdb: { command: "npx", args: ["-y", "@questdb/mcp-bridge@0.0.1"] },
+          questdb: {
+            command: "npx",
+            args: ["-y", "@questdb/mcp-bridge@0.0.1"],
+          },
         },
       }),
     )
@@ -435,6 +675,92 @@ describe("upgradeAgent — PUT semantics", () => {
     const r = await upgradeAgent(at(agents.claude, path))
     expect(r.kind).toBe("failed")
     expect(readFileSync(path, "utf-8")).toBe(raw)
+  })
+
+  it("reports removed non-env Codex settings when upgrade overwrites an entry", async () => {
+    // Given a Codex entry with hand-added tool_timeout_sec and disabled_tools
+    const codexExec: ExecFn = vi.fn((args: string[]) => {
+      if (args[0] === "mcp" && args[1] === "get") {
+        return Promise.resolve({
+          code: 0,
+          stdout: JSON.stringify({
+            name: "questdb",
+            enabled: true,
+            tool_timeout_sec: 120,
+            disabled_tools: ["delete_tab"],
+            transport: {
+              type: "stdio",
+              command: "npx",
+              args: ["-y", "@questdb/mcp-server-questdb@0.5.0"],
+              env: {},
+            },
+          }),
+          stderr: "",
+        })
+      }
+      return Promise.resolve({ code: 0, stdout: "", stderr: "" })
+    })
+
+    // When upgradeAgent replaces the Codex entry
+    const outcome = await upgradeAgent(agents.codex, codexExec)
+
+    // Then the outcome records the removed settings for runUpgrade to warn the user
+    expect(outcome).toMatchObject({
+      kind: "updated",
+      from: "0.5.0",
+      lost: ["disabled_tools", "tool_timeout_sec"],
+    })
+  })
+
+  it("prints a non-fatal advisory during runUpgrade when Grok Build has ~/.grok/config.toml", async () => {
+    // Given a home with an older ~/.cursor/mcp.json entry and an existing ~/.grok/config.toml
+    const home = mkdtempSync(join(tmpdir(), "qdb-upgrade-grok-"))
+    const cursorDir = join(home, ".cursor")
+    const grokDir = join(home, ".grok")
+    mkdirSync(cursorDir, { recursive: true })
+    mkdirSync(grokDir, { recursive: true })
+    writeFileSync(
+      join(cursorDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          questdb: {
+            command: "npx",
+            args: ["-y", "@questdb/mcp-server-questdb@0.5.0"],
+          },
+        },
+      }),
+    )
+    const tomlPath = join(grokDir, "config.toml")
+    const originalToml = '[mcp_servers.questdb]\ncommand = "custom"\n'
+    writeFileSync(tomlPath, originalToml)
+    vi.stubEnv("HOME", home)
+    vi.stubEnv("USERPROFILE", home)
+    vi.stubEnv("PATH", "")
+    vi.stubEnv("GROK_HOME", undefined)
+    vi.stubEnv("CODEX_HOME", join(home, ".codex"))
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(home, ".claude"))
+    vi.stubEnv("COPILOT_HOME", join(home, ".copilot"))
+    vi.stubEnv("PI_CODING_AGENT_DIR", join(home, ".pi", "agent"))
+    const lines: string[] = []
+    const logSpy = vi
+      .spyOn(console, "log")
+      .mockImplementation((...args) => void lines.push(args.join(" ")))
+    try {
+      // When runUpgrade runs
+      const code = await runUpgrade()
+
+      // Then it upgrades ~/.cursor/mcp.json, leaves config.toml untouched, and prints the precedence note
+      expect(code).toBe(0)
+      const output = lines.join("\n")
+      expect(output).toContain("Grok Build:")
+      expect(output).toContain(tomlPath)
+      expect(output).toContain("was not edited")
+      expect(readFileSync(tomlPath, "utf8")).toBe(originalToml)
+    } finally {
+      logSpy.mockRestore()
+      vi.unstubAllEnvs()
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 })
 

@@ -1,10 +1,25 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
   BridgeSession,
+  mcpClientNameOf,
   type BrowserConn,
   type BridgeSessionConfig,
 } from "../bridgeSession.js"
+import type {
+  AgentPromptMessage,
+  AgentResume,
+  AgentState,
+  AgentStatusMessage,
+} from "../agentProtocol.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
+import {
+  CONSOLE_AGENT_CHAT_WAIT_MS,
+  watchConsoleAgentChat,
+} from "../agent/connect.js"
+import { describeAgentError } from "../agent/agentErrors.js"
+import type { AgentToolsState, LastMessage } from "../agent/agentChat.js"
+import { WebSocket } from "ws"
+import { createBrowserConn } from "../wsServer.js"
 import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
 import {
   WS_CLOSE_CODES,
@@ -31,6 +46,7 @@ const makeFakeBrowser = () => {
   const conn: BrowserConn = {
     send: (msg) => {
       sent.push(msg)
+      return true
     },
     close: (code, reason) => {
       closed = { code, reason }
@@ -70,6 +86,7 @@ const sendHello = (
   tools = helloTools,
   permissions: MCPPermissions = grantedPermissions,
   expectedBridgeVersion: string = MCP_BRIDGE_VERSION,
+  agentResume?: AgentResume,
 ) => {
   session.handleMessage({
     v: expectedBridgeVersion,
@@ -80,6 +97,7 @@ const sendHello = (
     consoleOrigin: "http://127.0.0.1:9000",
     tools,
     permissions,
+    agentResume,
   })
 }
 
@@ -838,7 +856,7 @@ describe("BridgeSession — disconnect", () => {
     vi.advanceTimersByTime(5_000) // t=5s
     const b = makeFakeBrowser()
     session.attachBrowser(b.conn, sessionId1)
-    sendHello(session) // reconnect #1 clears grace and mints a new id
+    sendHello(session) // reconnect #1 clears grace
     const sessionId2 = getSessionId(session)
     vi.advanceTimersByTime(5_000) // t=10s
     // Drop #2: a fresh 30s grace must start now (→ t=40s), not stay anchored to
@@ -1209,16 +1227,29 @@ describe("BridgeSession — deep link", () => {
   it("uses the configured origin and rejects a conflicting request", () => {
     const { session } = makeSession()
     expect(session.beginPairingAttempt()).toBeUndefined()
-    expect(session.beginPairingAttempt("https://other.example")?.reason).toBe("console_origin_conflict")
-    expect(new URL(session.buildDeepLink()).origin).toBe("http://127.0.0.1:9000")
+    const conflict = session.beginPairingAttempt("https://other.example")
+    expect(conflict?.reason).toBe("console_origin_conflict")
+    expect(conflict?.userMessage).toContain("MCP server")
+    expect(conflict?.userMessage).not.toMatch(/\bpair|bridge|WebSocket/i)
+    expect(new URL(session.buildDeepLink()).origin).toBe(
+      "http://127.0.0.1:9000",
+    )
   })
 
   it("reuses the first valid user URL for the link and listener", () => {
     const { session } = makeSession({ consoleOrigin: undefined })
-    expect(session.beginPairingAttempt("file:///bad")?.reason).toBe("invalid_console_origin")
+    expect(session.beginPairingAttempt("file:///bad")?.reason).toBe(
+      "invalid_console_origin",
+    )
     expect(session.getAllowedOrigins()).toEqual([])
-    expect(session.beginPairingAttempt("https://db.example/console/?tab=1#editor")).toBeUndefined()
-    expect(session.beginPairingAttempt("https://other.example")?.reason).toBe("console_origin_conflict")
+    expect(
+      session.beginPairingAttempt("https://db.example/console/?tab=1#editor"),
+    ).toBeUndefined()
+    const conflict = session.beginPairingAttempt("https://other.example")
+    expect(conflict?.reason).toBe("console_origin_conflict")
+    expect(conflict?.userMessage).toContain("MCP server")
+    expect(conflict?.userMessage).toContain("connect")
+    expect(conflict?.userMessage).not.toMatch(/\bpair|bridge|WebSocket/i)
     expect(session.beginPairingAttempt()).toBeUndefined()
     expect(session.getAllowedOrigins()).toEqual(["https://db.example"])
     const url = new URL(session.buildDeepLink())
@@ -1241,6 +1272,52 @@ describe("BridgeSession — deep link", () => {
     const { session } = makeSession({ getPort: () => 0 })
     expect(() => session.buildDeepLink()).toThrow(/not listening/)
     expect(() => session.getCredentials()).toThrow(/not listening/)
+  })
+})
+
+describe("BridgeSession — MCP client name", () => {
+  it("names the MCP client in the pairing link and the hello_ack", () => {
+    // Given a session whose MCP client said who it is
+    const { session } = makeSession()
+    session.setMcpClient("claude-code")
+    const browser = makeFakeBrowser()
+
+    // When a console pairs
+    const link = new URL(session.buildDeepLink())
+    session.attachBrowser(browser.conn)
+    sendHello(session)
+    const ack = browser.sent.find((m) => m.type === "hello_ack")
+
+    // Then
+    expect(link.searchParams.get("mcp-client")).toBe("claude-code")
+    expect(link.searchParams.get("mcp-agent")).toBeNull()
+    expect(ack).toMatchObject({ mcpClient: { name: "claude-code" } })
+    expect(ack).not.toHaveProperty("agent")
+  })
+
+  it("leaves the name out when the client sent none", () => {
+    // Given
+    const { session } = makeSession()
+    session.setMcpClient(undefined)
+    const browser = makeFakeBrowser()
+
+    // When
+    const link = new URL(session.buildDeepLink())
+    session.attachBrowser(browser.conn)
+    sendHello(session)
+    const ack = browser.sent.find((m) => m.type === "hello_ack")
+
+    // Then
+    expect(link.searchParams.has("mcp-client")).toBe(false)
+    expect(ack).not.toHaveProperty("mcpClient")
+  })
+
+  it("cleans the name: no control characters, at most 64 characters", () => {
+    expect(mcpClientNameOf("  codex-mcp-client\n")).toBe("codex-mcp-client")
+    expect(mcpClientNameOf("a\u0000b\u001bc")).toBe("abc")
+    expect(mcpClientNameOf("x".repeat(100))).toBe("x".repeat(64))
+    expect(mcpClientNameOf("  ")).toBeNull()
+    expect(mcpClientNameOf(42)).toBeNull()
   })
 })
 
@@ -1343,7 +1420,9 @@ describe("BridgeSession — tool argument validation", () => {
         } else {
           const result = await pending
           expect(result.isError).toBe(true)
-          expect(result.content[0]?.text).toContain("does not support left-axis settings")
+          expect(result.content[0]?.text).toContain(
+            "does not support left-axis settings",
+          )
         }
         session.handleSocketClose(browser.conn)
       }
@@ -1588,6 +1667,7 @@ describe("BridgeSession — send failure", () => {
     const conn: BrowserConn = {
       send: (msg) => {
         if (msg.type === "tool_call") throw new Error("socket dead")
+        return true
       },
       close: () => {},
       terminate: () => {},
@@ -1714,5 +1794,677 @@ describe("BridgeSession — timer lifecycle", () => {
     expect(out.isError).toBe(true)
     expect(out.content[0]?.text).toMatch(/cancelled/)
     expect(vi.getTimerCount()).toBe(baselineTimers)
+  })
+})
+
+describe("BridgeSession — agent channel", () => {
+  const agentInfo = { id: "claude", label: "Claude Code", cwd: "/work" }
+
+  const makeAgentChannel = () => ({
+    info: agentInfo,
+    turnSignalFor: vi.fn(),
+    handleBrowserMessage: vi.fn(),
+    handleRejectedMessage: vi.fn(),
+    onBrowserAttached: vi.fn(),
+    onBrowserDetached: vi.fn(),
+    onPingSent: vi.fn(),
+  })
+
+  const agentPrompt: AgentPromptMessage = {
+    v: MCP_BRIDGE_VERSION,
+    type: "agent_prompt",
+    conversationId: "c1",
+    turnId: "t1",
+    prompt: [{ type: "text", text: "hi" }],
+  }
+
+  it("names the agent in the pairing link and the hello_ack, and tells the agent when the console pairs and leaves", () => {
+    // Given a session with an agent channel
+    const { session } = makeSession()
+    const channel = makeAgentChannel()
+    session.attachAgentChannel(channel)
+    const browser = makeFakeBrowser()
+
+    // When a console pairs, then its socket closes
+    const link = new URL(session.buildDeepLink())
+    session.attachBrowser(browser.conn)
+    const attachedBeforeHello = channel.onBrowserAttached.mock.calls.length
+    sendHello(session)
+    const ack = browser.sent.find((m) => m.type === "hello_ack")
+    const detachedWhilePaired = channel.onBrowserDetached.mock.calls.length
+    session.handleSocketClose(browser.conn)
+
+    // Then
+    expect(link.searchParams.get("mcp-agent")).toBe("Claude Code")
+    expect(link.searchParams.get("mcp-agent-cwd")).toBe("/work")
+    expect(ack).toMatchObject({ type: "hello_ack", agent: agentInfo })
+    expect(attachedBeforeHello).toBe(0)
+    expect(channel.onBrowserAttached).toHaveBeenCalledTimes(1)
+    expect(detachedWhilePaired).toBe(0)
+    expect(channel.onBrowserDetached).toHaveBeenCalledTimes(1)
+  })
+
+  it("passes on agent frames only from a paired console, and only well formed ones", () => {
+    // Given a session with an agent channel and a connected console
+    const log = vi.fn()
+    const { session } = makeSession({ log })
+    const channel = makeAgentChannel()
+    session.attachAgentChannel(channel)
+    const browser = makeFakeBrowser()
+    session.attachBrowser(browser.conn)
+
+    const agentCancel = {
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_cancel" as const,
+      conversationId: "c1",
+      turnId: "t1",
+    }
+
+    // When the console sends a prompt before its hello, then a malformed one,
+    // a well formed one and a Stop after it
+    session.handleMessage(agentPrompt)
+    sendHello(session)
+    session.handleMessage({ ...agentPrompt, conversationId: "" })
+    session.handleMessage(agentPrompt)
+    session.handleMessage(agentCancel)
+
+    // Then only the well formed frames from the paired console reach the agent,
+    // with all they say
+    expect(channel.handleBrowserMessage.mock.calls).toEqual([
+      [agentPrompt],
+      [agentCancel],
+    ])
+    expect(log).toHaveBeenCalledWith("WARN", "agent frame rejected: malformed")
+  })
+
+  it("sends agent frames only to a paired console, and names the conversation of a tool call", async () => {
+    // Given a session with an agent channel and a live turn on c1
+    const { session } = makeSession()
+    const channel = makeAgentChannel()
+    const activeTurn = new AbortController()
+    channel.turnSignalFor.mockImplementation((conversationId) =>
+      conversationId === "c1" ? activeTurn.signal : undefined,
+    )
+    session.attachAgentChannel(channel)
+    const browser = makeFakeBrowser()
+    const status: AgentStatusMessage = {
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_status",
+      state: "ready",
+      config: null,
+      error: null,
+      commands: [],
+      acceptsImages: false,
+    }
+
+    // When the agent sends before a console connects, while it connects, and
+    // once it has paired, then calls a tool
+    const sentUnconnected = session.sendToBrowser(status)
+    session.attachBrowser(browser.conn)
+    const sentBeforeHello = session.sendToBrowser(status)
+    sendHello(session)
+    const sentPaired = session.sendToBrowser(status)
+    const ac = new AbortController()
+    const call = session.callBrowserTool("list_cells", {}, ac.signal, "c1")
+    ac.abort()
+    await call
+
+    // Then only the paired console gets the frame, and the call names "c1"
+    expect(sentUnconnected).toBe(false)
+    expect(sentBeforeHello).toBe(false)
+    expect(sentPaired).toBe(true)
+    expect(browser.sent.filter((m) => m.type === "agent_status")).toHaveLength(
+      1,
+    )
+    expect(browser.sent.find((m) => m.type === "tool_call")).toMatchObject({
+      name: "list_cells",
+      conversationId: "c1",
+    })
+  })
+
+  it.each([
+    {
+      label: "conversationId is omitted",
+      conversationId: undefined,
+      turnSignal: () => new AbortController().signal,
+    },
+    {
+      label: "no turn is active",
+      conversationId: "c1",
+      turnSignal: () => undefined,
+    },
+    {
+      label: "the turn was stopped",
+      conversationId: "c1",
+      turnSignal: () => AbortSignal.abort(),
+    },
+  ])(
+    "rejects a chat-mode tool call when $label",
+    async ({ conversationId, turnSignal }) => {
+      // Given a paired session in chat mode
+      const { session } = makeSession()
+      const channel = makeAgentChannel()
+      channel.turnSignalFor.mockImplementation(turnSignal)
+      session.attachAgentChannel(channel)
+      const browser = makeFakeBrowser()
+      session.attachBrowser(browser.conn)
+      sendHello(session)
+
+      // When a tool is called without a live non-aborted turn
+      const result = await session.callBrowserTool(
+        "list_cells",
+        {},
+        undefined,
+        conversationId,
+      )
+
+      // Then it fails closed without dispatching to the browser
+      expect(result.isError).toBe(true)
+      expect(result.content[0].text).toMatch(/^CANCELLED: /)
+      expect(browser.sent.some((m) => m.type === "tool_call")).toBe(false)
+    },
+  )
+
+  it("opens a console served under a path at that path", () => {
+    // Given
+    const { session } = makeSession({
+      consoleOrigin: "https://questdb.acme.io/questdb/",
+    })
+
+    // When
+    const link = new URL(session.buildDeepLink())
+
+    // Then
+    expect(`${link.origin}${link.pathname}`).toBe(
+      "https://questdb.acme.io/questdb/",
+    )
+    expect(link.searchParams.get("mcp-pair")).toBe("1")
+  })
+
+  it("tells the agent whether the console that pairs is the one that left", () => {
+    // Given a session with an agent channel and a paired console
+    const { session } = makeSession()
+    const channel = makeAgentChannel()
+    session.attachAgentChannel(channel)
+    const first = makeFakeBrowser()
+    session.attachBrowser(first.conn)
+    sendHello(session)
+    const issued = getSessionId(session)
+
+    // When the same console takes over its stale socket, then leaves and
+    // comes back, then a reloaded page pairs without the session it had
+    const takeover = makeFakeBrowser()
+    session.attachBrowser(takeover.conn, issued)
+    sendHello(session)
+    session.handleSocketClose(takeover.conn)
+    const back = makeFakeBrowser()
+    session.attachBrowser(back.conn, issued)
+    sendHello(session)
+    session.handleSocketClose(back.conn)
+    const reloaded = makeFakeBrowser()
+    session.attachBrowser(reloaded.conn)
+    sendHello(session)
+    session.handleSocketClose(reloaded.conn)
+    const stranger = makeFakeBrowser()
+    session.attachBrowser(stranger.conn, "some-other-session")
+    sendHello(session)
+
+    // Then
+    expect(
+      channel.onBrowserAttached.mock.calls.map((args): unknown => args[0]),
+    ).toEqual([false, true, true, false, false])
+  })
+
+  it.each(
+    ["its hello", "the answer to its hello"].flatMap((lost) => [
+      { lost, isNoticed: true },
+      { lost, isNoticed: false },
+    ]),
+  )(
+    "takes back a console whose first reconnect lost $lost (the server noticed the loss: $isNoticed)",
+    async ({ lost, isNoticed }) => {
+      // Given a tool call of a console whose connection was cut
+      vi.useFakeTimers()
+      const { session } = makeSession({ getDeadlineMs: () => null })
+      const channel = makeAgentChannel()
+      channel.turnSignalFor.mockReturnValue(new AbortController().signal)
+      session.attachAgentChannel(channel)
+      const first = makeFakeBrowser()
+      session.attachBrowser(first.conn)
+      sendHello(session)
+      const issued = getSessionId(session)
+      const result = session.callBrowserTool("list_cells", {}, undefined, "c1")
+      const call = first.sent.find((m) => m.type === "tool_call") as {
+        requestId: string
+      }
+      session.handleSocketClose(first.conn)
+
+      // When its first reconnect dies, so that it still has the ID it was
+      // issued, and it tries again
+      const retry = makeFakeBrowser()
+      session.attachBrowser(retry.conn, issued)
+      if (lost !== "its hello") sendHello(session)
+      if (isNoticed) session.handleSocketClose(retry.conn)
+      const back = makeFakeBrowser()
+      const accepted = session.attachBrowser(back.conn, issued)
+      sendHello(session)
+      session.handleSocketClose(retry.conn)
+
+      // Then it is the same console, which can still answer the call
+      expect(accepted).toBe("accepted")
+      expect(back.sent.find((m) => m.type === "hello_ack")).toMatchObject({
+        resumed: true,
+        sessionId: issued,
+      })
+      expect(channel.onBrowserAttached.mock.lastCall?.[0]).toBe(true)
+      vi.advanceTimersByTime(9_000)
+      session.handleMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "tool_result",
+        requestId: call.requestId,
+        content: [{ type: "text", text: "ok" }],
+      })
+      expect((await result).content[0].text).toBe("ok")
+    },
+  )
+
+  it("does not let a console that comes back replace another one that is connecting", () => {
+    // Given a console that left, and a new page that has not said hello yet
+    const { session } = makeSession()
+    const first = makeFakeBrowser()
+    session.attachBrowser(first.conn)
+    sendHello(session)
+    const issued = getSessionId(session)
+    session.handleSocketClose(first.conn)
+    session.attachBrowser(makeFakeBrowser().conn)
+
+    // When
+    const accepted = session.attachBrowser(makeFakeBrowser().conn, issued)
+
+    // Then
+    expect(accepted).toBe("superseded")
+  })
+
+  const resume = {
+    lastSeq: 7,
+    turns: [
+      { conversationId: "c1", turnId: "t1", cancelled: true as const },
+      { conversationId: "c1", turnId: "t2" },
+    ],
+  }
+
+  it.each<{ sent: string; agentResume: unknown; passedOn?: AgentResume }>([
+    { sent: "what it has", agentResume: resume, passedOn: resume },
+    { sent: "nothing on it", agentResume: undefined },
+    { sent: "a wrong number", agentResume: { ...resume, lastSeq: -1 } },
+  ])(
+    "pairs a returning console that sends $sent, and passes on only what is well formed",
+    ({ agentResume, passedOn }) => {
+      // Given a console that was paired
+      const log = vi.fn()
+      const { session } = makeSession({ log })
+      const channel = makeAgentChannel()
+      session.attachAgentChannel(channel)
+      const first = makeFakeBrowser()
+      session.attachBrowser(first.conn)
+      sendHello(session)
+      const issued = getSessionId(session)
+      session.handleSocketClose(first.conn)
+
+      // When
+      const back = makeFakeBrowser()
+      session.attachBrowser(back.conn, issued)
+      sendHello(
+        session,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        agentResume as AgentResume,
+      )
+
+      // Then
+      expect(back.sent.find((m) => m.type === "hello_ack")).toMatchObject({
+        resumed: true,
+      })
+      expect(channel.onBrowserAttached.mock.lastCall).toEqual([true, passedOn])
+      expect(log.mock.calls.filter(([level]) => level === "WARN")).toHaveLength(
+        passedOn || agentResume === undefined ? 0 : 1,
+      )
+    },
+  )
+
+  it("tells the agent once the console answered a ping", () => {
+    // Given a paired console and a ping
+    vi.useFakeTimers()
+    const { session } = makeSession()
+    const channel = makeAgentChannel()
+    const onAnswered = vi.fn()
+    channel.onPingSent.mockReturnValue(onAnswered)
+    session.attachAgentChannel(channel)
+    const browser = makeFakeBrowser()
+    session.attachBrowser(browser.conn)
+    sendHello(session)
+    vi.advanceTimersByTime(5_000)
+    const ping = browser.sent.find((m) => m.type === "ping")!
+    const pong = { ...ping, type: "pong" as const }
+
+    // When it answers another one, then this one, twice
+    session.handleMessage({ ...pong, nonce: "other" })
+    const answeredTooEarly = onAnswered.mock.calls.length
+    session.handleMessage(pong)
+    session.handleMessage(pong)
+
+    // Then
+    expect(answeredTooEarly).toBe(0)
+    expect(onAnswered).toHaveBeenCalledTimes(1)
+  })
+
+  it("passes a rejected prompt or answer on to the agent channel, so the console gets an answer", () => {
+    // Given a session with an agent channel and a paired console
+    const { session } = makeSession()
+    const channel = makeAgentChannel()
+    session.attachAgentChannel(channel)
+    session.attachBrowser(makeFakeBrowser().conn)
+    sendHello(session)
+
+    // When the console sends frames that fail validation
+    session.handleMessage({
+      ...agentPrompt,
+      prompt: [{ type: "text", text: "x".repeat(1_000_001) }],
+    })
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_question_answer",
+      requestId: "r1",
+      answers: Object.fromEntries(
+        Array.from({ length: 51 }, (_, i) => [`f${i}`, "a"]),
+      ),
+    })
+    session.handleMessage({ ...agentPrompt, turnId: "" })
+
+    // Then the prompt and the answer are rejected by id; a frame without one
+    // is only dropped
+    expect(channel.handleBrowserMessage).not.toHaveBeenCalled()
+    expect(channel.handleRejectedMessage.mock.calls).toEqual([
+      [
+        expect.objectContaining({
+          type: "agent_prompt",
+          conversationId: "c1",
+          turnId: "t1",
+          reason: expect.stringContaining("could not be sent") as string,
+        }),
+      ],
+      [
+        expect.objectContaining({
+          type: "agent_question_answer",
+          requestId: "r1",
+          reason: expect.stringContaining("could not be sent") as string,
+        }),
+      ],
+    ])
+  })
+
+  it.each<{
+    agent: string
+    answers: boolean
+    statuses: [AgentState, AgentToolsState, LastMessage, string?][]
+    printed: RegExp[]
+  }>([
+    {
+      agent: "ready agent in a console without agent chat",
+      answers: false,
+      statuses: [["ready", "listed", null]],
+      printed: [/does not work in the AI Assistant yet.*Update QuestDB/],
+    },
+    {
+      agent: "ready agent that answers a message",
+      answers: true,
+      statuses: [
+        ["ready", "listed", null],
+        ["ready", "listed", "answered"],
+      ],
+      printed: [/is ready in the Web Console/, /^Connected: /],
+    },
+    {
+      agent: "agent that is still starting",
+      answers: true,
+      statuses: [["starting", "unknown", null]],
+      printed: [],
+    },
+    {
+      agent: "signed-out agent that refuses each message until it recovers",
+      answers: true,
+      statuses: [
+        ["ready", "listed", null],
+        ["error", "listed", "failed", "Sign in first."],
+        ["starting", "unknown", "failed"],
+        ["ready", "unknown", "failed"],
+        ["ready", "listed", "failed"],
+        ["error", "listed", "failed", "Sign in first."],
+        ["ready", "listed", "failed"],
+        ["ready", "listed", "answered"],
+        ["starting", "unknown", null],
+        ["ready", "unknown", null],
+      ],
+      printed: [
+        /is ready in the Web Console/,
+        /does not work.*Sign in first\./,
+        /^Connected: /,
+      ],
+    },
+    {
+      agent: "agent that stops before it loaded its QuestDB tools",
+      answers: true,
+      statuses: [
+        ["ready", "unknown", null],
+        ["error", "unknown", null, "The agent stopped."],
+        ["starting", "unknown", null],
+        ["ready", "unknown", null],
+      ],
+      printed: [
+        /is ready in the Web Console/,
+        /does not work.*The agent stopped\./,
+        /is ready in the Web Console/,
+      ],
+    },
+    {
+      agent: "agent whose QuestDB tools fail with every message",
+      answers: true,
+      statuses: [
+        ["ready", "unknown", null],
+        ["error", "failed", null, "No tools."],
+        ["starting", "failed", null],
+        ["ready", "failed", null],
+        ["error", "failed", null, "No tools."],
+      ],
+      printed: [/is ready in the Web Console/, /does not work.*No tools\./],
+    },
+    {
+      agent: "agent that answers without the QuestDB tools, then stops",
+      answers: true,
+      statuses: [
+        ["ready", "unknown", null],
+        ["ready", "missing", "answered"],
+        ["ready", "missing", "answered"],
+        // Its sessions are forgotten before its state changes
+        ["ready", "missing", null],
+        ["error", "unknown", null, "The agent stopped."],
+      ],
+      printed: [
+        /is ready in the Web Console/,
+        /answered without the QuestDB tools.*tool allowlist/,
+        /does not work.*The agent stopped\./,
+      ],
+    },
+  ])(
+    "tells the terminal once about each state of a $agent",
+    ({ answers, statuses, printed }) => {
+      // Given a session whose agent channel connect watches
+      vi.useFakeTimers()
+      const { session } = makeSession()
+      const print = vi.fn<(lines: string[]) => void>()
+      const watched = watchConsoleAgentChat(makeAgentChannel(), print)
+      session.attachAgentChannel(watched)
+      const browser = makeFakeBrowser()
+      session.attachBrowser(browser.conn)
+      const settle = (seen: typeof statuses) => {
+        if (answers)
+          session.handleMessage({
+            v: MCP_BRIDGE_VERSION,
+            type: "agent_settings",
+            model: null,
+            effort: null,
+          })
+        for (const [state, tools, lastMessage, error = null] of seen)
+          watched.onAgentStatus(
+            {
+              v: MCP_BRIDGE_VERSION,
+              type: "agent_status",
+              state,
+              error,
+              config: null,
+            },
+            tools,
+            lastMessage,
+          )
+        vi.advanceTimersByTime(CONSOLE_AGENT_CHAT_WAIT_MS)
+      }
+
+      // When the console pairs, then reconnects with the session it was issued
+      sendHello(session)
+      settle(statuses)
+      const issued = getSessionId(session)
+      session.handleSocketClose(browser.conn)
+      session.attachBrowser(makeFakeBrowser().conn, issued)
+      sendHello(session)
+      settle(statuses.slice(-1))
+
+      // Then each state is printed once
+      expect(print.mock.calls.map(([lines]) => lines.join(" "))).toEqual(
+        printed.map((line) => expect.stringMatching(line) as string),
+      )
+    },
+  )
+
+  it("omits the AI Assistant restart hint when the error requires restarting connect", () => {
+    // Given an Antigravity session using GEMINI_API_KEY
+    const { session } = makeSession()
+    const print = vi.fn<(lines: string[]) => void>()
+    const watched = watchConsoleAgentChat(makeAgentChannel(), print)
+    session.attachAgentChannel(watched)
+    const browser = makeFakeBrowser()
+    session.attachBrowser(browser.conn)
+    sendHello(session)
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_settings",
+      model: null,
+      effort: null,
+    })
+
+    // When the agent fails with the GEMINI_API_KEY error that tells the user to restart connect
+    const apiKeyError = describeAgentError(
+      { code: -32000 },
+      {
+        id: "antigravity",
+        label: "Antigravity",
+        command: "agy",
+        args: [],
+        env: {},
+        authMethodId: "gemini-api-key",
+      },
+    )
+    watched.onAgentStatus(
+      {
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_status",
+        state: "error",
+        error: apiKeyError,
+        config: null,
+      },
+      "unknown",
+      null,
+    )
+
+    // Then the terminal does not contradict the error by offering to restart from the AI Assistant
+    expect(print).toHaveBeenLastCalledWith([
+      `Claude Code does not work in the AI Assistant. ${apiKeyError}`,
+    ])
+
+    // When a regular agent error occurs later
+    watched.onAgentStatus(
+      {
+        v: MCP_BRIDGE_VERSION,
+        type: "agent_status",
+        state: "error",
+        error: "The agent stopped.",
+        config: null,
+      },
+      "unknown",
+      null,
+    )
+
+    // Then the AI Assistant restart hint is still printed
+    expect(print).toHaveBeenLastCalledWith([
+      "Claude Code does not work in the AI Assistant. The agent stopped.",
+      "You can start it again from the AI Assistant.",
+    ])
+  })
+
+  it("reports a frame for a closing socket as not sent", () => {
+    // Given a paired console whose socket starts to close
+    const { session } = makeSession()
+    const socket = {
+      readyState: WebSocket.OPEN as number,
+      bufferedAmount: 0,
+      send: vi.fn(),
+      close: () => {},
+      terminate: () => {},
+    }
+    session.attachBrowser(createBrowserConn(socket, {}))
+    sendHello(session)
+    socket.readyState = WebSocket.CLOSING
+    socket.send.mockClear()
+
+    // When the agent sends a frame before the close event
+    const sent = session.sendToBrowser({
+      v: MCP_BRIDGE_VERSION,
+      type: "agent_turn_end",
+      conversationId: "c1",
+      turnId: "t1",
+      result: { outcome: "completed", stopReason: "end_turn", usage: null },
+    })
+
+    // Then it is reported as not sent, so the agent keeps it
+    expect(session.getState()).toBe("S1")
+    expect(sent).toBe(false)
+    expect(socket.send).not.toHaveBeenCalled()
+  })
+
+  it.each(
+    BUNDLED_FUNCTIONAL_TOOLS.filter(({ description }) =>
+      description.includes("get_pairing_credentials"),
+    ),
+  )("gives $name chat recovery before and after hello", (tool) => {
+    // Given a console with newer tool details but the same terminal guidance
+    const { session } = makeSession()
+    const live = { ...tool, description: `${tool.description} Console detail.` }
+
+    // When chat discovers the tool before and after the console connects
+    const warm = session.getChatTools().find((t) => t.name === tool.name)
+    session.attachBrowser(makeFakeBrowser().conn)
+    sendHello(session, "the-token", [live])
+    const [connected] = session.getChatTools()
+
+    // Then only the recovery paragraph changes, not the console's details
+    expect(warm?.description).not.toMatch(
+      /get_pairing_credentials|wait_for_pairing/,
+    )
+    expect(warm?.description).toMatch(
+      /BRIDGE_NOT_PAIRED.*retry .*once after a short wait/i,
+    )
+    expect(warm?.description).toContain(tool.description.split("\n\n")[1])
+    expect(connected.description).toBe(`${warm?.description} Console detail.`)
   })
 })

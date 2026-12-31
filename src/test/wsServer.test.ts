@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest"
 import { WebSocket } from "ws"
+import { tokensMatch } from "../sessionStore.js"
 import {
   createBrowserConn,
   handleServerRuntimeError,
@@ -41,9 +42,10 @@ describe("createBrowserConn — outbound send", () => {
     const conn = createBrowserConn(socket, {})
 
     // When a frame is sent
-    conn.send(ping)
+    const written = conn.send(ping)
 
     // Then it is serialized and written, and the socket is not terminated
+    expect(written).toBe(true)
     expect(socket.sent).toEqual([JSON.stringify(ping)])
     expect(socket.terminated).toBe(false)
   })
@@ -55,12 +57,16 @@ describe("createBrowserConn — outbound send", () => {
     const conn = createBrowserConn(socket, { bufferLimitBytes: 10, log })
 
     // When a frame is sent
-    conn.send(ping)
+    const written = conn.send(ping)
 
     // Then nothing is written, the socket is terminated, and it is logged
+    expect(written).toBe(false)
     expect(socket.sent).toEqual([])
     expect(socket.terminated).toBe(true)
-    expect(log).toHaveBeenCalledWith("WARN", expect.stringContaining("overflow"))
+    expect(log).toHaveBeenCalledWith(
+      "WARN",
+      expect.stringContaining("overflow"),
+    )
   })
 
   it("does not send when the socket is not open", () => {
@@ -69,10 +75,42 @@ describe("createBrowserConn — outbound send", () => {
     const conn = createBrowserConn(socket, {})
 
     // When a frame is sent
-    conn.send(ping)
+    const written = conn.send(ping)
 
-    // Then nothing is written
+    // Then nothing is written, and the caller is told
+    expect(written).toBe(false)
     expect(socket.sent).toEqual([])
+  })
+
+  it("drops a single frame whose UTF-8 payload exceeds the buffer limit", () => {
+    // Given an open socket with empty buffer and a message containing multibyte UTF-8
+    const msg: AnyMessage = {
+      v: MCP_BRIDGE_VERSION,
+      type: "ping",
+      nonce: "€€€",
+    }
+    const payload = JSON.stringify(msg)
+    const byteLength = Buffer.byteLength(payload)
+    // Confirm UTF-8 byte length exceeds UTF-16 code unit count so byteLength is tested
+    expect(byteLength).toBeGreaterThan(payload.length)
+    const socket = makeFakeSocket({ bufferedAmount: 0 })
+    const log = vi.fn()
+    const conn = createBrowserConn(socket, {
+      bufferLimitBytes: byteLength - 1,
+      log,
+    })
+
+    // When the frame is sent
+    const written = conn.send(msg)
+
+    // Then it is dropped, the socket is terminated, and overflow is logged
+    expect(written).toBe(false)
+    expect(socket.sent).toEqual([])
+    expect(socket.terminated).toBe(true)
+    expect(log).toHaveBeenCalledWith(
+      "WARN",
+      expect.stringContaining("overflow"),
+    )
   })
 })
 
@@ -114,6 +152,35 @@ describe("handleServerRuntimeError", () => {
     handleServerRuntimeError(err, { log })
 
     // Then it warns about the degraded state
-    expect(log).toHaveBeenCalledWith("WARN", expect.stringContaining("degraded"))
+    expect(log).toHaveBeenCalledWith(
+      "WARN",
+      expect.stringContaining("degraded"),
+    )
+  })
+})
+
+describe("tokensMatch", () => {
+  it("matches only the same token", () => {
+    expect(tokensMatch("mcp-test-token", "mcp-test-token")).toBe(true)
+    expect(tokensMatch("mcp-test-tokex", "mcp-test-token")).toBe(false)
+    expect(tokensMatch("mcp-test-token", "mcp-test-toke")).toBe(false)
+    expect(tokensMatch("", "mcp-test-token")).toBe(false)
+  })
+
+  it("returns false without throwing when UTF-16 length matches but UTF-8 byte length differs", () => {
+    // Given an ASCII token and non-ASCII candidates with the same UTF-16 length
+    const expected = "mcp-test-token"
+    const latin1Candidate = "\u00e9".repeat(expected.length)
+    const threeByteCandidate = "€".repeat(expected.length)
+    expect(latin1Candidate.length).toBe(expected.length)
+    expect(threeByteCandidate.length).toBe(expected.length)
+    expect(Buffer.byteLength(latin1Candidate, "utf8")).not.toBe(
+      Buffer.byteLength(expected, "utf8"),
+    )
+
+    // When compared
+    // Then both return false cleanly
+    expect(tokensMatch(latin1Candidate, expected)).toBe(false)
+    expect(tokensMatch(threeByteCandidate, expected)).toBe(false)
   })
 })

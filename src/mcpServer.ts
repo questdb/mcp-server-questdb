@@ -1,5 +1,6 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js"
 import {
   CallToolRequestSchema,
   ListPromptsRequestSchema,
@@ -19,6 +20,8 @@ import { MCP_BRIDGE_VERSION } from "./protocolVersion.js"
 import { openInBrowser } from "./openBrowser.js"
 import type { BridgeSession } from "./bridgeSession.js"
 import { createSkillCheck } from "./skillVersion.js"
+import { toolResultSummary } from "./toolLog.js"
+import { withProgress } from "./toolProgress.js"
 import type { Log, ToolResultPayload } from "./types.js"
 import { scopedToolContent, toolResultLogContent } from "./toolResults.js"
 
@@ -51,7 +54,7 @@ const SERVER_INSTRUCTIONS = [
   "  STEP 2 — Write a message to the user (MANDATORY — DO NOT SKIP).",
   "    Copy the `userMessage` field from STEP 1's response verbatim",
   "    into your message to the user. It already contains BOTH the",
-  "    one-click deep link AND the manual ws_url + token in a",
+  "    one-click link AND the manual address + key in a",
   "    ready-to-paste format.",
   "    If you skip STEP 2: the user sees nothing actionable, has no",
   "    credentials to enter, and STEP 3 will just time out forever.",
@@ -77,8 +80,17 @@ const SERVER_INSTRUCTIONS = [
   '  ✗ Telling the user "QuestDB has no chart tool" or similar — the',
   "    chart tools are in the catalog; they just need pairing first.",
   "  ✗ Skipping the `userMessage` and improvising your own that omits",
-  "    either the deep link OR the ws_url+token. Always show BOTH so",
+  "    either the link OR the address + key. Always show BOTH so",
   "    the user can pick whichever works for them.",
+  "",
+  "How to talk about it: the user knows this as connecting their",
+  'coding agent (you) to the QuestDB Web Console. Say "connect",',
+  'not "pair", and never mention MCP, the MCP server, WebSocket or',
+  "tokens to them, except to quote the console's own labels. The",
+  'console shows "Connect agent" at the bottom of the screen, and',
+  'your name (or "Agent") there once you are connected; older',
+  'consoles show "MCP not connected" and "MCP connected" there,',
+  'and name the address and key fields "WebSocket URL" and "Token".',
   "",
   "═══════════════════════════════════════════════════════════════════",
   "",
@@ -111,7 +123,8 @@ const SERVER_INSTRUCTIONS = [
   "",
   "Operations outside the granted scope return PERMISSION_DENIED naming",
   "the missing scope — adjust your plan and tell the user how to grant",
-  "it (QuestDB console footer → MCP popover). Do NOT retry blindly.",
+  "it (QuestDB Web Console: click the agent status at the bottom of the",
+  "screen, then Permissions). Do NOT retry blindly.",
   "",
   "═══════════════════════════════════════════════════════════════════",
   "",
@@ -145,7 +158,11 @@ type DispatchContext = {
   pairing: PairingHandlers
   log?: Log
   debugEnabled?: boolean
+  omitErrorReason?: boolean
 }
+
+const isChatGptPlugin = (): boolean =>
+  process.env.QUESTDB_CHATGPT_PLUGIN === "1"
 
 export const dispatchToolCall = async (
   ctx: DispatchContext,
@@ -154,10 +171,12 @@ export const dispatchToolCall = async (
   signal?: AbortSignal,
 ): Promise<ToolResultPayload> => {
   const { session, pairing, log } = ctx
+  const omitReason = ctx.omitErrorReason ?? isChatGptPlugin()
   log?.("INFO", `tool_call: ${name}`)
   if (ctx.debugEnabled) {
     log?.("DEBUG", `  args: ${JSON.stringify(args)}`)
   }
+  const startedAt = Date.now()
 
   try {
     let result: ToolResultPayload
@@ -174,9 +193,12 @@ export const dispatchToolCall = async (
       }
     }
     const isError = result.isError === true
+    // A failed call is the client's to handle, like a query with a typo:
+    // WARN with the reason (unless operational logs omit error payloads).
+    // ERROR is for the bridge's own failures.
     log?.(
-      isError ? "ERROR" : "INFO",
-      `tool_result: ${name} ${isError ? "error" : "ok"}`,
+      isError ? "WARN" : "INFO",
+      toolResultSummary(name, result, Date.now() - startedAt, { omitReason }),
     )
     if (ctx.debugEnabled) {
       const content = toolResultLogContent(name, result.content)
@@ -186,7 +208,7 @@ export const dispatchToolCall = async (
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err)
     log?.("ERROR", `tool_result: ${name} internal_error ${errMsg}`)
-    if (err instanceof Error && err.stack) {
+    if (ctx.debugEnabled && err instanceof Error && err.stack) {
       log?.("DEBUG", `  stack: ${err.stack}`)
     }
     return {
@@ -208,6 +230,7 @@ type StartMcpServerArgs = {
   log?: Log
   ensureListening: () => Promise<void>
   debugEnabled?: boolean
+  transport?: Transport
 }
 
 export const startMcpServer = async ({
@@ -215,6 +238,7 @@ export const startMcpServer = async ({
   log,
   ensureListening,
   debugEnabled,
+  transport,
 }: StartMcpServerArgs) => {
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
@@ -227,6 +251,11 @@ export const startMcpServer = async ({
       instructions: SERVER_INSTRUCTIONS,
     },
   )
+
+  // The console shows the coding agent's name, e.g. "Claude Code connected".
+  server.oninitialized = () => {
+    session.setMcpClient(server.getClientVersion()?.name)
+  }
 
   const pairingCtx: PairingToolsContext = {
     beginPairingAttempt: (origin) => session.beginPairingAttempt(origin),
@@ -261,11 +290,12 @@ export const startMcpServer = async ({
       })
     },
   }
+  const chatGptPlugin = isChatGptPlugin()
   const { handleConnectWebConsole, handleWaitForPairing } =
     createPairingToolHandlers(
       pairingCtx,
       undefined,
-      process.env.QUESTDB_CHATGPT_PLUGIN === "1" ? "chatgpt" : undefined,
+      chatGptPlugin ? "chatgpt" : undefined,
     )
 
   server.setRequestHandler(ListResourcesRequestSchema, () => ({
@@ -288,21 +318,23 @@ export const startMcpServer = async ({
   }))
 
   server.setRequestHandler(CallToolRequestSchema, (req, extra) =>
-    dispatchToolCall(
-      {
-        session,
-        pairing: { handleConnectWebConsole, handleWaitForPairing },
-        log,
-        debugEnabled,
-      },
-      req.params.name,
-      req.params.arguments ?? {},
-      extra.signal,
+    withProgress(extra, log, () =>
+      dispatchToolCall(
+        {
+          session,
+          pairing: { handleConnectWebConsole, handleWaitForPairing },
+          log,
+          debugEnabled: Boolean(debugEnabled) && !chatGptPlugin,
+          omitErrorReason: chatGptPlugin,
+        },
+        req.params.name,
+        req.params.arguments ?? {},
+        extra.signal,
+      ),
     ),
   )
 
-  const transport = new StdioServerTransport()
-  await server.connect(transport)
+  await server.connect(transport ?? new StdioServerTransport())
 
   return {
     stop: async () => {

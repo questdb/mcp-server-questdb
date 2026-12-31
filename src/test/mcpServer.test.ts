@@ -1,7 +1,14 @@
-import { describe, expect, it, vi } from "vitest"
-import { dispatchToolCall } from "../mcpServer.js"
-import { scopedToolContent, withoutQueryRows } from "../toolResults.js"
-import type { ToolResultPayload } from "../types.js"
+import { Client } from "@modelcontextprotocol/sdk/client/index.js"
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { BridgeSession } from "../bridgeSession.js"
+import { dispatchToolCall, startMcpServer } from "../mcpServer.js"
+import {
+  safePairingCredentialsSummary,
+  scopedToolContent,
+  withoutQueryRows,
+} from "../toolResults.js"
+import type { Log, ToolResultPayload } from "../types.js"
 
 const okText = (text: string): ToolResultPayload => ({
   content: [{ type: "text", text }],
@@ -13,6 +20,52 @@ const pairingThatReturns = (
 ) => ({
   handleConnectWebConsole: () => Promise.resolve(credentials),
   handleWaitForPairing: () => Promise.resolve(waitResult),
+})
+
+describe("safePairingCredentialsSummary — token/credential redaction", () => {
+  it("keeps paired/consoleOrigin/permissions but drops token, wsUrl, deepLink and userMessage", () => {
+    const token = "SUPER_SECRET_TOKEN_abc123"
+    const wsUrl = "ws://127.0.0.1:57123"
+    const content = [
+      {
+        type: "text" as const,
+        text: JSON.stringify({
+          paired: false,
+          deepLink: `http://127.0.0.1:9000/?mcp-token=${token}`,
+          wsUrl,
+          token,
+          consoleOrigin: "http://127.0.0.1:9000",
+          permissions: { grantSchemaAccess: true, read: true, write: true },
+          nextStep: "wait_for_pairing",
+          userMessage: `Address: ${wsUrl}, Key: ${token}`,
+        }),
+      },
+    ]
+
+    const summary = safePairingCredentialsSummary(content)
+
+    expect(summary).not.toBeNull()
+    // The whole point: secrets must never appear in the loggable summary.
+    expect(summary).not.toContain(token)
+    expect(summary).not.toContain(wsUrl)
+    expect(summary).not.toContain("deepLink")
+    expect(summary).not.toContain("userMessage")
+    const parsed = JSON.parse(summary as string) as Record<string, unknown>
+    expect(parsed).toHaveProperty("paired", false)
+    expect(parsed).toHaveProperty("consoleOrigin", "http://127.0.0.1:9000")
+    expect(parsed).toHaveProperty("permissions")
+  })
+
+  it("returns null for non-JSON or empty content so the caller logs nothing", () => {
+    expect(
+      safePairingCredentialsSummary([{ type: "text", text: "not json" }]),
+    ).toBeNull()
+    expect(safePairingCredentialsSummary([])).toBeNull()
+  })
+})
+
+afterEach(() => {
+  vi.unstubAllEnvs()
 })
 
 describe("dispatchToolCall — request handler", () => {
@@ -245,5 +298,138 @@ describe("dispatchToolCall — request handler", () => {
       expect(scopedToolContent(name, content)).toEqual(content)
     }
     expect(scopedToolContent("get_tables", content)).toEqual([])
+  })
+})
+
+describe("startMcpServer — ChatGPT plugin operational log minimization", () => {
+  const sqlError = "SQL_ERROR: Invalid column: secret_col in orders"
+
+  it.each([
+    [
+      "omits tool arguments and failed tool payloads under QUESTDB_CHATGPT_PLUGIN=1",
+      "1",
+      ["INFO tool_call: run_query", "WARN tool_result: run_query (ms) failed"],
+    ],
+    [
+      "logs them in normal mode",
+      undefined,
+      [
+        "INFO tool_call: run_query",
+        'DEBUG   args: {"sql":"select secret_col from orders"}',
+        `WARN tool_result: run_query (ms) failed: ${sqlError}`,
+        `DEBUG   content: [{"type":"text","text":"${sqlError}"}]`,
+      ],
+    ],
+  ])("%s", async (_case, plugin, logged) => {
+    // Given an MCP server with debug logs, and a query that fails
+    vi.stubEnv("QUESTDB_CHATGPT_PLUGIN", plugin)
+    const log = vi.fn<Log>()
+    const session = new BridgeSession({
+      token: "test-token",
+      getPort: () => 0,
+      getDeadlineMs: () => 5_000,
+    })
+    vi.spyOn(session, "callBrowserTool").mockResolvedValue({
+      content: [{ type: "text", text: sqlError }],
+      isError: true,
+    })
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair()
+    const mcp = await startMcpServer({
+      session,
+      log,
+      ensureListening: () => Promise.resolve(),
+      debugEnabled: true,
+      transport: serverTransport,
+    })
+    const client = new Client({ name: "test-client", version: "1.0.0" })
+
+    try {
+      await client.connect(clientTransport)
+
+      // When the client runs it
+      const result = await client.callTool({
+        name: "run_query",
+        arguments: { sql: "select secret_col from orders" },
+      })
+
+      // Then the client gets the error, and the log what its mode allows
+      expect(result.isError).toBe(true)
+      expect(result.content).toEqual([{ type: "text", text: sqlError }])
+      expect(
+        log.mock.calls.map((call) =>
+          call.join(" ").replace(/\(\d+ms\)/, "(ms)"),
+        ),
+      ).toEqual(logged)
+    } finally {
+      await client.close()
+      await mcp.stop()
+    }
+  })
+})
+
+describe("startMcpServer — progress of a running call", () => {
+  it.each([
+    ["tells a client that asks for progress that the call still runs", true],
+    ["sends no progress to a client that did not ask for it", false],
+  ])("%s", async (_case, asks) => {
+    // Given a call that the console has not answered yet
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    const session = new BridgeSession({
+      token: "test-token",
+      getPort: () => 0,
+      getDeadlineMs: () => 5_000,
+    })
+    let answer = (_result: ToolResultPayload): void => undefined
+    const callBrowserTool = vi.spyOn(session, "callBrowserTool")
+    callBrowserTool.mockReturnValue(
+      new Promise((resolve) => {
+        answer = resolve
+      }),
+    )
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair()
+    const mcp = await startMcpServer({
+      session,
+      ensureListening: () => Promise.resolve(),
+      transport: serverTransport,
+    })
+    const client = new Client({ name: "test-client", version: "1.0.0" })
+    const sent = vi.spyOn(serverTransport, "send")
+    const progressSent = () =>
+      sent.mock.calls
+        .map(([message]) => message)
+        .filter(
+          (message) =>
+            "method" in message && message.method === "notifications/progress",
+        )
+
+    try {
+      await client.connect(clientTransport)
+      const timersBefore = vi.getTimerCount()
+      const progress: object[] = []
+      const result = client.callTool(
+        { name: "run_query", arguments: { sql: "select 1" } },
+        undefined,
+        asks ? { onprogress: (update) => progress.push(update) } : {},
+      )
+      await vi.waitFor(() => expect(callBrowserTool).toHaveBeenCalled())
+
+      // When a minute passes before the console answers
+      await vi.advanceTimersByTimeAsync(60_000)
+      answer(okText("rows"))
+
+      // Then
+      expect((await result).content).toEqual([{ type: "text", text: "rows" }])
+      expect(progressSent()).toHaveLength(asks ? 3 : 0)
+      expect(progress).toEqual(
+        asks ? [1, 2, 3].map((n) => ({ progress: n, message: "" })) : [],
+      )
+      expect(vi.getTimerCount()).toBe(timersBefore)
+    } finally {
+      vi.useRealTimers()
+      await client.close()
+      await mcp.stop()
+    }
   })
 })

@@ -1,0 +1,68 @@
+name: Agent contract
+
+# Each pinned coding agent adapter, installed from npm and run without a
+# sign-in, still speaks ACP the way the MCP server reads it
+# (src/test/contract). It needs the network, so it runs when the adapters or
+# the code that drives them change, weekly for what changes upstream, and on
+# demand.
+on:
+  pull_request:
+    paths:
+      - "src/consts/agent-installs.json"
+      - "src/consts/shared-definitions.json"
+      - "src/agent/**"
+      - "src/agentProtocol.ts"
+      - "src/bridgeSession.ts"
+      - "src/bundledTools.ts"
+      - "src/test/contract/**"
+      - "vitest.contract.config.ts"
+      - "package.json"
+      - "yarn.lock"
+      - ".github/workflows/agent-contract.yml"
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    name: ${{ matrix.agent }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Cursor and Antigravity (`agy`) are excluded from the CI matrix:
+        # neither publishes a pinned npm CLI package that ubuntu-latest can
+        # install here (both run the user's own local CLI; Antigravity can
+        # still be run locally via CONTRACT_AGENT=antigravity yarn test:contract).
+        agent: [claude, codex, gemini, copilot, opencode, pi]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: corepack enable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          cache: yarn
+      - run: yarn install --immutable
+      - name: Provide a user-installed CLI for this contract
+        env:
+          AGENT: ${{ matrix.agent }}
+        run: |
+          case "$AGENT" in
+            claude) package=@anthropic-ai/claude-code@2.1.333 ;;
+            codex) package=@openai/codex@0.172.0 ;;
+            gemini) package=@google/gemini-cli@0.71.1 ;;
+            copilot) package=@github/copilot@1.0.113 ;;
+            opencode) package=opencode-ai@1.19.6 ;;
+            pi) package=@earendil-works/pi-coding-agent@1.5.1 ;;
+          esac
+          npm install --prefix "$RUNNER_TEMP/contract-cli" --no-audit --no-fund "$package"
+          echo "$RUNNER_TEMP/contract-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - run: yarn test:contract
+        env:
+          CONTRACT_AGENT: ${{ matrix.agent }}

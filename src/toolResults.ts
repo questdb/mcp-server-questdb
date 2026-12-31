@@ -42,7 +42,7 @@ export const withoutQueryRows = (item: ToolContent): ToolContent => {
   return item
 }
 
-const safePairingCredentialsSummary = (
+export const safePairingCredentialsSummary = (
   content: ToolContent[],
 ): string | null => {
   const first = content[0]
@@ -67,7 +67,7 @@ export const toolResultLogContent = (
   if (name === "get_pairing_credentials")
     return safePairingCredentialsSummary(content)
   return JSON.stringify(
-    content.map((item) => {
+    scopedToolContent(name, content).map((item) => {
       if (item.type === "image") {
         return {
           type: item.type,

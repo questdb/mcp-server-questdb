@@ -1,23 +1,32 @@
 // Two-screen wizard: pick agents, then review env vars and confirm. Esc clears
 // the current field and, when already empty, steps back to the previous prompt.
 import { checkbox } from "@inquirer/prompts"
+import { agentFlag, installedFirst } from "../agent/agentPresets.js"
+import { DEFAULT_CONSOLE_ORIGIN } from "../agent/connectOptions.js"
 import { BRIDGE_PACKAGE } from "../bridgePackage.js"
 import {
+  commandArg,
   DISTRIBUTION_CHANNEL,
   selfPath,
   setupCommand,
   commandShellLabel,
+  shellNote,
 } from "../distribution.js"
 import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { brand, gray, green, red, renderBanner } from "./banner.js"
 import { armFastEscape, BACK, confirmBack, text } from "./prompts.js"
 import {
-  ALL_AGENT_IDS,
   buildAgents,
+  grokConfigTomlAdvisory,
+  SETUP_VARIABLES,
   type AgentConfig,
   type AgentId,
 } from "./agents.js"
-import { applyAgentConfig, detectInstalledAgents } from "./applyConfig.js"
+import {
+  detectInstalledAgents,
+  writeAgentEntry,
+  type EntryResult,
+} from "./applyConfig.js"
 import {
   buildBridgeEnv,
   DEFAULT_PORT_LABEL,
@@ -27,6 +36,12 @@ import {
 } from "./env.js"
 
 const out = (s: string): void => void process.stdout.write(s)
+
+// The pinned launch command, for the hint about `connect`.
+const pinnedLaunch = (): string =>
+  DISTRIBUTION_CHANNEL === "standalone"
+    ? `node ${commandArg(selfPath())}`
+    : `npx ${BRIDGE_PACKAGE}@${MCP_BRIDGE_VERSION}`
 
 const brandTheme = { style: { highlight: (t: string) => brand(t) } }
 
@@ -49,7 +64,8 @@ const runEnvAndConfirm = async (
       const r = await text({
         message: "CONSOLE_ORIGIN",
         default: values.consoleOrigin,
-        description: "QuestDB Web Console URL (leave blank to choose when pairing)",
+        description:
+          "QuestDB Web Console URL (leave blank to choose when connecting from your terminal)",
         validate: validateConsoleOrigin,
         theme: brandTheme,
       })
@@ -60,7 +76,7 @@ const runEnvAndConfirm = async (
         message: "MCP_BRIDGE_PORT",
         default: values.port,
         description:
-          "Port for the MCP server to bind. Auto-allocates a free port by default",
+          "Port the Web Console connects to. A free port is picked by default",
         validate: validatePort,
         theme: brandTheme,
       })
@@ -96,14 +112,25 @@ const printReview = (
   out(
     `    Agents: ${selectedIds.map((id) => agents[id].displayName).join(", ")}\n`,
   )
-  const envEntries = Object.entries(buildBridgeEnv(values))
-  if (envEntries.length === 0) {
-    out("    Env:    all defaults — no env block will be written\n")
-  } else {
-    out("    Env:\n")
-    for (const [k, v] of envEntries) out(`      ${k} = ${v}\n`)
-  }
-  out("\n")
+  const env = buildBridgeEnv(values)
+  out("    Env:\n")
+  for (const name of SETUP_VARIABLES)
+    out(`      ${name} ${env[name] ? `= ${env[name]}` : "not set"}\n`)
+  out("      Other variables in an existing entry stay.\n\n")
+}
+
+// `connect` asks which agent to run; name it when the user set up exactly
+// one, so there is nothing to ask.
+export const agentFlagOf = (selectedIds: AgentId[]): string =>
+  selectedIds.length === 1 ? ` --agent ${agentFlag(selectedIds[0])}` : ""
+
+// What setup did with an agent's entry, after the agent's name.
+export const setupLabelOf = (result: EntryResult): string => {
+  if (result.kind === "updated") return "configured (updated)"
+  if (result.kind !== "overwritten") return "configured"
+  // Codex does not list all of an entry's settings.
+  const lost = result.lost.length ? `${result.lost.join(", ")} and ` : ""
+  return `configured (overwritten; removed ${lost}any other settings you added outside env, like tool approval modes)`
 }
 
 export const runSetup = async (): Promise<number> => {
@@ -120,14 +147,14 @@ export const runSetup = async (): Promise<number> => {
   const agents = buildAgents()
   out("\n" + renderBanner() + "\n\n")
   out(
-    `  Configure ${BRIDGE_PACKAGE} as an MCP server for your coding agents ` +
-      "to interact with QuestDB\n",
+    "  Let your coding agents work with the QuestDB Web Console. " +
+      `This adds ${BRIDGE_PACKAGE} to their MCP config.\n`,
   )
   out(
     gray(
       DISTRIBUTION_CHANNEL === "standalone"
-        ? `  Pinning MCP server v${MCP_BRIDGE_VERSION} (${selfPath()}) — must match the version your QuestDB Web Console expects.`
-        : `  Pinning MCP server v${MCP_BRIDGE_VERSION} — must match the version your QuestDB Web Console expects.`,
+        ? `  Pinning to v${MCP_BRIDGE_VERSION} (${selfPath()}), the version your QuestDB Web Console expects.`
+        : `  Pinning to v${MCP_BRIDGE_VERSION}, the version your QuestDB Web Console expects.`,
     ) + "\n\n",
   )
 
@@ -150,13 +177,14 @@ export const runSetup = async (): Promise<number> => {
       const selectedIds = await checkbox<AgentId>({
         message:
           "Step 1 — Select coding agents to configure (Space toggles, Enter confirms)",
-        choices: ALL_AGENT_IDS.map((id) => ({
+        choices: installedFirst(detected).map((id) => ({
           name: detected.has(id)
             ? `${agents[id].displayName}  (detected)`
             : agents[id].displayName,
           value: id,
           checked: preselected.has(id),
         })),
+        pageSize: Object.keys(agents).length,
         loop: false,
         theme: {
           icon: { checked: brand(" ◉"), unchecked: " ◯", cursor: "❯" },
@@ -196,26 +224,41 @@ export const runSetup = async (): Promise<number> => {
       const env = buildBridgeEnv(values)
       out("\n")
       let anyFail = false
+      let grokConfigured = false
       for (const id of selectedIds) {
-        const res = await applyAgentConfig(agents[id], env)
-        if (res.status === "failed") {
+        const { displayName } = agents[id]
+        const res = await writeAgentEntry(agents[id], env)
+        if (res.kind === "failed") {
           anyFail = true
           out(
-            `  ${red("✖")} ${res.agent}: ${res.error}\n    ${gray(res.path)}\n\n`,
+            `  ${red("✖")} ${displayName}: ${res.error}\n    ${gray(res.path)}\n\n`,
           )
         } else {
-          const label =
-            res.status === "reconfigured"
-              ? "configured (overwritten)"
-              : "configured"
+          if (id === "cursor") grokConfigured = true
           out(
-            `  ${green("✔")} ${res.agent} ${label}\n    ${gray(res.path)}\n\n`,
+            `  ${green("✔")} ${displayName} ${setupLabelOf(res)}\n    ${gray(res.path)}\n\n`,
           )
         }
       }
+      if (grokConfigured) {
+        const advisory = grokConfigTomlAdvisory()
+        if (advisory) out(`  ${advisory}\n\n`)
+      }
       out(
-        "  Done. Restart your coding agent if it was running, then ask it to pair with your QuestDB Web Console. The agent will walk you through pairing.\n\n",
+        "  Done. Restart your coding agent if it was running, then ask it to connect to the QuestDB Web Console. It will show you a link to open.\n\n",
       )
+      const consoleUrl = env.CONSOLE_ORIGIN
+      const consoleArg = consoleUrl ? ` ${commandArg(consoleUrl)}` : ""
+      const connect = `${pinnedLaunch()} connect${consoleArg}${agentFlagOf(selectedIds)}`
+      out(
+        `  To let your coding agent work in the Web Console's AI Assistant instead, run ${gray(connect)}${shellNote(connect)}.\n\n`,
+      )
+      if (!consoleUrl) {
+        out(
+          "  Add the address from your browser's address bar right after `connect`, because each address has its own tabs, notebooks and chats.\n" +
+            `  Without one, \`connect\` uses CONSOLE_ORIGIN or ${DEFAULT_CONSOLE_ORIGIN}.\n\n`,
+        )
+      }
       if (DISTRIBUTION_CHANNEL === "standalone") {
         out(
           `  Keep the bundle at ${selfPath()}; agent configs launch that exact path. ` +

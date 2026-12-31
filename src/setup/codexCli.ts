@@ -1,4 +1,13 @@
 import { execFile } from "node:child_process"
+import {
+  needsWindowsShell,
+  spawnArgsOf,
+  spawnCommandOf,
+  winQuote,
+} from "../agent/acpAgentProcess.js"
+import { findAgentCli } from "../agent/agentPresets.js"
+
+export { winQuote }
 
 // Codex owns ~/.codex/config.toml — its schema, its formatting, its TOML
 // quirks. Instead of parsing and rewriting that file ourselves, we delegate to
@@ -7,20 +16,6 @@ import { execFile } from "node:child_process"
 // no network). Both commands validate the config before writing and exit
 // nonzero on a broken file, so every failure surfaces as a clean error instead
 // of a corrupt write.
-
-const WINDOWS = process.platform === "win32"
-
-// codex installs as a .cmd shim on Windows, which Node refuses to execFile
-// without a shell; with a shell enabled, execFile does NOT quote args, so
-// quote anything the shell would mangle. Percent signs must be doubled even
-// inside quotes because cmd.exe expands %NAME% before launching the shim.
-// Parentheses are quoted too: legacy cmd shims expand their arguments inside
-// an IF (...) ELSE (...) block, where a bare ")" in a standalone bundle path
-// such as C:\QuestDB(test)\... would terminate the block.
-export const winQuote = (a: string): string =>
-  /[\s"&|<>^%()]/.test(a)
-    ? `"${a.replace(/%/g, "%%").replace(/"/g, '\\"')}"`
-    : a
 
 export type ExecResult = { code: number; stdout: string; stderr: string }
 // Injectable for tests; production always spawns the real `codex` binary with
@@ -50,16 +45,41 @@ export const isWindowsCommandNotFound = (
   platform === "win32" &&
   (code === 9009 || stderr.toLowerCase().includes("is not recognized"))
 
+// Setup and upgrade run in the caller's directory, not an agent workspace, so
+// relative PATH folders count, except on Windows. Like execvp, an empty PATH
+// finds nothing, not even in the user install directories.
+export const findSetupCodex = (
+  env: NodeJS.ProcessEnv = process.env,
+  cwd = "",
+  home?: string,
+): string | undefined =>
+  env.PATH === "" && !env.CODEX_PATH
+    ? undefined
+    : findAgentCli("codex", home, env, cwd)
+
+// Upgrade treats a missing installation as absent. A CLI we found or the
+// user explicitly selected but couldn't run must instead fail the upgrade.
+const codexPathError = (): Error =>
+  new Error(
+    "Could not run Codex — set CODEX_PATH to the absolute path of a working Codex executable and re-run",
+  )
+
 export const execCodex: ExecFn = (args) =>
   new Promise((resolve, reject) => {
+    const cli = findSetupCodex()
+    if (!cli) {
+      reject(process.env.CODEX_PATH ? codexPathError() : codexNotFoundError())
+      return
+    }
+    const shell = needsWindowsShell(cli)
     execFile(
-      "codex",
-      WINDOWS ? args.map(winQuote) : args,
-      { shell: WINDOWS, timeout: 30_000, windowsHide: true },
+      spawnCommandOf({ command: cli, shell }),
+      spawnArgsOf({ args, shell }),
+      { shell, timeout: 30_000, windowsHide: true },
       (err, stdout, stderr) => {
         const e = err as (Error & { code?: number | string }) | null
         if (e && e.code === "ENOENT") {
-          reject(codexNotFoundError())
+          reject(codexPathError())
           return
         }
         if (e && typeof e.code !== "number") {
@@ -69,7 +89,7 @@ export const execCodex: ExecFn = (args) =>
         }
         const code = e === null ? 0 : typeof e.code === "number" ? e.code : 1
         if (isWindowsCommandNotFound(code, stderr)) {
-          reject(codexNotFoundError())
+          reject(codexPathError())
           return
         }
         resolve({ code, stdout, stderr })
@@ -99,8 +119,20 @@ export type CodexServer = {
   command: string | null
   args: string[]
   env?: Record<string, string>
+  enabled: boolean
+  // The names of the user's settings that `codex mcp add` drops, as far as
+  // `codex mcp get` lists them.
+  settings: string[]
   text: string
 }
+
+const DROPPED_SETTINGS = [
+  "enabled_tools",
+  "disabled_tools",
+  "startup_timeout_sec",
+  "tool_timeout_sec",
+  "cwd",
+]
 
 // The configured `name` server as codex sees it, or null when absent.
 // Absence is recognized by codex's error message; if a future codex rewords
@@ -132,12 +164,18 @@ export const getCodexServer = async (
       ? parsed.transport
       : parsed
   const t = (transport ?? {}) as Record<string, unknown>
+  const server = { ...(parsed as Record<string, unknown> | null), ...t }
   return {
     command: typeof t.command === "string" ? t.command : null,
     args: Array.isArray(t.args)
       ? t.args.filter((a): a is string => typeof a === "string")
       : [],
     env: stringEnv(t.env),
+    enabled: server.enabled !== false,
+    settings: [
+      ...DROPPED_SETTINGS.filter((name) => server[name] != null),
+      ...(Array.isArray(t.env_vars) && t.env_vars.length ? ["env_vars"] : []),
+    ],
     text: JSON.stringify(transport ?? parsed),
   }
 }

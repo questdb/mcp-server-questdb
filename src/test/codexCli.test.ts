@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { delimiter, join } from "node:path"
+import { describe, expect, it, vi } from "vitest"
 import {
   codexNotFoundError,
+  findSetupCodex,
   getCodexServer,
   isCodexNotFound,
   isWindowsCommandNotFound,
@@ -179,12 +183,6 @@ describe("isWindowsCommandNotFound", () => {
 })
 
 describe("winQuote", () => {
-  it("doubles percent signs so cmd.exe does not expand env references", () => {
-    expect(winQuote("LOG_PATH=%TEMP%\\bridge.log")).toBe(
-      '"LOG_PATH=%%TEMP%%\\bridge.log"',
-    )
-  })
-
   it("quotes paths containing parentheses", () => {
     expect(winQuote("C:\\QuestDB(test)\\mcp-server-questdb-0.4.0.mjs")).toBe(
       '"C:\\QuestDB(test)\\mcp-server-questdb-0.4.0.mjs"',
@@ -197,6 +195,29 @@ describe("winQuote", () => {
       "C:\\QuestDB\\mcp-server-questdb-0.4.0.mjs",
     )
   })
+
+  it("quotes arguments containing cmd.exe batch separators", () => {
+    expect(winQuote("CONSOLE_ORIGIN=http://127.0.0.1:9000")).toBe(
+      '"CONSOLE_ORIGIN=http://127.0.0.1:9000"',
+    )
+    expect(winQuote("a,b;c")).toBe('"a,b;c"')
+  })
+
+  it.each([
+    ["LF", "line1\nline2"],
+    ["CR", "line1\rline2"],
+    ["NUL", "a\0b"],
+    ["literal quote", 'a"b'],
+    ["backslash-quote", 'a\\"b'],
+    ["leading uneven quote", '"a'],
+    ["trailing uneven quote", 'a"'],
+    ["percent env reference", "LOG_PATH=%TEMP%\\bridge.log"],
+    ["percent encoding", "http://127.0.0.1:9000/a%20b"],
+    ["delayed expansion", "LOG_PATH=!TEMP!\\bridge.log"],
+    ["literal exclamation", "hello!"],
+  ])("rejects %s that cmd.exe cannot quote safely", (_label, value) => {
+    expect(() => winQuote(value)).toThrow()
+  })
 })
 
 describe("sameCodexEntry", () => {
@@ -204,6 +225,8 @@ describe("sameCodexEntry", () => {
     command: "npx",
     args: ["-y", "@questdb/mcp-bridge@0.2.0"],
     env: { CONSOLE_ORIGIN: "http://x" },
+    enabled: true,
+    settings: [],
     text: "",
   }
 
@@ -271,5 +294,102 @@ describe("stringEnv", () => {
     expect(stringEnv({})).toBeUndefined()
     expect(stringEnv(null)).toBeUndefined()
     expect(stringEnv("env")).toBeUndefined()
+  })
+})
+
+describe.skipIf(process.platform === "win32")("findSetupCodex", () => {
+  const touchExecutable = (path: string): string => {
+    writeFileSync(path, "", { mode: 0o755 })
+    return path
+  }
+
+  it("returns undefined when PATH is empty without resolving cwd or home fallback", () => {
+    const root = mkdtempSync(join(tmpdir(), "qdb-codex-path-"))
+    const cwd = join(root, "cwd")
+    const home = join(root, "home")
+    const overrideDir = join(root, "override")
+    try {
+      mkdirSync(cwd, { recursive: true })
+      mkdirSync(join(home, ".local", "bin"), { recursive: true })
+      mkdirSync(overrideDir, { recursive: true })
+      touchExecutable(join(cwd, "codex"))
+      const homeCli = touchExecutable(join(home, ".local", "bin", "codex"))
+      const overrideCli = touchExecutable(join(overrideDir, "codex"))
+
+      expect(findSetupCodex({ PATH: "" }, cwd, home)).toBeUndefined()
+      expect(
+        findSetupCodex({ PATH: "", CODEX_PATH: overrideCli }, cwd, home),
+      ).toBe(overrideCli)
+      expect(findSetupCodex({}, cwd, home)).toBe(homeCli)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("ignores empty PATH segments instead of mapping them to cwd", () => {
+    const root = mkdtempSync(join(tmpdir(), "qdb-codex-path-"))
+    const cwd = join(root, "cwd")
+    const home = join(root, "home")
+    const emptyDir = join(root, "empty")
+    const binDir = join(root, "bin")
+    try {
+      mkdirSync(cwd, { recursive: true })
+      mkdirSync(home, { recursive: true })
+      mkdirSync(emptyDir, { recursive: true })
+      mkdirSync(binDir, { recursive: true })
+      touchExecutable(join(cwd, "codex"))
+      const binCli = touchExecutable(join(binDir, "codex"))
+
+      for (const pathValue of [
+        delimiter,
+        `${delimiter}${emptyDir}`,
+        `${emptyDir}${delimiter}`,
+        `${emptyDir}${delimiter}${delimiter}${emptyDir}`,
+      ]) {
+        expect(findSetupCodex({ PATH: pathValue }, cwd, home)).toBeUndefined()
+      }
+      expect(findSetupCodex({ PATH: `${delimiter}${binDir}` }, cwd, home)).toBe(
+        binCli,
+      )
+      expect(findSetupCodex({ PATH: `${binDir}${delimiter}` }, cwd, home)).toBe(
+        binCli,
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    ["a quoted entry", (dir: string) => `C:\\Windows;"${dir}"`, true],
+    ["a relative entry", () => "tools;bin", false],
+    ["an empty PATH", () => "", false],
+  ] as const)("looks up %s on Windows", async (_label, pathOf, found) => {
+    // Given codex.cmd in a folder whose name holds the PATH separator
+    const root = mkdtempSync(join(tmpdir(), "qdb-codex-path-"))
+    const bin = join(root, "bin;1")
+    const platform = vi.spyOn(process, "platform", "get")
+    try {
+      for (const dir of [bin, join(root, "tools"), join(root, "npm")])
+        mkdirSync(dir)
+      const cli = touchExecutable(join(bin, "codex.cmd"))
+      touchExecutable(join(root, "tools", "codex.cmd"))
+
+      // When setup or upgrade looks for Codex on Windows
+      platform.mockReturnValue("win32")
+      vi.resetModules()
+      const windows = await import("../setup/codexCli.js")
+      const env = { PATH: pathOf(bin), APPDATA: root }
+      if (env.PATH === "") touchExecutable(join(root, "npm", "codex.cmd"))
+
+      // Then quotes are not part of the folder, and nothing under the current
+      // folder runs
+      expect(windows.findSetupCodex(env, root, root)).toBe(
+        found ? cli : undefined,
+      )
+    } finally {
+      platform.mockRestore()
+      vi.resetModules()
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
