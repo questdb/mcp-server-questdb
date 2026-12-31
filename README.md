@@ -218,7 +218,7 @@ binary you run: a bundle writes file-path configs; npx writes npx configs.
 | `CONSOLE_ORIGIN`      | origin URL                              | selected when connecting                        | QuestDB Web Console origin, from your browser's address bar. The MCP server accepts a console at `localhost` for `127.0.0.1` and the other way round, but each has its own tabs, notebooks and chats.                                                      |
 | `MCP_BRIDGE_PORT`     | `1`–`65535`                             | auto-allocated                                  | Sets a fixed port for the MCP server. It binds the port on the first connection attempt. If the port is taken, connecting returns a `bridge_bind_failed` error.                                                                                            |
 | `LOG_PATH`            | file path                               | `~/.questdb/mcp-server/logs/<ISO-ts>-<pid>.log` | Override the log file location. It must be a regular file you own, not a link, and the server makes it private (mode `0600`). Otherwise the server logs to the default folder and prints a warning. `/dev/null` (`NUL` on Windows) turns the log file off. |
-| `LOG_LEVEL`           | `ERROR` / `WARN` / `INFO` / `DEBUG`     | `INFO`                                          | `DEBUG` adds heartbeats and tool payloads (excluding query rows and redacting current variable values).                                                                                                                                                     |
+| `LOG_LEVEL`           | `ERROR` / `WARN` / `INFO` / `DEBUG`     | `INFO`                                          | `DEBUG` adds heartbeats and tool payloads, omitting query rows and redacting the dedicated current-value maps (authored variable definitions can still contain values; review diagnostics before sharing).                                                |
 | `QUESTDB_SKILL_CHECK` | `0` / `false` / `off` / `no` to disable | enabled                                         | When a connection starts, reads the latest [QuestDB agent skill](https://github.com/questdb/skills) version from GitHub so the agent can suggest installing or updating it.                                                                                |
 
 ## Commands
@@ -280,7 +280,7 @@ At default `INFO`:
 2026-05-15T12:29:43.011Z [WARN] tool_result: update_cell (15003ms) failed: timeout: the tool call exceeded 15000ms before the paired console returned a result. ...
 ```
 
-At `DEBUG` (tool payloads as continuation lines, excluding query rows and redacting current variable values):
+At `DEBUG` (tool payloads as continuation lines; omits query rows and redacts the dedicated current-value maps — authored variable definitions can still contain values, so review diagnostics before sharing):
 
 ```
 2026-05-15T12:29:27.142Z [INFO] tool_call: run_query
