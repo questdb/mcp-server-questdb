@@ -17,7 +17,11 @@ import { MCP_BRIDGE_VERSION } from "../protocolVersion.js"
 import { tokensMatch } from "../sessionStore.js"
 import { toolResultSummary } from "../toolLog.js"
 import { withProgress } from "../toolProgress.js"
-import { scopedToolContent, toolResultLogContent } from "../toolResults.js"
+import {
+  scopedToolContent,
+  toolArgsLogContent,
+  toolResultLogContent,
+} from "../toolResults.js"
 import type { Log, ToolResultPayload } from "../types.js"
 
 const MCP_PATH_PREFIX = "/mcp/"
@@ -134,7 +138,7 @@ const createQuestdbMcpServer = (
     const { name } = req.params
     const args = req.params.arguments ?? {}
     log("INFO", `agent tool_call: ${name}`)
-    log("DEBUG", `  args: ${JSON.stringify(args)}`)
+    log("DEBUG", `  args: ${toolArgsLogContent(name, args)}`)
     const conversationId = route.conversationId
     const turnSignal =
       conversationId === null

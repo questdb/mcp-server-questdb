@@ -23,7 +23,11 @@ import { createSkillCheck } from "./skillVersion.js"
 import { toolResultSummary } from "./toolLog.js"
 import { withProgress } from "./toolProgress.js"
 import type { Log, ToolResultPayload } from "./types.js"
-import { scopedToolContent, toolResultLogContent } from "./toolResults.js"
+import {
+  scopedToolContent,
+  toolArgsLogContent,
+  toolResultLogContent,
+} from "./toolResults.js"
 
 const SERVER_NAME = "mcp-server-questdb"
 const SERVER_VERSION = MCP_BRIDGE_VERSION
@@ -174,7 +178,7 @@ export const dispatchToolCall = async (
   const omitReason = ctx.omitErrorReason ?? isChatGptPlugin()
   log?.("INFO", `tool_call: ${name}`)
   if (ctx.debugEnabled) {
-    log?.("DEBUG", `  args: ${JSON.stringify(args)}`)
+    log?.("DEBUG", `  args: ${toolArgsLogContent(name, args)}`)
   }
   const startedAt = Date.now()
 

@@ -49,11 +49,7 @@ import type {
 } from "./types.js"
 import { WS_CLOSE_CODES } from "./types.js"
 import type { PairingSnapshot, VersionMismatch } from "./pairingTools.js"
-import {
-  BUNDLED_CHAT_TOOLS,
-  BUNDLED_FUNCTIONAL_TOOLS,
-  consoleChatTool,
-} from "./bundledTools.js"
+import { BUNDLED_CHAT_TOOLS, consoleChatTool } from "./bundledTools.js"
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv"
 import { argsForConsole } from "./toolCompatibility.js"
 
@@ -647,7 +643,7 @@ export class BridgeSession {
       adapted = argsForConsole(
         args,
         schemaIn(this.browserTools),
-        schemaIn(BUNDLED_FUNCTIONAL_TOOLS),
+        schemaIn(BUNDLED_CHAT_TOOLS),
       )
     } catch (err) {
       const message =

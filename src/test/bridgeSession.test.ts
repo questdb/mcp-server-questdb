@@ -20,7 +20,11 @@ import { describeAgentError } from "../agent/agentErrors.js"
 import type { AgentToolsState, LastMessage } from "../agent/agentChat.js"
 import { WebSocket } from "ws"
 import { createBrowserConn } from "../wsServer.js"
-import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
+import {
+  BUNDLED_CHAT_TOOLS,
+  BUNDLED_FUNCTIONAL_TOOLS,
+} from "../bundledTools.js"
+import { toolDeadlineMs } from "../toolDeadlines.js"
 import {
   WS_CLOSE_CODES,
   type AnyMessage,
@@ -2872,5 +2876,276 @@ describe("BridgeSession — agent channel", () => {
     )
     expect(warm?.description).toContain(tool.description.split("\n\n")[1])
     expect(connected.description).toBe(`${warm?.description} Console detail.`)
+  })
+
+  it("exposes time-range and global-variable tools with read/overwrite annotations before and after hello", () => {
+    // Given a chat-mode session with an attached agent channel
+    const { session } = makeSession()
+    session.attachAgentChannel(makeAgentChannel())
+    const expectedAnnotations = {
+      set_cell_time_range: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+      get_global_variables: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      apply_global_variables: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+    } as const
+    const targetNames = Object.keys(expectedAnnotations) as Array<
+      keyof typeof expectedAnnotations
+    >
+
+    // When chat reads the warm catalog before hello
+    const warmByName = new Map(
+      session.getChatTools().map((tool) => [tool.name, tool]),
+    )
+
+    // Then all three tools are advertised with their read/overwrite annotations
+    for (const name of targetNames) {
+      expect(warmByName.get(name)?.annotations).toEqual(
+        expectedAnnotations[name],
+      )
+    }
+
+    // When a console pairs and advertises those tools (without annotations on the wire)
+    const liveTools: ToolSchema[] = targetNames.map((name) => {
+      const bundled = BUNDLED_CHAT_TOOLS.find((tool) => tool.name === name)
+      if (!bundled) throw new Error(`${name} missing from BUNDLED_CHAT_TOOLS`)
+      return {
+        name: bundled.name,
+        description: `${bundled.description} Live detail.`,
+        inputSchema: bundled.inputSchema,
+      }
+    })
+    session.attachBrowser(makeFakeBrowser().conn)
+    sendHello(session, "the-token", liveTools)
+    const liveByName = new Map(
+      session.getChatTools().map((tool) => [tool.name, tool]),
+    )
+
+    // Then the live catalog keeps all three tools and applies the same annotations
+    expect(liveByName.size).toBe(targetNames.length)
+    for (const name of targetNames) {
+      expect(liveByName.get(name)?.annotations).toEqual(
+        expectedAnnotations[name],
+      )
+      expect(liveByName.get(name)?.description).toContain("Live detail.")
+    }
+  })
+
+  it("adapts null fields and refuses unsupported non-null fields in chat mode (including ai-only tools)", async () => {
+    // Given a chat-mode session with an active turn on c1 paired to an older Console
+    const { session } = makeSession()
+    const channel = makeAgentChannel()
+    const activeTurn = new AbortController()
+    channel.turnSignalFor.mockImplementation((conversationId) =>
+      conversationId === "c1" ? activeTurn.signal : undefined,
+    )
+    session.attachAgentChannel(channel)
+    const browser = makeFakeBrowser()
+    session.attachBrowser(browser.conn)
+
+    const timeRangeTool = BUNDLED_CHAT_TOOLS.find(
+      (tool) => tool.name === "set_cell_time_range",
+    )
+    const suggestTool = BUNDLED_CHAT_TOOLS.find(
+      (tool) => tool.name === "suggest_query",
+    )
+    if (!timeRangeTool || !suggestTool) throw new Error("bundled tools missing")
+
+    const olderTimeRangeSchema = JSON.parse(
+      JSON.stringify(timeRangeTool.inputSchema),
+    ) as {
+      properties: Record<string, unknown>
+      required: string[]
+    }
+    delete olderTimeRangeSchema.properties.time_shift
+    olderTimeRangeSchema.required = olderTimeRangeSchema.required.filter(
+      (field) => field !== "time_shift",
+    )
+
+    const olderSuggestSchema = {
+      type: "object",
+      additionalProperties: false,
+      properties: {},
+      required: [],
+    }
+
+    sendHello(session, "the-token", [
+      {
+        name: timeRangeTool.name,
+        description: timeRangeTool.description,
+        inputSchema: olderTimeRangeSchema,
+      },
+      {
+        name: suggestTool.name,
+        description: suggestTool.description,
+        inputSchema: olderSuggestSchema,
+      },
+    ])
+
+    // When calling with null for unsupported fields in chat mode
+    const timeRangeNullPending = session.callBrowserTool(
+      "set_cell_time_range",
+      {
+        buffer_id: 1,
+        cell_id: "c",
+        time_range: { from: "now-1h", to: "now" },
+        time_shift: null,
+      },
+      undefined,
+      "c1",
+    )
+    const timeRangeCall = browser.sent.at(-1)
+    expect(timeRangeCall).toMatchObject({
+      type: "tool_call",
+      name: "set_cell_time_range",
+      conversationId: "c1",
+      arguments: {
+        buffer_id: 1,
+        cell_id: "c",
+        time_range: { from: "now-1h", to: "now" },
+      },
+    })
+    if (timeRangeCall?.type !== "tool_call") throw new Error("no tool_call")
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "tool_result",
+      requestId: timeRangeCall.requestId,
+      content: [{ type: "text", text: '{"ok":true}' }],
+      isError: false,
+    })
+    expect((await timeRangeNullPending).isError).toBe(false)
+
+    const suggestNullPending = session.callBrowserTool(
+      "suggest_query",
+      { query: null },
+      undefined,
+      "c1",
+    )
+    const suggestCall = browser.sent.at(-1)
+    expect(suggestCall).toMatchObject({
+      type: "tool_call",
+      name: "suggest_query",
+      conversationId: "c1",
+      arguments: {},
+    })
+    if (suggestCall?.type !== "tool_call") throw new Error("no tool_call")
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "tool_result",
+      requestId: suggestCall.requestId,
+      content: [{ type: "text", text: '{"ok":true}' }],
+      isError: false,
+    })
+    expect((await suggestNullPending).isError).toBe(false)
+
+    // And when calling with non-null unsupported fields in chat mode
+    const sentBeforeRefusals = browser.sent.length
+    const refusedTimeShift = await session.callBrowserTool(
+      "set_cell_time_range",
+      {
+        buffer_id: 1,
+        cell_id: "c",
+        time_range: null,
+        time_shift: "-1d",
+      },
+      undefined,
+      "c1",
+    )
+    const refusedSuggest = await session.callBrowserTool(
+      "suggest_query",
+      { query: "select 1" },
+      undefined,
+      "c1",
+    )
+
+    // Then both are refused by field name without dispatching to the browser
+    expect(refusedTimeShift.isError).toBe(true)
+    expect(refusedTimeShift.content[0]?.text).toBe(
+      "VALIDATION_ERROR: The paired QuestDB Web Console does not support " +
+        "these arguments: time_shift. Omit them or pair with a newer Console.",
+    )
+    expect(refusedSuggest.isError).toBe(true)
+    expect(refusedSuggest.content[0]?.text).toBe(
+      "VALIDATION_ERROR: The paired QuestDB Web Console does not support " +
+        "these arguments: query. Omit them or pair with a newer Console.",
+    )
+    expect(browser.sent).toHaveLength(sentBeforeRefusals)
+  })
+
+  it("cancels a delayed apply_global_variables call on turn stop while preserving conversationId and 300s deadline", async () => {
+    // Given a chat-mode session using real tool deadlines and an active turn on c1
+    const { session } = makeSession({ getDeadlineMs: toolDeadlineMs })
+    const channel = makeAgentChannel()
+    const activeTurn = new AbortController()
+    channel.turnSignalFor.mockImplementation((conversationId) =>
+      conversationId === "c1" ? activeTurn.signal : undefined,
+    )
+    session.attachAgentChannel(channel)
+    const browser = makeFakeBrowser()
+    session.attachBrowser(browser.conn)
+
+    const applyGlobals = BUNDLED_CHAT_TOOLS.find(
+      (tool) => tool.name === "apply_global_variables",
+    )
+    if (!applyGlobals) throw new Error("apply_global_variables missing")
+    sendHello(session, "the-token", [
+      {
+        name: applyGlobals.name,
+        description: applyGlobals.description,
+        inputSchema: applyGlobals.inputSchema,
+      },
+    ])
+
+    // When a delayed apply_global_variables call starts and the user stops the turn
+    const pending = session.callBrowserTool(
+      "apply_global_variables",
+      {
+        variables: [],
+        expected_revision: 1,
+        time_range: null,
+      },
+      undefined,
+      "c1",
+    )
+    const call = browser.sent.find((m) => m.type === "tool_call")
+    expect(call).toMatchObject({
+      type: "tool_call",
+      name: "apply_global_variables",
+      conversationId: "c1",
+      deadlineMs: 300_000,
+    })
+    if (call?.type !== "tool_call") throw new Error("no tool_call")
+
+    activeTurn.abort()
+    const result = await pending
+
+    // Then the call settles as CANCELLED, sends cancel to the browser, and drops late results
+    expect(result.isError).toBe(true)
+    expect(result.content[0]?.text).toMatch(/^CANCELLED: /)
+    expect(result.content[0]?.text).toMatch(/do NOT retry/)
+    expect(browser.sent.find((m) => m.type === "cancel")).toEqual({
+      v: MCP_BRIDGE_VERSION,
+      type: "cancel",
+      requestId: call.requestId,
+    })
+    expect(() =>
+      session.handleMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "tool_result",
+        requestId: call.requestId,
+        content: [{ type: "text", text: '{"applied":true}' }],
+        isError: false,
+      }),
+    ).not.toThrow()
   })
 })
