@@ -25,6 +25,8 @@ export type ConnectOptions = {
   // null: --agent was left out, so `connect` asks which agent to run.
   agent: AgentChoice | null
   workspace: string
+  // True when --workspace was omitted and connect chose the default folder.
+  isDefaultWorkspace: boolean
   // The console's address: its origin, and the path it is served under.
   consoleUrl: string
   // Neither an argument nor CONSOLE_ORIGIN gave the address.
@@ -246,6 +248,7 @@ export const parseConnectOptions = (
   if (values.workspace !== undefined && !values.workspace.trim()) {
     return { kind: "error", error: "--workspace must not be empty" }
   }
+  const isDefaultWorkspace = values.workspace === undefined
   const workspace =
     values.workspace !== undefined
       ? resolveUserPath(values.workspace, cwd)
@@ -275,6 +278,7 @@ export const parseConnectOptions = (
     options: {
       agent,
       workspace,
+      isDefaultWorkspace,
       consoleUrl: consoleUrl.url,
       isDefaultConsoleUrl:
         positionals[0] === undefined && env.CONSOLE_ORIGIN === undefined,

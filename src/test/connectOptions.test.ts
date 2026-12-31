@@ -44,6 +44,7 @@ describe("parseConnectOptions", () => {
     expect(options.workspace).toMatch(
       /[/\\]\.questdb[/\\]mcp-server[/\\]workspace$/,
     )
+    expect(options.isDefaultWorkspace).toBe(true)
     expect(options.consoleUrl).toBe("http://localhost:9000")
     expect(options.isDefaultConsoleUrl).toBe(true)
     expect(options.openBrowser).toBe(true)
@@ -350,6 +351,7 @@ describe("parseConnectOptions", () => {
 
     // Then only a leading ~ stands for the home folder
     expect(options.workspace).toBe(expected)
+    expect(options.isDefaultWorkspace).toBe(false)
   })
 
   it("asks for help with --help or -h, and rejects the options it does not know", () => {

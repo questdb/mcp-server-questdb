@@ -349,7 +349,12 @@ export const runConnect = async (
 
     let shuttingDown = false
     const startedChat: AgentChat = new AgentChat({
-      info: { id: launch.id, label, cwd: options.workspace },
+      info: {
+        id: launch.id,
+        label,
+        cwd: options.workspace,
+        ...(options.isDefaultWorkspace ? { isDefaultWorkspace: true } : {}),
+      },
       launch,
       questdbMcpServerFor: (route) => ({
         type: "http",
