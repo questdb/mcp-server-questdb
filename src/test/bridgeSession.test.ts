@@ -20,7 +20,11 @@ import { describeAgentError } from "../agent/agentErrors.js"
 import type { AgentToolsState, LastMessage } from "../agent/agentChat.js"
 import { WebSocket } from "ws"
 import { createBrowserConn } from "../wsServer.js"
-import { BUNDLED_FUNCTIONAL_TOOLS } from "../bundledTools.js"
+import {
+  BUNDLED_CHAT_TOOLS,
+  BUNDLED_FUNCTIONAL_TOOLS,
+} from "../bundledTools.js"
+import { toolDeadlineMs } from "../toolDeadlines.js"
 import {
   WS_CLOSE_CODES,
   type AnyMessage,
@@ -1354,80 +1358,486 @@ describe("BridgeSession — tool argument validation", () => {
     }
   }
 
-  it.each(["set_cell_chart_config", "apply_notebook_state"])(
-    "relays %s with and without a left-axis-capable Console",
-    async (name) => {
-      // Given the bundled tool schema and the older Console's chart schema
-      const tool = BUNDLED_FUNCTIONAL_TOOLS.find(
-        (entry) => entry.name === name,
-      )!
-      type Shape = {
-        required: string[]
-        properties: Record<string, Shape>
-        items: Shape
-      }
+  describe("with an older Console", () => {
+    type Shape = {
+      required?: string[]
+      properties: Record<string, Shape>
+      items: Shape
+      anyOf: Shape[]
+    }
+    const bundled = (name: string) => {
+      const tool = BUNDLED_FUNCTIONAL_TOOLS.find((t) => t.name === name)
+      if (!tool) throw new Error(`${name} missing`)
+      return tool
+    }
+    // The schema of a Console from before the field was added.
+    const without = (schema: object, field: string) =>
+      JSON.parse(JSON.stringify(schema), (key, value: unknown) => {
+        if (key === "required")
+          return (value as string[]).filter((name) => name !== field)
+        if (key === "properties")
+          delete (value as Record<string, unknown>)[field]
+        return value
+      }) as Record<string, unknown>
+    // An agent that sends every field, with `value` at `path`, or without it.
+    const argsWith = (tool: string, path: string, value?: unknown) => {
       const blank = (schema: Shape) =>
-        Object.fromEntries(schema.required.map((key) => [key, null]))
-      const bulk = name === "apply_notebook_state"
-      for (const supportsLeftAxis of [false, true]) {
-        const inputSchema = structuredClone(
-          tool.inputSchema,
-        ) as unknown as Shape
-        const cell = bulk ? inputSchema.properties.cells.items : undefined
-        const chart = cell?.properties.chart_config ?? inputSchema
-        if (!supportsLeftAxis) delete chart.properties.left_axis
-        const { session } = makeSession()
-        const browser = makeFakeBrowser()
-        session.attachBrowser(browser.conn)
-        sendHello(session, "the-token", [{ ...tool, inputSchema }])
-        const args = (settings: object) =>
-          cell
-            ? {
-                ...blank(inputSchema),
-                buffer_id: 1,
-                cells: [
-                  {
-                    ...blank(cell),
-                    id: "c",
-                    preserve_value: true,
-                    chart_config: { ...blank(chart), ...settings },
-                  },
-                ],
-              }
-            : { ...blank(inputSchema), buffer_id: 1, cell_id: "c", ...settings }
-
-        // When an old client omits left_axis or a new client sends a null
-        for (const left of [{}, { left_axis: null }]) {
-          const pending = session.callBrowserTool(name, args(left))
-          const call = browser.sent.at(-1)
-          expect(call).toMatchObject({
-            arguments: args(supportsLeftAxis ? left : {}),
-          })
-          if (!supportsLeftAxis && call?.type === "tool_call")
-            expect(JSON.stringify(call.arguments)).not.toContain("left_axis")
-          resolvePending(session, call)
-          expect((await pending).isError).toBe(false)
-        }
-
-        // Then explicit bounds are delivered only when the paired Console supports them
-        const update = { left_axis: { name: null, min: 0, max: 10 } }
-        const pending = session.callBrowserTool(name, args(update))
-        if (supportsLeftAxis) {
-          const call = browser.sent.at(-1)
-          expect(call).toMatchObject({ arguments: args(update) })
-          resolvePending(session, call)
-          expect((await pending).isError).toBe(false)
-        } else {
-          const result = await pending
-          expect(result.isError).toBe(true)
-          expect(result.content[0]?.text).toContain(
-            "does not support left-axis settings",
-          )
-        }
-        session.handleSocketClose(browser.conn)
+        Object.fromEntries((schema.required ?? []).map((key) => [key, null]))
+      const root = bundled(tool).inputSchema as unknown as Shape
+      const cell = root.properties.cells?.items
+      const chart = cell?.properties.chart_config ?? root
+      const query = {
+        ...blank(chart.properties.queries.items.anyOf[0]),
+        type: "candlestick",
+        y_columns: ["close"],
       }
-    },
-  )
+      const config = { ...blank(chart), queries: [query] }
+      const args: Record<string, unknown> = cell
+        ? {
+            ...blank(root),
+            buffer_id: 1,
+            variables: [{ name: "v" }],
+            cells: [
+              {
+                ...blank(cell),
+                id: "c",
+                preserve_value: true,
+                chart_config: config,
+              },
+            ],
+          }
+        : { ...config, buffer_id: 1, cell_id: "c" }
+      const keys = path.replaceAll("[]", ".0").split(".")
+      const field = keys.pop()!
+      const parent = keys.reduce(
+        (at, key) => at[key] as Record<string, unknown>,
+        args,
+      )
+      if (value === undefined) delete parent[field]
+      else parent[field] = value
+      return args
+    }
+    const expandSchema = (
+      root: Record<string, unknown>,
+    ): Record<string, unknown> => {
+      const resolve = (ref: string): unknown =>
+        ref
+          .slice(2)
+          .split("/")
+          .reduce<unknown>(
+            (at, segment) =>
+              (at as Record<string, unknown>)[
+                segment.replaceAll("~1", "/").replaceAll("~0", "~")
+              ],
+            root,
+          )
+      const expand = (node: unknown, seen: Set<string>): unknown => {
+        if (Array.isArray(node)) return node.map((item) => expand(item, seen))
+        if (typeof node !== "object" || node === null) return node
+        const obj = node as Record<string, unknown>
+        if (typeof obj.$ref === "string" && obj.$ref.startsWith("#/")) {
+          if (seen.has(obj.$ref)) return obj
+          const next = new Set(seen)
+          next.add(obj.$ref)
+          const target = expand(resolve(obj.$ref), next)
+          const { $ref: _, ...rest } = obj
+          if (Object.keys(rest).length === 0) return target
+          return {
+            ...(target as Record<string, unknown>),
+            ...Object.fromEntries(
+              Object.entries(rest).map(([k, v]) => [k, expand(v, next)]),
+            ),
+          }
+        }
+        return Object.fromEntries(
+          Object.entries(obj).map(([k, v]) => [k, expand(v, seen)]),
+        )
+      }
+      return expand(root, new Set()) as Record<string, unknown>
+    }
+    const pairWith = (tools: ToolSchema[]) => {
+      const { session } = makeSession()
+      const browser = makeFakeBrowser()
+      session.attachBrowser(browser.conn)
+      sendHello(
+        session,
+        "the-token",
+        tools.map((tool) => ({
+          ...tool,
+          inputSchema: expandSchema(tool.inputSchema),
+        })),
+      )
+      return async (name: string, args: Record<string, unknown>) => {
+        const sentBefore = browser.sent.length
+        const pending = session.callBrowserTool(name, args)
+        const call = browser.sent[sentBefore]
+        if (call?.type !== "tool_call") {
+          const res = await pending
+          expect(res.isError).toBe(true)
+          return { refused: res.content[0]?.text }
+        }
+        resolvePending(session, call)
+        const res = await pending
+        expect(res.isError).toBe(false)
+        return { relayed: call.arguments }
+      }
+    }
+
+    const range = { from: "now-1h", to: "now" }
+    const axis = { name: null, min: 0, max: 10 }
+    it.each([
+      ["set_cell_chart_config", "left_axis", axis],
+      ["set_cell_chart_config", "queries[].volume", "volume"],
+      ["apply_notebook_state", "time_range", range],
+      ["apply_notebook_state", "variables[].kind", "text"],
+      ["apply_notebook_state", "variables[].selected", "all"],
+      ["apply_notebook_state", "cells[].time_range", range],
+      ["apply_notebook_state", "cells[].time_shift", "-1d"],
+      ["apply_notebook_state", "cells[].chart_config.left_axis", axis],
+      [
+        "apply_notebook_state",
+        "cells[].chart_config.queries[].volume",
+        "volume",
+      ],
+    ])("%s leaves out a null %s and refuses a value", async (name, path, value) => {
+      // Given a Console that has the field and one that does not
+      const tool = bundled(name)
+      const field = path.split(".").at(-1)!
+      const current = pairWith([tool])
+      const older = pairWith([
+        { ...tool, inputSchema: without(tool.inputSchema, field) },
+      ])
+
+      // When the field is null, missing or set
+      const none = argsWith(name, path)
+      const empty = argsWith(name, path, null)
+      const set = argsWith(name, path, value)
+
+      // Then the older Console gets no null, and a value is refused by name
+      expect(await older(name, empty)).toStrictEqual({ relayed: none })
+      expect(await older(name, none)).toStrictEqual({ relayed: none })
+      expect(await older(name, set)).toStrictEqual({
+        refused:
+          "VALIDATION_ERROR: The paired QuestDB Web Console does not support " +
+          `these arguments: ${path}. Omit them or pair with a newer Console.`,
+      })
+      // And a Console of the same version gets the arguments as they are
+      expect(await current(name, empty)).toStrictEqual({ relayed: empty })
+      expect(await current(name, set)).toStrictEqual({ relayed: set })
+    })
+
+    it("refuses falsy non-null unsupported values instead of dropping them", async () => {
+      // Given older Consoles lacking boolean, string, and numeric fields
+      const notebook = bundled("apply_notebook_state")
+      const currentNotebook = pairWith([notebook])
+      const notebookCases: Array<[string, unknown]> = [
+        ["variables[].multi", false],
+        ["variables[].label", ""],
+      ]
+
+      for (const [path, value] of notebookCases) {
+        const field = path.split(".").at(-1)!
+        const older = pairWith([
+          { ...notebook, inputSchema: without(notebook.inputSchema, field) },
+        ])
+        const none = argsWith(notebook.name, path)
+        const empty = argsWith(notebook.name, path, null)
+        const set = argsWith(notebook.name, path, value)
+
+        // When the field is null vs a falsy non-null value
+        // Then the older Console strips null but refuses the falsy value
+        expect(await older(notebook.name, empty)).toStrictEqual({
+          relayed: none,
+        })
+        expect(await older(notebook.name, set)).toStrictEqual({
+          refused:
+            "VALIDATION_ERROR: The paired QuestDB Web Console does not support " +
+            `these arguments: ${path}. Omit them or pair with a newer Console.`,
+        })
+        expect(await currentNotebook(notebook.name, set)).toStrictEqual({
+          relayed: set,
+        })
+      }
+
+      const chart = bundled("set_cell_chart_config")
+      const currentChart = pairWith([chart])
+      const olderChart = pairWith([
+        { ...chart, inputSchema: without(chart.inputSchema, "min") },
+      ])
+      const noneMin = argsWith(chart.name, "left_axis", { name: null, max: 10 })
+      const nullMin = argsWith(chart.name, "left_axis", {
+        name: null,
+        min: null,
+        max: 10,
+      })
+      const zeroMin = argsWith(chart.name, "left_axis", {
+        name: null,
+        min: 0,
+        max: 10,
+      })
+
+      expect(await olderChart(chart.name, nullMin)).toStrictEqual({
+        relayed: noneMin,
+      })
+      expect(await olderChart(chart.name, zeroMin)).toStrictEqual({
+        refused:
+          "VALIDATION_ERROR: The paired QuestDB Web Console does not support " +
+          "these arguments: left_axis.min. Omit them or pair with a newer Console.",
+      })
+      expect(await currentChart(chart.name, zeroMin)).toStrictEqual({
+        relayed: zeroMin,
+      })
+    })
+
+    it("resolves bundled $ref targets for nested chart query objects", async () => {
+      // Given a current expanded Console and an older one lacking queries[].ohlc.close
+      const tool = bundled("set_cell_chart_config")
+      const current = pairWith([tool])
+      const older = pairWith([
+        { ...tool, inputSchema: without(tool.inputSchema, "close") },
+      ])
+      const ohlc = { open: "o", high: "h", low: "l", close: "c" }
+      const withoutClose = { open: "o", high: "h", low: "l" }
+
+      // When sending valid and misspelled keys inside queries[].ohlc to the current Console
+      const valid = argsWith(tool.name, "queries[].ohlc", ohlc)
+      expect(await current(tool.name, valid)).toStrictEqual({ relayed: valid })
+      for (const typoValue of [null, "x"]) {
+        const misspelled = argsWith(tool.name, "queries[].ohlc", {
+          ...ohlc,
+          typo: typoValue,
+        })
+        const { refused } = await current(tool.name, misspelled)
+        expect(refused).toContain("must NOT have additional properties")
+      }
+
+      // And when sending null vs non-null removed nested key to the older Console
+      const nullClose = argsWith(tool.name, "queries[].ohlc", {
+        ...withoutClose,
+        close: null,
+      })
+      const stripped = argsWith(tool.name, "queries[].ohlc", withoutClose)
+      expect(await older(tool.name, nullClose)).toStrictEqual({
+        relayed: stripped,
+      })
+      expect(await older(tool.name, valid)).toStrictEqual({
+        refused:
+          "VALIDATION_ERROR: The paired QuestDB Web Console does not support " +
+          "these arguments: queries[].ohlc.close. Omit them or pair with a newer Console.",
+      })
+    })
+
+    it("filters mixed-type anyOf branches when adapting variables[].selected[]", async () => {
+      // Given a current Console and an older one omitting selected[].label
+      const tool = bundled("apply_notebook_state")
+      const current = pairWith([tool])
+      const older = pairWith([
+        { ...tool, inputSchema: without(tool.inputSchema, "label") },
+      ])
+
+      // When variables[].selected is an array of option objects
+      const withoutLabel = argsWith(tool.name, "variables[].selected", [
+        { value: "'a'" },
+      ])
+      const withNullLabel = argsWith(tool.name, "variables[].selected", [
+        { value: "'a'", label: null },
+      ])
+      const withLabel = argsWith(tool.name, "variables[].selected", [
+        { value: "'a'", label: "A" },
+      ])
+
+      // Then the older Console strips null label and refuses a non-null label
+      expect(await older(tool.name, withNullLabel)).toStrictEqual({
+        relayed: withoutLabel,
+      })
+      expect(await older(tool.name, withLabel)).toStrictEqual({
+        refused:
+          "VALIDATION_ERROR: The paired QuestDB Web Console does not support " +
+          "these arguments: variables[].selected[].label. Omit them or pair with a newer Console.",
+      })
+      expect(await current(tool.name, withNullLabel)).toStrictEqual({
+        relayed: withNullLabel,
+      })
+      expect(await current(tool.name, withLabel)).toStrictEqual({
+        relayed: withLabel,
+      })
+    })
+
+    it("adapts fields from secondary anyOf branches such as queries[].events", async () => {
+      // Given an older Console whose queries.items only has the first anyOf branch
+      const tool = bundled("set_cell_chart_config")
+      const current = pairWith([tool])
+      const olderSchema = JSON.parse(JSON.stringify(tool.inputSchema)) as Shape
+      olderSchema.properties.queries.items =
+        olderSchema.properties.queries.items.anyOf[0]
+      const older = pairWith([{ ...tool, inputSchema: olderSchema }])
+
+      // When queries[].events is absent, null, or populated
+      const events = { time: "ts", end: null, label: null, tone: null }
+      const none = argsWith(tool.name, "queries[].events")
+      const empty = argsWith(tool.name, "queries[].events", null)
+      const set = argsWith(tool.name, "queries[].events", events)
+
+      // Then the older Console strips null events and refuses a value
+      expect(await older(tool.name, empty)).toStrictEqual({ relayed: none })
+      expect(await older(tool.name, set)).toStrictEqual({
+        refused:
+          "VALIDATION_ERROR: The paired QuestDB Web Console does not support " +
+          "these arguments: queries[].events. Omit them or pair with a newer Console.",
+      })
+      expect(await current(tool.name, empty)).toStrictEqual({ relayed: empty })
+      expect(await current(tool.name, set)).toStrictEqual({ relayed: set })
+    })
+
+    it("names every unsupported argument once", async () => {
+      const tool = bundled("apply_notebook_state")
+      const inputSchema = without(without(tool.inputSchema, "kind"), "label")
+      const variable = { name: "v", value: "1", kind: "text", label: "V" }
+      const args = argsWith(tool.name, "variables", [variable, variable])
+
+      const { refused } = await pairWith([{ ...tool, inputSchema }])(
+        tool.name,
+        args,
+      )
+
+      expect(refused).toContain(": variables[].kind, variables[].label. Omit")
+    })
+
+    it("leaves a misspelled argument to the Console's schema", async () => {
+      const tool = bundled("apply_notebook_state")
+      const call = pairWith([tool])
+      for (const value of [null, 1]) {
+        const args = argsWith(tool.name, "cells[].time_rang", value)
+
+        const { refused } = await call(tool.name, args)
+
+        expect(refused).toContain("must NOT have additional properties")
+      }
+    })
+
+    it("keeps what an open schema or a missing tool does not name", async () => {
+      const call = pairWith([
+        { ...bundled("apply_notebook_state"), inputSchema: { type: "object" } },
+      ])
+      const args = argsWith("apply_notebook_state", "time_range", range)
+      expect(await call("apply_notebook_state", args)).toStrictEqual({
+        relayed: args,
+      })
+
+      // The Console answers that it does not know the tool
+      const cell = { buffer_id: 1, cell_id: "c", time_range: null }
+      expect(await call("set_cell_time_range", cell)).toStrictEqual({
+        relayed: cell,
+      })
+    })
+
+    it("keeps arguments unchanged across multiple open anyOf branches", async () => {
+      // Given a Console advertising multiple open branches for a bundled tool
+      const call = pairWith([
+        {
+          ...bundled("set_cell_time_range"),
+          inputSchema: {
+            anyOf: [
+              {
+                type: "object",
+                properties: {
+                  time_range: {
+                    type: "object",
+                    additionalProperties: false,
+                    properties: { from: { type: "string" } },
+                  },
+                },
+              },
+              { type: "object", properties: { buffer_id: { type: "number" } } },
+              { type: "object", properties: { cell_id: { type: "string" } } },
+            ],
+          },
+        },
+      ])
+
+      // When called with nested and optional fields
+      const args = {
+        buffer_id: 1,
+        cell_id: "c",
+        time_range: { from: "now-1h", to: "now" },
+        time_shift: null,
+      }
+
+      // Then open branches deduplicate cleanly and relay args untouched
+      expect(await call("set_cell_time_range", args)).toStrictEqual({
+        relayed: args,
+      })
+    })
+
+    it("skips adaptation and lets Ajv judge when a peer schema exceeds the branch or depth cap", async () => {
+      // Given benign peer schemas exceeding the branch cap (33) and depth cap (18)
+      const baseBranch = {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          buffer_id: { type: "number" },
+          cell_id: { type: "string" },
+        },
+        required: ["buffer_id", "cell_id"],
+      }
+      const wideSchema = {
+        anyOf: Array.from({ length: 33 }, () => ({ ...baseBranch })),
+      }
+      let deepSchema: Record<string, unknown> = { ...baseBranch }
+      for (let i = 0; i < 18; i++) deepSchema = { anyOf: [deepSchema] }
+
+      for (const inputSchema of [wideSchema, deepSchema]) {
+        const call = pairWith([
+          { ...bundled("set_cell_time_range"), inputSchema },
+        ])
+
+        // When called with a valid payload and one carrying an extra null field
+        const valid = { buffer_id: 1, cell_id: "c" }
+        const withNull = { buffer_id: 1, cell_id: "c", time_range: null }
+
+        // Then adaptation bails out untouched and Ajv judges both calls
+        expect(await call("set_cell_time_range", valid)).toStrictEqual({
+          relayed: valid,
+        })
+        const { refused } = await call("set_cell_time_range", withNull)
+        expect(refused).toContain("must NOT have additional properties")
+      }
+    })
+
+    it("settles as VALIDATION_ERROR when argument adaptation throws unexpectedly", async () => {
+      // Given a paired session whose peer tool schema throws during inspection
+      const { session } = makeSession()
+      const browser = makeFakeBrowser()
+      session.attachBrowser(browser.conn)
+      const throwingSchema: Record<string, unknown> = {}
+      Object.defineProperty(throwingSchema, "anyOf", {
+        enumerable: true,
+        get: () => {
+          throw new Error("schema read failed")
+        },
+      })
+      sendHello(session, "the-token", [
+        {
+          ...bundled("set_cell_time_range"),
+          inputSchema: throwingSchema,
+        },
+      ])
+
+      // When the tool is called
+      const res = await session.callBrowserTool("set_cell_time_range", {
+        buffer_id: 1,
+        cell_id: "c",
+        time_range: null,
+        time_shift: null,
+      })
+
+      // Then the promise settles as VALIDATION_ERROR without relaying
+      expect(res.isError).toBe(true)
+      expect(res.content[0]?.text).toMatch(/VALIDATION_ERROR/)
+      expect(res.content[0]?.text).toMatch(/schema read failed/)
+      expect(browser.sent.some((m) => m.type === "tool_call")).toBe(false)
+    })
+  })
 
   it("rejects args that violate the tool's input schema without relaying", async () => {
     const { session } = makeSession()
@@ -2466,5 +2876,276 @@ describe("BridgeSession — agent channel", () => {
     )
     expect(warm?.description).toContain(tool.description.split("\n\n")[1])
     expect(connected.description).toBe(`${warm?.description} Console detail.`)
+  })
+
+  it("exposes time-range and global-variable tools with read/overwrite annotations before and after hello", () => {
+    // Given a chat-mode session with an attached agent channel
+    const { session } = makeSession()
+    session.attachAgentChannel(makeAgentChannel())
+    const expectedAnnotations = {
+      set_cell_time_range: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+      get_global_variables: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      apply_global_variables: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        openWorldHint: false,
+      },
+    } as const
+    const targetNames = Object.keys(expectedAnnotations) as Array<
+      keyof typeof expectedAnnotations
+    >
+
+    // When chat reads the warm catalog before hello
+    const warmByName = new Map(
+      session.getChatTools().map((tool) => [tool.name, tool]),
+    )
+
+    // Then all three tools are advertised with their read/overwrite annotations
+    for (const name of targetNames) {
+      expect(warmByName.get(name)?.annotations).toEqual(
+        expectedAnnotations[name],
+      )
+    }
+
+    // When a console pairs and advertises those tools (without annotations on the wire)
+    const liveTools: ToolSchema[] = targetNames.map((name) => {
+      const bundled = BUNDLED_CHAT_TOOLS.find((tool) => tool.name === name)
+      if (!bundled) throw new Error(`${name} missing from BUNDLED_CHAT_TOOLS`)
+      return {
+        name: bundled.name,
+        description: `${bundled.description} Live detail.`,
+        inputSchema: bundled.inputSchema,
+      }
+    })
+    session.attachBrowser(makeFakeBrowser().conn)
+    sendHello(session, "the-token", liveTools)
+    const liveByName = new Map(
+      session.getChatTools().map((tool) => [tool.name, tool]),
+    )
+
+    // Then the live catalog keeps all three tools and applies the same annotations
+    expect(liveByName.size).toBe(targetNames.length)
+    for (const name of targetNames) {
+      expect(liveByName.get(name)?.annotations).toEqual(
+        expectedAnnotations[name],
+      )
+      expect(liveByName.get(name)?.description).toContain("Live detail.")
+    }
+  })
+
+  it("adapts null fields and refuses unsupported non-null fields in chat mode (including ai-only tools)", async () => {
+    // Given a chat-mode session with an active turn on c1 paired to an older Console
+    const { session } = makeSession()
+    const channel = makeAgentChannel()
+    const activeTurn = new AbortController()
+    channel.turnSignalFor.mockImplementation((conversationId) =>
+      conversationId === "c1" ? activeTurn.signal : undefined,
+    )
+    session.attachAgentChannel(channel)
+    const browser = makeFakeBrowser()
+    session.attachBrowser(browser.conn)
+
+    const timeRangeTool = BUNDLED_CHAT_TOOLS.find(
+      (tool) => tool.name === "set_cell_time_range",
+    )
+    const suggestTool = BUNDLED_CHAT_TOOLS.find(
+      (tool) => tool.name === "suggest_query",
+    )
+    if (!timeRangeTool || !suggestTool) throw new Error("bundled tools missing")
+
+    const olderTimeRangeSchema = JSON.parse(
+      JSON.stringify(timeRangeTool.inputSchema),
+    ) as {
+      properties: Record<string, unknown>
+      required: string[]
+    }
+    delete olderTimeRangeSchema.properties.time_shift
+    olderTimeRangeSchema.required = olderTimeRangeSchema.required.filter(
+      (field) => field !== "time_shift",
+    )
+
+    const olderSuggestSchema = {
+      type: "object",
+      additionalProperties: false,
+      properties: {},
+      required: [],
+    }
+
+    sendHello(session, "the-token", [
+      {
+        name: timeRangeTool.name,
+        description: timeRangeTool.description,
+        inputSchema: olderTimeRangeSchema,
+      },
+      {
+        name: suggestTool.name,
+        description: suggestTool.description,
+        inputSchema: olderSuggestSchema,
+      },
+    ])
+
+    // When calling with null for unsupported fields in chat mode
+    const timeRangeNullPending = session.callBrowserTool(
+      "set_cell_time_range",
+      {
+        buffer_id: 1,
+        cell_id: "c",
+        time_range: { from: "now-1h", to: "now" },
+        time_shift: null,
+      },
+      undefined,
+      "c1",
+    )
+    const timeRangeCall = browser.sent.at(-1)
+    expect(timeRangeCall).toMatchObject({
+      type: "tool_call",
+      name: "set_cell_time_range",
+      conversationId: "c1",
+      arguments: {
+        buffer_id: 1,
+        cell_id: "c",
+        time_range: { from: "now-1h", to: "now" },
+      },
+    })
+    if (timeRangeCall?.type !== "tool_call") throw new Error("no tool_call")
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "tool_result",
+      requestId: timeRangeCall.requestId,
+      content: [{ type: "text", text: '{"ok":true}' }],
+      isError: false,
+    })
+    expect((await timeRangeNullPending).isError).toBe(false)
+
+    const suggestNullPending = session.callBrowserTool(
+      "suggest_query",
+      { query: null },
+      undefined,
+      "c1",
+    )
+    const suggestCall = browser.sent.at(-1)
+    expect(suggestCall).toMatchObject({
+      type: "tool_call",
+      name: "suggest_query",
+      conversationId: "c1",
+      arguments: {},
+    })
+    if (suggestCall?.type !== "tool_call") throw new Error("no tool_call")
+    session.handleMessage({
+      v: MCP_BRIDGE_VERSION,
+      type: "tool_result",
+      requestId: suggestCall.requestId,
+      content: [{ type: "text", text: '{"ok":true}' }],
+      isError: false,
+    })
+    expect((await suggestNullPending).isError).toBe(false)
+
+    // And when calling with non-null unsupported fields in chat mode
+    const sentBeforeRefusals = browser.sent.length
+    const refusedTimeShift = await session.callBrowserTool(
+      "set_cell_time_range",
+      {
+        buffer_id: 1,
+        cell_id: "c",
+        time_range: null,
+        time_shift: "-1d",
+      },
+      undefined,
+      "c1",
+    )
+    const refusedSuggest = await session.callBrowserTool(
+      "suggest_query",
+      { query: "select 1" },
+      undefined,
+      "c1",
+    )
+
+    // Then both are refused by field name without dispatching to the browser
+    expect(refusedTimeShift.isError).toBe(true)
+    expect(refusedTimeShift.content[0]?.text).toBe(
+      "VALIDATION_ERROR: The paired QuestDB Web Console does not support " +
+        "these arguments: time_shift. Omit them or pair with a newer Console.",
+    )
+    expect(refusedSuggest.isError).toBe(true)
+    expect(refusedSuggest.content[0]?.text).toBe(
+      "VALIDATION_ERROR: The paired QuestDB Web Console does not support " +
+        "these arguments: query. Omit them or pair with a newer Console.",
+    )
+    expect(browser.sent).toHaveLength(sentBeforeRefusals)
+  })
+
+  it("cancels a delayed apply_global_variables call on turn stop while preserving conversationId and 300s deadline", async () => {
+    // Given a chat-mode session using real tool deadlines and an active turn on c1
+    const { session } = makeSession({ getDeadlineMs: toolDeadlineMs })
+    const channel = makeAgentChannel()
+    const activeTurn = new AbortController()
+    channel.turnSignalFor.mockImplementation((conversationId) =>
+      conversationId === "c1" ? activeTurn.signal : undefined,
+    )
+    session.attachAgentChannel(channel)
+    const browser = makeFakeBrowser()
+    session.attachBrowser(browser.conn)
+
+    const applyGlobals = BUNDLED_CHAT_TOOLS.find(
+      (tool) => tool.name === "apply_global_variables",
+    )
+    if (!applyGlobals) throw new Error("apply_global_variables missing")
+    sendHello(session, "the-token", [
+      {
+        name: applyGlobals.name,
+        description: applyGlobals.description,
+        inputSchema: applyGlobals.inputSchema,
+      },
+    ])
+
+    // When a delayed apply_global_variables call starts and the user stops the turn
+    const pending = session.callBrowserTool(
+      "apply_global_variables",
+      {
+        variables: [],
+        expected_revision: 1,
+        time_range: null,
+      },
+      undefined,
+      "c1",
+    )
+    const call = browser.sent.find((m) => m.type === "tool_call")
+    expect(call).toMatchObject({
+      type: "tool_call",
+      name: "apply_global_variables",
+      conversationId: "c1",
+      deadlineMs: 300_000,
+    })
+    if (call?.type !== "tool_call") throw new Error("no tool_call")
+
+    activeTurn.abort()
+    const result = await pending
+
+    // Then the call settles as CANCELLED, sends cancel to the browser, and drops late results
+    expect(result.isError).toBe(true)
+    expect(result.content[0]?.text).toMatch(/^CANCELLED: /)
+    expect(result.content[0]?.text).toMatch(/do NOT retry/)
+    expect(browser.sent.find((m) => m.type === "cancel")).toEqual({
+      v: MCP_BRIDGE_VERSION,
+      type: "cancel",
+      requestId: call.requestId,
+    })
+    expect(() =>
+      session.handleMessage({
+        v: MCP_BRIDGE_VERSION,
+        type: "tool_result",
+        requestId: call.requestId,
+        content: [{ type: "text", text: '{"applied":true}' }],
+        isError: false,
+      }),
+    ).not.toThrow()
   })
 })

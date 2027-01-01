@@ -299,6 +299,85 @@ describe("dispatchToolCall — request handler", () => {
     }
     expect(scopedToolContent("get_tables", content)).toEqual([])
   })
+
+  it("redacts sensitive variable arguments and values in DEBUG logs without mutating forwarded calls or responses", async () => {
+    // Given an apply_global_variables call and a get_notebook_state response with sensitive variable values
+    const log = vi.fn<Log>()
+    const applyArgs = {
+      expected_revision: 1,
+      time_range: null,
+      variables: [
+        { name: "sym", kind: "text", value: "'SECRET_WRITE'", selected: null },
+        {
+          name: "region",
+          kind: "list",
+          value: null,
+          selected: [{ value: "'SECRET_PICK'", label: "Secret" }],
+        },
+      ],
+    }
+    const statePayload = JSON.stringify({
+      buffer_id: 1,
+      current_variable_values: { sym: "'SECRET_LOCAL'" },
+      current_global_variable_values: { region: "'SECRET_GLOBAL'" },
+      variable_values: [{ name: "region", count: 4, fetched_at: 1_700_000_000 }],
+    })
+    const callBrowserTool = vi
+      .fn<
+        (
+          toolName: string,
+          args: Record<string, unknown>,
+          signal?: AbortSignal,
+        ) => Promise<ToolResultPayload>
+      >()
+      .mockResolvedValueOnce(okText('{"applied":true,"revision":2}'))
+      .mockResolvedValueOnce(okText(statePayload))
+
+    // When both tools are dispatched with debugEnabled
+    await dispatchToolCall(
+      {
+        session: { callBrowserTool },
+        pairing: pairingThatReturns(okText("")),
+        log,
+        debugEnabled: true,
+      },
+      "apply_global_variables",
+      applyArgs,
+    )
+    const stateResult = await dispatchToolCall(
+      {
+        session: { callBrowserTool },
+        pairing: pairingThatReturns(okText("")),
+        log,
+        debugEnabled: true,
+      },
+      "get_notebook_state",
+      { buffer_id: 1 },
+    )
+
+    // Then the browser received unredacted args, the caller received unredacted content, and DEBUG logs redacted both
+    expect(callBrowserTool).toHaveBeenNthCalledWith(
+      1,
+      "apply_global_variables",
+      applyArgs,
+      undefined,
+    )
+    expect(stateResult.content).toEqual([{ type: "text", text: statePayload }])
+    const debugText = log.mock.calls
+      .filter(([level]) => level === "DEBUG")
+      .map(([, msg]) => String(msg))
+      .join("\n")
+    expect(debugText).not.toMatch(
+      /SECRET_WRITE|SECRET_PICK|SECRET_LOCAL|SECRET_GLOBAL/,
+    )
+    expect(debugText).toContain('"value":"[redacted]"')
+    expect(debugText).toContain('"selected":"[redacted]"')
+    expect(debugText).toContain('\\"current_variable_values\\":\\"[redacted]\\"')
+    expect(debugText).toContain(
+      '\\"current_global_variable_values\\":\\"[redacted]\\"',
+    )
+    expect(debugText).toContain('\\"count\\":4')
+  })
 })
 
 describe("startMcpServer — ChatGPT plugin operational log minimization", () => {

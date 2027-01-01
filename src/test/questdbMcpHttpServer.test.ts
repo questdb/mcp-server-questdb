@@ -377,6 +377,76 @@ describe("questdb MCP HTTP server", () => {
       }
     },
   )
+
+  it("redacts sensitive variable arguments and results in chat-mode DEBUG logs while preserving live payloads", async () => {
+    // Given a paired console serving apply_global_variables and get_workspace_state
+    const workspaceText = [
+      "<notebook_context>",
+      "  buffer_id: 1",
+      '  current_variable_values: {"sym":"\'SECRET_CONTEXT\'"}',
+      '  variable_values: [{"name":"sym","count":2,"fetched_at":1700000000}]',
+      '  current_global_variable_values: {"env":"\'SECRET_GLOBAL_CTX\'"}',
+      "</notebook_context>",
+    ].join("\n")
+    const { session, sent } = pairedSession(
+      [toolNamed("apply_global_variables"), toolNamed("get_workspace_state")],
+      { content: [{ type: "text", text: workspaceText }] },
+    )
+    const entries: { level: string; message: string }[] = []
+    const server = await startServer(session, (level, ...args) => {
+      entries.push({ level, message: args.join(" ") })
+    })
+    const applyArgs = {
+      expected_revision: 1,
+      time_range: null,
+      variables: [
+        {
+          name: "sym",
+          kind: "text",
+          value: "'SECRET_CHAT_ARG'",
+          selected: null,
+        },
+      ],
+    }
+
+    // When the agent calls apply_global_variables and get_workspace_state
+    const applyResp = await listTools(
+      server.urlFor(ROUTE),
+      {},
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "apply_global_variables", arguments: applyArgs },
+      }),
+    )
+    const wsResp = await callTool(server.urlFor(ROUTE), "get_workspace_state")
+
+    // Then the browser gets unredacted args, the agent gets unredacted context, and DEBUG logs redact both
+    expect(applyResp.status).toBe(200)
+    expect(
+      sent.find(
+        (m) => m.type === "tool_call" && m.name === "apply_global_variables",
+      ),
+    ).toMatchObject({ arguments: applyArgs })
+    expect(await answerOf(wsResp)).toMatchObject({
+      result: {
+        content: [{ type: "text", text: workspaceText }],
+        isError: false,
+      },
+    })
+    const debugText = entries
+      .filter((entry) => entry.level === "DEBUG")
+      .map((entry) => entry.message)
+      .join("\n")
+    expect(debugText).not.toMatch(
+      /SECRET_CHAT_ARG|SECRET_CONTEXT|SECRET_GLOBAL_CTX/,
+    )
+    expect(debugText).toContain('"value":"[redacted]"')
+    expect(debugText).toContain("current_variable_values: [redacted]")
+    expect(debugText).toContain("current_global_variable_values: [redacted]")
+    expect(debugText).toContain('\\"count\\":2')
+  })
 })
 
 const callTool = (

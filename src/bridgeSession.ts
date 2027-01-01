@@ -51,7 +51,7 @@ import { WS_CLOSE_CODES } from "./types.js"
 import type { PairingSnapshot, VersionMismatch } from "./pairingTools.js"
 import { BUNDLED_CHAT_TOOLS, consoleChatTool } from "./bundledTools.js"
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv"
-import { chartArgsForConsole } from "./chartToolCompatibility.js"
+import { argsForConsole } from "./toolCompatibility.js"
 
 const HEARTBEAT_INTERVAL_MS = 5_000
 const PONG_TIMEOUT_MS = 10_000
@@ -636,26 +636,44 @@ export class BridgeSession {
       })
     }
     const validate = this.toolValidators.get(toolName)
-    if (
-      toolName === "set_cell_chart_config" ||
-      toolName === "apply_notebook_state"
-    ) {
-      const schema = this.browserTools.find(
-        ({ name }) => name === toolName,
-      )?.inputSchema
-      const adapted = chartArgsForConsole(toolName, args, schema)
-      if (!adapted)
-        return Promise.resolve({
-          content: [
-            {
-              type: "text",
-              text: "VALIDATION_ERROR: The paired QuestDB Web Console does not support left-axis settings. Omit left_axis or pair with a newer Console.",
-            },
-          ],
-          isError: true,
-        })
-      args = adapted
+    const schemaIn = (tools: ToolSchema[]) =>
+      tools.find(({ name }) => name === toolName)?.inputSchema
+    let adapted: ReturnType<typeof argsForConsole>
+    try {
+      adapted = argsForConsole(
+        args,
+        schemaIn(this.browserTools),
+        schemaIn(BUNDLED_CHAT_TOOLS),
+      )
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "argument adaptation threw"
+      return Promise.resolve({
+        content: [
+          {
+            type: "text",
+            text:
+              `VALIDATION_ERROR: arguments for \`${toolName}\` could not be ` +
+              `adapted to the paired console schema: ${message}`,
+          },
+        ],
+        isError: true,
+      })
     }
+    if (adapted.unsupported.length > 0)
+      return Promise.resolve({
+        content: [
+          {
+            type: "text",
+            text:
+              `VALIDATION_ERROR: The paired QuestDB Web Console does not ` +
+              `support these arguments: ${adapted.unsupported.join(", ")}. ` +
+              `Omit them or pair with a newer Console.`,
+          },
+        ],
+        isError: true,
+      })
+    args = adapted.args
     if (validate) {
       let valid: boolean
       let errorMessage: string | undefined

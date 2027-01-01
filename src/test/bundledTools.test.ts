@@ -9,7 +9,7 @@ import { CONNECT_TOOL, WAIT_TOOL } from "../pairingTools.js"
 describe("bundledTools", () => {
   it("publishes explicit hints on every advertised tool", () => {
     const tools = [CONNECT_TOOL, WAIT_TOOL, ...BUNDLED_FUNCTIONAL_TOOLS]
-    expect(tools).toHaveLength(47)
+    expect(tools).toHaveLength(50)
     for (const tool of tools) {
       expect(typeof tool.annotations.readOnlyHint).toBe("boolean")
       expect(typeof tool.annotations.destructiveHint).toBe("boolean")
@@ -26,6 +26,8 @@ describe("bundledTools", () => {
       "set_cell_formats",
       "set_cell_interactions",
       "set_notebook_chart_sync",
+      "set_cell_time_range",
+      "apply_global_variables",
     ]) {
       expect(
         tools.find((tool) => tool.name === name)?.annotations,
@@ -34,9 +36,11 @@ describe("bundledTools", () => {
         destructiveHint: true,
       })
     }
-    expect(
-      tools.find((tool) => tool.name === "get_cell_image")?.annotations,
-    ).toMatchObject({ readOnlyHint: true, destructiveHint: false })
+    for (const name of ["get_cell_image", "get_global_variables"]) {
+      expect(
+        tools.find((tool) => tool.name === name)?.annotations,
+      ).toMatchObject({ readOnlyHint: true, destructiveHint: false })
+    }
   })
 
   it("includes the schema tools", () => {
@@ -295,6 +299,7 @@ describe("bundledTools", () => {
       type: "line",
       y_columns: ["v"],
       ohlc: null,
+      volume: null,
       partition_by_column: null,
       axis: null,
       enabled: null,
@@ -374,6 +379,7 @@ describe("bundledTools", () => {
       type: "band",
       y_columns: ["price"],
       ohlc: null,
+      volume: null,
       partition_by_column: null,
       axis: null,
       enabled: null,

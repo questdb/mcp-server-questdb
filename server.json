@@ -36,7 +36,7 @@
         },
         {
           "name": "LOG_LEVEL",
-          "description": "Log verbosity. DEBUG adds heartbeats and full tool payloads.",
+          "description": "Log verbosity. DEBUG adds heartbeats and tool payloads, omitting query rows and redacting the dedicated current-value maps (authored variable definitions can still contain values; review diagnostics before sharing).",
           "format": "string",
           "choices": ["ERROR", "WARN", "INFO", "DEBUG"],
           "default": "INFO"
